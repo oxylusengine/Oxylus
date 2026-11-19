@@ -28,6 +28,7 @@ struct ColorBlendAttachmentState;
 
 namespace ox {
 struct RecordedFrame;
+struct CloudComponent;
 
 inline constexpr auto BASE_AMBIENT_COLOR = glm::vec3(0.02f, 0.03f, 0.04f);
 
@@ -316,6 +317,7 @@ struct FrameShape {
   bool has_sprites = false;
   bool has_particles = false;
   bool has_atmosphere = false;
+  bool has_clouds = false;
   bool has_directional_light = false;
   bool has_directional_shadows = false;
   bool has_pointspot_shadows = false;
@@ -899,6 +901,29 @@ struct ShadowVariables {
   vir::ValueID removed_count = vir::ValueID::Invalid;
 };
 
+struct CloudVariables {
+  vir::ValueID is_shape_noise_dirty = vir::ValueID::Invalid;
+  vir::ValueID is_weather_dirty = vir::ValueID::Invalid;
+  vir::ValueID weather_push = vir::ValueID::Invalid;
+  vir::ValueID params = vir::ValueID::Invalid;
+};
+
+struct CloudContext {
+  vir::ValueID shape_noise_attachment = vir::ValueID::Invalid;
+  vir::ValueID weather_attachment = vir::ValueID::Invalid;
+  vir::ValueID detail_noise_attachment = vir::ValueID::Invalid;
+  vir::ValueID curl_noise_attachment = vir::ValueID::Invalid;
+  vir::ValueID final_attachment = vir::ValueID::Invalid;
+  vir::ValueID depth_attachment = vir::ValueID::Invalid;
+  vir::ValueID velocity_attachment = vir::ValueID::Invalid;
+  vir::ValueID sky_transmittance_lut_attachment = vir::ValueID::Invalid;
+  vir::ValueID sky_multiscatter_lut_attachment = vir::ValueID::Invalid;
+  vir::ValueID sky_cubemap_attachment = vir::ValueID::Invalid;
+  vir::ValueID camera_buffer = vir::ValueID::Invalid;
+  vir::ValueID atmosphere_buffer = vir::ValueID::Invalid;
+  vir::ValueID params_buffer = vir::ValueID::Invalid;
+};
+
 struct PBRVariables {
   vir::ValueID is_luts_dirty = vir::ValueID::Invalid;
   vir::ValueID sky_view_push = vir::ValueID::Invalid;
@@ -1084,6 +1109,7 @@ struct PreparedFrame {
   TerrainVariables terrain = {};
   ShadowVariables shadow = {};
   PBRVariables pbr = {};
+  CloudVariables clouds = {};
   DDGIVariables ddgi = {};
   FSR3Variables fsr3 = {};
   SSSRVariables sssr = {};
@@ -1283,6 +1309,8 @@ public:
     -> void;
   auto bind_ddgi_variables(this const RendererInstance& self, vir::Program& program, const DDGIVariables& variables)
     -> void;
+  auto bind_cloud_variables(this const RendererInstance& self, vir::Program& program, const CloudVariables& variables)
+    -> void;
   auto bind_sssr_variables(this const RendererInstance& self, vir::Program& program, const SSSRVariables& variables)
     -> void;
   auto bind_fsr3_variables(this const RendererInstance& self, vir::Program& program, const FSR3Variables& variables)
@@ -1306,6 +1334,24 @@ public:
   auto draw_atmosphere(
     this RendererInstance& self, vir::Module& module, FrameRecording& recording, AtmosphereContext& context
   ) -> void;
+  static auto cloud_layer_from_component(const CloudComponent& component) -> GPU::CloudLayer;
+  static auto bake_cloud_shape_noise(
+    vir::Module& module, RenderContext& render_context, vir::ValueID noise, vir::ValueID is_dirty
+  ) -> vir::ValueID;
+  static auto bake_cloud_detail_noise(
+    vir::Module& module, RenderContext& render_context, vir::ValueID noise, vir::ValueID is_dirty
+  ) -> vir::ValueID;
+  static auto bake_cloud_curl_noise(
+    vir::Module& module, RenderContext& render_context, vir::ValueID noise, vir::ValueID is_dirty
+  ) -> vir::ValueID;
+  static auto bake_cloud_weather(
+    vir::Module& module, RenderContext& render_context, vir::ValueID weather, vir::ValueID is_dirty, vir::ValueID push
+  ) -> vir::ValueID;
+  static auto apply_clouds(
+    vir::Module& module, RenderContext& render_context, CloudContext& context, GPU::DebugView debug_view
+  ) -> void;
+  auto draw_clouds(this RendererInstance& self, vir::Module& module, FrameRecording& recording, CloudContext& context)
+    -> void;
   auto generate_ambient_occlusion(
     this RendererInstance& self, vir::Module& module, FrameRecording& recording, AmbientOcclusionContext& context
   ) -> void;
@@ -1517,6 +1563,13 @@ private:
   GPU::Atmosphere atmosphere_lut_state = {};
   bool atmosphere_lut_state_valid = false;
   bool atmosphere_luts_dirty = true;
+  GPU::Clouds cloud_params = {};
+  std::array<u32, GPU::CLOUD_LAYER_COUNT> cloud_seeds = {};
+  std::array<u32, GPU::CLOUD_LAYER_COUNT> cloud_baked_seeds = {};
+  bool has_warned_cloud_layer_limit = false;
+  bool cloud_shape_noise_dirty = true;
+  bool cloud_weather_dirty = true;
+  std::array<glm::dvec2, GPU::CLOUD_LAYER_COUNT> cloud_wind_offsets_km = {};
   GPU::Sky sky_data = {};
   GPU::EyeAdaptationSettings eye_adaptation = {};
   GPU::VBGTAOSettings vbgtao_info = {};
@@ -1529,6 +1582,10 @@ private:
 
   Texture sky_transmittance_lut = {};
   Texture sky_multiscatter_lut = {};
+  Texture cloud_shape_noise = {};
+  Texture cloud_weather_map = {};
+  Texture cloud_detail_noise = {};
+  Texture cloud_curl_noise = {};
   Texture hilbert_noise_lut = {};
   Texture color_grading_lut = {};
   Texture sky_cubemap = {};

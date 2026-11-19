@@ -296,6 +296,19 @@ public extension Camera {
   }
 };
 
+public extension Camera {
+
+    // inverse projection and the inverse view rotation only, the f32 inverse of projection_view minus the
+    // position loses the direction kilometres from the origin
+    public func ray_dir_uv(f32x2 uv) -> f32x3 {
+        let sample_uv = uv - this.temporalaa_jitter / this.resolution;
+        let ndc = f32x4(sample_uv * 2.0 - 1.0, 1.0, 1.0);
+        let view_h = mul(this.inv_projection, ndc);
+        let view_dir = view_h.xyz / view_h.w;
+        return normalize(mul(f32x3x3(this.inv_view), view_dir));
+    }
+};
+
 public extension CullCamera {
 
     // see Camera::jitter_clip, same convention

@@ -3,6 +3,110 @@
 #include "Scene/ComponentRegistry.hpp"
 
 namespace ox {
+auto CloudComponent::stratus() -> CloudComponent {
+  auto cloud = CloudComponent{};
+  cloud.seed = 13;
+  cloud.coverage = 0.35f;
+  cloud.cloud_type = 1.0f;
+  cloud.type_variation = 0.2f;
+  cloud.layer_bottom_km = 1.6f;
+  cloud.layer_thickness_km = 0.35f;
+  cloud.shape_noise_scale_km = 12.0f;
+  cloud.edge_softness = 0.35f;
+  cloud.extinction_per_km = 15.0f;
+  cloud.detail_strength = 0.4f;
+  cloud.curl_strength_km = 0.6f;
+  cloud.wispiness = 0.5f;
+  cloud.wind_stretch = 2.0f;
+  return cloud;
+}
+
+auto CloudComponent::cumulus() -> CloudComponent {
+  auto cloud = CloudComponent{};
+  cloud.seed = 110;
+  cloud.coverage = 0.3f;
+  cloud.layer_bottom_km = 4.4f;
+  cloud.edge_softness = 0.25f;
+  cloud.curl_noise_scale_km = 7.1f;
+  cloud.powder_strength = 0.95f;
+  cloud.wind_speed_mps = 10.0f;
+  cloud.wispiness = 1.0f;
+  return cloud;
+}
+
+// mid level mackerel sky, patches of small cells
+auto CloudComponent::altocumulus() -> CloudComponent {
+  auto cloud = CloudComponent{};
+  cloud.seed = 57;
+  cloud.coverage = 0.3f;
+  cloud.cloud_type = 0.6f;
+  cloud.type_variation = 0.4f;
+  cloud.layer_bottom_km = 6.2f;
+  cloud.layer_thickness_km = 0.6f;
+  cloud.weather_extent_km = 12.0f;
+  cloud.shape_noise_scale_km = 2.5f;
+  cloud.edge_softness = 0.2f;
+  cloud.extinction_per_km = 18.0f;
+  cloud.detail_noise_scale_km = 0.4f;
+  cloud.detail_strength = 0.5f;
+  cloud.curl_noise_scale_km = 3.0f;
+  cloud.curl_strength_km = 0.4f;
+  cloud.wispiness = 0.4f;
+  cloud.wind_stretch = 1.3f;
+  cloud.wind_skew_km = 0.2f;
+  cloud.max_distance_km = 80.0f;
+  return cloud;
+}
+
+// high, thin ripples of tiny cells
+auto CloudComponent::cirrocumulus() -> CloudComponent {
+  auto cloud = CloudComponent{};
+  cloud.seed = 67;
+  cloud.coverage = 0.28f;
+  cloud.cloud_type = 0.6f;
+  cloud.type_variation = 0.3f;
+  cloud.layer_bottom_km = 7.0f;
+  cloud.layer_thickness_km = 0.25f;
+  cloud.weather_extent_km = 8.0f;
+  cloud.shape_noise_scale_km = 1.5f;
+  cloud.edge_softness = 0.25f;
+  cloud.extinction_per_km = 6.0f;
+  cloud.detail_noise_scale_km = 0.3f;
+  cloud.detail_strength = 0.6f;
+  cloud.curl_noise_scale_km = 2.0f;
+  cloud.curl_strength_km = 0.3f;
+  cloud.wispiness = 0.7f;
+  cloud.wind_stretch = 1.5f;
+  cloud.wind_skew_km = 0.0f;
+  cloud.powder_strength = 0.3f;
+  cloud.max_distance_km = 100.0f;
+  return cloud;
+}
+
+auto CloudComponent::cirrus() -> CloudComponent {
+  auto cloud = CloudComponent{};
+  cloud.seed = 41;
+  cloud.coverage = 0.42f;
+  cloud.cloud_type = 1.0f;
+  cloud.type_variation = 0.3f;
+  cloud.layer_bottom_km = 9.0f;
+  cloud.layer_thickness_km = 0.4f;
+  cloud.weather_extent_km = 64.0f;
+  cloud.shape_noise_scale_km = 12.0f;
+  cloud.edge_softness = 0.3f;
+  cloud.extinction_per_km = 3.0f;
+  cloud.detail_noise_scale_km = 1.5f;
+  cloud.detail_strength = 0.8f;
+  cloud.curl_noise_scale_km = 6.0f;
+  cloud.curl_strength_km = 1.5f;
+  cloud.wispiness = 1.0f;
+  cloud.wind_stretch = 6.0f;
+  cloud.wind_skew_km = 0.0f;
+  cloud.powder_strength = 0.2f;
+  cloud.max_distance_km = 120.0f;
+  return cloud;
+}
+
 CoreComponentsModule::CoreComponentsModule(flecs::world& world) {
   ZoneScoped;
 
@@ -208,6 +312,47 @@ CoreComponentsModule::CoreComponentsModule(flecs::world& world) {
       &C::ozone_thickness,
       &C::aerial_perspective_start_km,
       &C::aerial_perspective_exposure>();
+  }
+
+  {
+    using C = CloudComponent;
+    registry.bind<
+      &C::seed,
+      &C::coverage,
+      &C::cloud_type,
+      &C::type_variation,
+      &C::layer_bottom_km,
+      &C::layer_thickness_km,
+      &C::weather_extent_km,
+      &C::shape_noise_scale_km,
+      &C::edge_softness,
+      &C::extinction_per_km,
+      &C::max_steps,
+      &C::step_scale,
+      &C::light_step_km,
+      &C::max_distance_km,
+      &C::detail_noise_scale_km,
+      &C::detail_strength,
+      &C::detail_mix,
+      &C::curl_noise_scale_km,
+      &C::curl_strength_km,
+      &C::detail_distance_km,
+      &C::powder_strength,
+      &C::droplet_diameter_um,
+      &C::ms_contribution,
+      &C::ms_occlusion,
+      &C::ms_eccentricity,
+      &C::ms_forward_g,
+      &C::ms_backward_g,
+      &C::ms_backward_weight,
+      &C::ambient_strength,
+      &C::wind_direction_degrees,
+      &C::wind_skew_km,
+      &C::wind_stretch,
+      &C::wind_veer_degrees,
+      &C::wind_speed_mps,
+      &C::weather_drift,
+      &C::wispiness>();
   }
 
   {

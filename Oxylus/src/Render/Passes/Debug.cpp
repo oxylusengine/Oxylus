@@ -51,6 +51,15 @@ auto RendererInstance::apply_debug_view(
 
   const auto& shape = recording.shape;
   const auto debug_view = shape.debug_view;
+  switch (debug_view) {
+    case GPU::DebugView::CloudOpticalDepth:
+    case GPU::DebugView::CloudWeatherMap  :
+    case GPU::DebugView::CloudShapeNoise  : {
+      return dst;
+    }
+    default: break;
+  }
+
   dst = module.clear(dst, vir::ClearValue::rgba_f32(0.0f, 0.0f, 0.0f, 1.0f));
 
   switch (debug_view) {

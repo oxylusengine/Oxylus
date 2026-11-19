@@ -643,6 +643,15 @@ auto SceneHierarchyPanel::draw_entities_context_menu(this SceneHierarchyPanel& s
         to_select = self.scene_->create_entity("sun", true)
                       .set<LightComponent>(LightComponent{.type = LightComponent::Directional, .intensity = 10.f})
                       .add<AtmosphereComponent>();
+        self.scene_->create_entity("stratus", true).set<CloudComponent>(CloudComponent::stratus()).child_of(to_select);
+        self.scene_->create_entity("cumulus", true).set<CloudComponent>(CloudComponent::cumulus()).child_of(to_select);
+        self.scene_->create_entity("altocumulus", true)
+          .set<CloudComponent>(CloudComponent::altocumulus())
+          .child_of(to_select);
+        self.scene_->create_entity("cirrocumulus", true)
+          .set<CloudComponent>(CloudComponent::cirrocumulus())
+          .child_of(to_select);
+        self.scene_->create_entity("cirrus", true).set<CloudComponent>(CloudComponent::cirrus()).child_of(to_select);
       }
       ImGui::EndMenu();
     }

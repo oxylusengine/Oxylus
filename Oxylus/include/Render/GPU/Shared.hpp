@@ -134,6 +134,9 @@ enum class DebugView : i32 {
   Refractors,
   RefractorDepth,
   ReactiveMask,
+  CloudOpticalDepth,
+  CloudWeatherMap,
+  CloudShapeNoise,
 
   Count,
 };
@@ -254,6 +257,7 @@ struct MeshInstance {
   MeshBounds skinned_bounds = {};
 };
 
+OX_CONST u32 CLOUD_LAYER_COUNT = 5;
 OX_CONST f32 CAMERA_SCALE_UNIT = 0.01f;
 OX_CONST f32 INV_CAMERA_SCALE_UNIT = 1.0f / CAMERA_SCALE_UNIT;
 OX_CONST f32 PLANET_RADIUS_OFFSET = 0.001f;
@@ -283,6 +287,54 @@ struct Atmosphere {
   i32x3 sky_view_lut_size = {};
   i32x3 multiscattering_lut_size = {};
   i32x3 aerial_perspective_lut_size = {};
+};
+
+struct CloudLayer {
+  f32 coverage = 0.35f;
+  f32 cloud_type = 0.7f;
+  f32 type_variation = 0.5f;
+  f32 layer_bottom_km = 3.0f;
+  f32 layer_thickness_km = 1.6f;
+  f32 weather_extent_km = 48.0f;
+  f32 shape_noise_scale_km = 6.0f;
+  f32 edge_softness = 0.15f;
+  f32 extinction_per_km = 31.0f;
+  f32 light_step_km = 0.08f;
+  f32 max_distance_km = 60.0f;
+  f32 detail_noise_scale_km = 1.6f;
+  f32 detail_strength = 0.65f;
+  f32 detail_mix = 0.5f;
+  f32 curl_noise_scale_km = 4.0f;
+  f32 curl_strength_km = 0.5f;
+  f32 detail_distance_km = 20.0f;
+  f32 powder_strength = 0.75f;
+  f32 droplet_diameter_um = 20.0f;
+  f32 ms_contribution = 0.7f;
+  f32 ms_occlusion = 0.7f;
+  f32 ms_eccentricity = 0.5f;
+  f32 ms_forward_g = 0.85f;
+  f32 ms_backward_g = 0.5f;
+  f32 ms_backward_weight = 0.5f;
+  f32 ambient_strength = 1.0f;
+  f32x2 wind_direction = f32x2(1.0f, 0.0f);
+  f32 wind_skew_km = 0.5f;
+  f32 wind_stretch = 1.0f;
+  f32 wind_veer = 0.0f;
+  f32 wispiness = 0.3f;
+  f32x2 wind_offset_km = {};
+  f32x2 weather_offset_km = {};
+  f32x2 wind_frame_delta_km = {};
+  f32 step_scale = 1.0f;
+  u32 max_steps = 256;
+  u32 weather_slice = 0;
+};
+
+struct Clouds {
+  f32x3 sun_direction = {};
+  f32 sun_intensity = 0.0f;
+  u32 layer_count = 0;
+  u32 frame_index = 0;
+  CloudLayer layers[CLOUD_LAYER_COUNT] = {};
 };
 
 struct Sky {
@@ -491,6 +543,7 @@ enum class SceneFlags : u32 {
   HasTemporalUpscaler = 1 << 17,
   HasSSSR = 1 << 18,
   HasColorGrading = 1 << 19,
+  HasClouds = 1 << 20,
 };
 OX_BITMASK(SceneFlags)
 

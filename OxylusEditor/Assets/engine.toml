@@ -47,6 +47,31 @@ path = "passes/sky_multiscattering.slang"
 entry_points = ["cs_main"]
 
 [[shader_sessions.programs]]
+name = "cloud_shape_noise_bake"
+path = "passes/cloud_shape_noise_bake.slang"
+entry_points = ["cs_main"]
+
+[[shader_sessions.programs]]
+name = "cloud_detail_noise_bake"
+path = "passes/cloud_detail_noise_bake.slang"
+entry_points = ["cs_main"]
+
+[[shader_sessions.programs]]
+name = "cloud_curl_noise_bake"
+path = "passes/cloud_curl_noise_bake.slang"
+entry_points = ["cs_main"]
+
+[[shader_sessions.programs]]
+name = "cloud_weather_bake"
+path = "passes/cloud_weather_bake.slang"
+entry_points = ["cs_main"]
+
+[[shader_sessions.programs]]
+name = "clouds_apply"
+path = "passes/clouds_apply.slang"
+entry_points = ["cs_main"]
+
+[[shader_sessions.programs]]
 name = "sky_view"
 path = "passes/sky_view.slang"
 entry_points = ["cs_main"]

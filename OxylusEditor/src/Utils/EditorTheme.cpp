@@ -90,6 +90,7 @@ auto EditorTheme::init(this EditorTheme& self) -> void {
   self.component_icon_map[typeid(SpriteComponent).hash_code()] = ICON_MDI_SQUARE_OUTLINE;
   self.component_icon_map[typeid(SpriteAnimationComponent).hash_code()] = ICON_MDI_SHAPE_SQUARE_PLUS;
   self.component_icon_map[typeid(AtmosphereComponent).hash_code()] = ICON_MDI_WEATHER_CLOUDY;
+  self.component_icon_map[typeid(CloudComponent).hash_code()] = ICON_MDI_CLOUD;
   self.component_icon_map[typeid(AutoExposureComponent).hash_code()] = ICON_MDI_CAMERA_ENHANCE;
   self.component_icon_map[typeid(ProbeVolumeComponent).hash_code()] = ICON_MDI_GRID;
   self.component_icon_map[typeid(DecalComponent).hash_code()] = ICON_MDI_STICKER;

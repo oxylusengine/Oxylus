@@ -1122,7 +1122,10 @@ auto ViewportPanel::draw_render_settings(this ViewportPanel& self, SettingsUI& u
         "Transparency Coverage",
         "Refractors",
         "Refractor Depth",
-        "Reactive Mask"
+        "Reactive Mask",
+        "Cloud Optical Depth",
+        "Cloud Weather Map",
+        "Cloud Shape Noise"
       };
       ui.combo("Visualization", cvar_sys.cvar_debug_view, debug_views);
     }

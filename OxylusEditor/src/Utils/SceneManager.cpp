@@ -150,6 +150,15 @@ auto SceneManager::load_default_scene(this SceneManager& self, SceneID scene_id)
   sun.set<LightComponent>({.type = LightComponent::LightType::Directional, .intensity = 10.f})
     .add<AtmosphereComponent>();
   sun.set<AutoExposureComponent>({});
+  editor_scene->scene->create_entity("stratus", true).set<CloudComponent>(CloudComponent::stratus()).child_of(sun);
+  editor_scene->scene->create_entity("cumulus", true).set<CloudComponent>(CloudComponent::cumulus()).child_of(sun);
+  editor_scene->scene->create_entity("altocumulus", true)
+    .set<CloudComponent>(CloudComponent::altocumulus())
+    .child_of(sun);
+  editor_scene->scene->create_entity("cirrocumulus", true)
+    .set<CloudComponent>(CloudComponent::cirrocumulus())
+    .child_of(sun);
+  editor_scene->scene->create_entity("cirrus", true).set<CloudComponent>(CloudComponent::cirrus()).child_of(sun);
   const auto camera = editor_scene->scene->create_entity("camera", true);
   camera.set<CameraComponent>({});
 }
