@@ -149,6 +149,7 @@ CoreComponentsModule::CoreComponentsModule(flecs::world& world) {
   registry.bind_enum<VehicleComponent::DriveMode>("VehicleDriveMode");
   registry.bind_enum<VehicleComponent::CollisionMode>("VehicleCollisionMode");
   registry.bind_enum<GPU::TonemapType>("TonemapType");
+  registry.bind_enum<LensPreset>("LensPreset");
 
   {
     using C = TransformComponent;
@@ -363,6 +364,26 @@ CoreComponentsModule::CoreComponentsModule(flecs::world& world) {
   {
     using C = VignetteComponent;
     registry.bind<&C::amount>();
+  }
+
+  {
+    using C = LensFlareComponent;
+    registry.bind<
+      &C::lens,
+      &C::f_number,
+      &C::blade_count,
+      &C::blade_rotation_deg,
+      &C::blade_roundness,
+      &C::coating_wavelength_nm,
+      &C::ghost_intensity,
+      &C::starburst_intensity,
+      &C::starburst_size,
+      &C::max_local_lights,
+      &C::halo_intensity,
+      &C::halo_width,
+      &C::halo_mask,
+      &C::halo_compression,
+      &C::halo_chroma_shift>();
   }
 
   {

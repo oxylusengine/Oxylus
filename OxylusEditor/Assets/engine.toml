@@ -470,6 +470,26 @@ path = "passes/bloom_upsample.slang"
 entry_points = ["cs_main"]
 
 [[shader_sessions.programs]]
+name = "lens_flare_sources"
+path = "passes/lens_flare_sources.slang"
+entry_points = ["cs_main"]
+
+[[shader_sessions.programs]]
+name = "lens_flare_ghosts"
+path = "passes/lens_flare_ghosts.slang"
+entry_points = ["vs_main", "fs_main"]
+
+[[shader_sessions.programs]]
+name = "lens_flare_starburst"
+path = "passes/lens_flare_starburst.slang"
+entry_points = ["vs_main", "fs_main"]
+
+[[shader_sessions.programs]]
+name = "lens_flare_halo"
+path = "passes/lens_flare_halo.slang"
+entry_points = ["cs_main"]
+
+[[shader_sessions.programs]]
 name = "vbgtao_prefilter"
 path = "passes/gtao/vbgtao_prefilter.slang"
 entry_points = ["cs_main"]

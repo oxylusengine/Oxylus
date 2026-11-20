@@ -15,6 +15,7 @@ import lens;
 [[vk::binding(2, 0)]] Image2D<f32x4> bloom_image;
 [[vk::binding(3, 0)]] ConstantBuffer<HistogramLuminance> histogram_luminance;
 [[vk::binding(4, 0)]] Image3D<f32x4> color_grading_lut;
+[[vk::binding(5, 0)]] Image2D<f32x4> lens_flare_halo_image;
 
 struct PushConstants {
     PostProcessSettings post_process_settings;
@@ -68,6 +69,10 @@ f32x4 fs_main(VertexOutput input) {
     if ((scene_flags & SceneFlags::HasBloom) != 0) {
         let bloom = bloom_image.SampleLevel(sampler, input.tex_coord, 0.0).rgb;
         color += bloom * C.bloom_intensity;
+    }
+
+    if ((scene_flags & SceneFlags::HasLensFlareHalo) != 0) {
+        color += lens_flare_halo_image.SampleLevel(sampler, input.tex_coord, 0.0).rgb;
     }
 
     if ((scene_flags & SceneFlags::HasColorGrading) != 0) {

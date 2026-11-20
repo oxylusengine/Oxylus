@@ -232,6 +232,7 @@ auto RendererInstance::apply_bloom(
   }
 
   context.bloom_upsampled_attachment = upsampled;
+  context.bloom_downsampled_attachment = downsampled;
 }
 
 auto RendererInstance::bind_tonemap_variables(
@@ -319,12 +320,20 @@ auto RendererInstance::apply_tonemap(
     .address_mode_v = VK_SAMPLER_ADDRESS_MODE_REPEAT,
     .address_mode_w = VK_SAMPLER_ADDRESS_MODE_REPEAT,
   };
+  if (context.lens_flare_halo_attachment == vir::ValueID::Invalid) {
+    context.lens_flare_halo_attachment = module.clear(
+      module.transient_image({.extent = {1, 1, 1}, .format = vir::Format::B10G11R11UfloatPack32, .name = "no halo"}),
+      vir::ClearValue::rgba_f32(0.0f, 0.0f, 0.0f, 1.0f)
+    );
+  }
+
   std::tie(
     context.dst_attachment,
     context.final_attachment,
     context.bloom_upsampled_attachment,
     values.exposure,
-    context.color_grading_lut_attachment
+    context.color_grading_lut_attachment,
+    context.lens_flare_halo_attachment
   ) = std::tuple_cat( //
     module
       .begin_rendering(
@@ -332,7 +341,8 @@ auto RendererInstance::apply_tonemap(
          {context.final_attachment, vir::Access::FragmentSampled},
          {context.bloom_upsampled_attachment, vir::Access::FragmentSampled},
          {values.exposure, vir::Access::FragmentUniformRead},
-         {context.color_grading_lut_attachment, vir::Access::FragmentSampled}}
+         {context.color_grading_lut_attachment, vir::Access::FragmentSampled},
+         {context.lens_flare_halo_attachment, vir::Access::FragmentSampled}}
       )
       .with_name("tonemap")
       .bind_graphics_pipeline(render_context.pipeline("tonemap"))
@@ -343,6 +353,7 @@ auto RendererInstance::apply_tonemap(
       .bind_image(0, 2, context.bloom_upsampled_attachment)
       .bind_buffer(0, 3, values.exposure)
       .bind_image(0, 4, context.color_grading_lut_attachment)
+      .bind_image(0, 5, context.lens_flare_halo_attachment)
       .specialize_constant(0, std::to_underlying(shape.scene_flags))
       .specialize_constant(1, std::to_underlying(shape.tonemap))
       .push_constants_from(prepared.post_process.tonemap_push)

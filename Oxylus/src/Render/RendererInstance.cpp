@@ -20,6 +20,7 @@
 #include "Render/BoundingVolume.hpp"
 #include "Render/Camera.hpp"
 #include "Render/DebugRenderer.hpp"
+#include "Render/LensFlareSelection.hpp"
 #include "Render/RenderContext.hpp"
 #include "Render/Utils/PushConstants.hpp"
 #include "Render/Utils/Samplers.hpp"
@@ -59,6 +60,9 @@ static auto is_sssr_debug_view(GPU::DebugView debug_view) -> bool {
     default                             : return false;
   }
 }
+
+constexpr auto LENS_FLARE_STARBURST_SIZE = 512_u32;
+using LensFlareHaloPush = PushConstants<glm::uvec2, f32, f32, f32, f32, f32>;
 
 static auto to_lut_size(const vir::Extent3D& extent) -> glm::ivec3 {
   return {static_cast<i32>(extent.width), static_cast<i32>(extent.height), static_cast<i32>(extent.depth)};
@@ -490,6 +494,8 @@ auto FrameShapeHash::operator()(const FrameShape& shape) const noexcept -> u64 {
     shape.has_particles,
     shape.has_atmosphere,
     shape.has_clouds,
+    shape.has_lens_flare,
+    shape.has_lens_flare_halo,
     shape.has_directional_light,
     shape.has_directional_shadows,
     shape.has_pointspot_shadows,
@@ -585,6 +591,14 @@ RendererInstance::RendererInstance(Scene& owner_scene, Renderer& parent_renderer
     .sampler_info = LinearSamplerRepeated,
   });
   OX_ASSERT(cloud_curl_noise);
+
+  lens_flare_starburst = Texture::create({
+    .format = vir::Format::R32Sfloat,
+    .extent = {.width = LENS_FLARE_STARBURST_SIZE, .height = LENS_FLARE_STARBURST_SIZE, .depth = 1},
+    .usage = vir::ImageUsageFlags::Sampled,
+    .sampler_info = LinearSamplerClamped,
+  });
+  OX_ASSERT(lens_flare_starburst);
 
   constexpr auto HILBERT_NOISE_LUT_WIDTH = 64_u32;
   auto hilbert_index = [](u32 pos_x, u32 pos_y) -> u16 {
@@ -696,6 +710,7 @@ RendererInstance::RendererInstance(Scene& owner_scene, Renderer& parent_renderer
            &cloud_weather_map,
            &cloud_detail_noise,
            &cloud_curl_noise,
+           &lens_flare_starburst,
            &color_grading_lut,
            &vsm_physical_page_table,
          }) {
@@ -1133,6 +1148,9 @@ auto RendererInstance::frame_shape(
     .has_particles = has_particles,
     .has_atmosphere = static_cast<bool>(flags & GPU::SceneFlags::HasAtmosphere),
     .has_clouds = static_cast<bool>(flags & GPU::SceneFlags::HasClouds),
+    .has_lens_flare = static_cast<bool>(flags & GPU::SceneFlags::HasLensFlare),
+    .has_lens_flare_halo = static_cast<bool>(flags & GPU::SceneFlags::HasLensFlareHalo) &&
+                           static_cast<bool>(flags & GPU::SceneFlags::HasBloom),
     .has_directional_light = static_cast<bool>(flags & GPU::SceneFlags::HasDirectionalLight),
     .has_directional_shadows = self.directional_light_cast_shadows,
     .has_pointspot_shadows = self.frame_data.shadow_point_light_count + self.frame_data.shadow_spot_light_count > 0,
@@ -1428,6 +1446,7 @@ auto RendererInstance::bind_frame(
     }
     program.set(prepared.clouds.params, staging.value_or(vir::Buffer{}));
   }
+  self.bind_lens_flare_variables(program, prepared.lens_flare);
   if (program.has_variable(prepared.dirty_mesh_instances)) {
     auto staging = render_context.upload_frame_buffer(host_bytes(data.dirty_mesh_instances), "dirty mesh instances");
     if (!staging) {
@@ -2888,6 +2907,42 @@ auto RendererInstance::record_frame(
     apply_bloom(module, render_context, recording, post_process_context);
   }
 
+  auto lens_flare_starburst_attachment = vir::ValueID::Invalid;
+  if (shape.has_lens_flare) {
+    prepared.lens_flare.params = module.declare_buffer_var("lens flare params", vir::Access::None);
+    prepared.lens_flare.ghosts = module.declare_buffer_var("lens flare ghosts", vir::Access::None);
+    lens_flare_starburst_attachment = self.lens_flare_starburst.import(module, TEXTURE_REST);
+
+    auto lens_flare_context = LensFlareContext{
+      .final_attachment = post_process_context.final_attachment,
+      .depth_attachment = depth_attachment,
+      .sky_transmittance_lut_attachment = sky_transmittance_lut_attachment,
+      .starburst_attachment = lens_flare_starburst_attachment,
+      .camera_buffer = values.camera,
+      .atmosphere_buffer = values.atmosphere,
+      .params_buffer = prepared.lens_flare.params,
+      .ghosts_buffer = prepared.lens_flare.ghosts,
+    };
+    apply_lens_flare(module, render_context, lens_flare_context);
+    post_process_context.final_attachment = lens_flare_context.final_attachment;
+    depth_attachment = lens_flare_context.depth_attachment;
+    sky_transmittance_lut_attachment = lens_flare_context.sky_transmittance_lut_attachment;
+    lens_flare_starburst_attachment = lens_flare_context.starburst_attachment;
+    values.camera = lens_flare_context.camera_buffer;
+    values.atmosphere = lens_flare_context.atmosphere_buffer;
+  }
+
+  if (shape.has_lens_flare_halo && post_process_context.bloom_downsampled_attachment != vir::ValueID::Invalid) {
+    prepared.lens_flare.halo_push = module.declare_bytes_var("lens flare halo push", sizeof(LensFlareHaloPush));
+    std::tie(post_process_context.lens_flare_halo_attachment, post_process_context.bloom_downsampled_attachment) =
+      apply_lens_flare_halo(
+        module,
+        render_context,
+        post_process_context.bloom_downsampled_attachment,
+        prepared.lens_flare.halo_push
+      );
+  }
+
   const auto render_target_root = module.resource_root(post_process_context.dst_attachment);
   auto dst_attachment = apply_tonemap(module, render_context, recording, post_process_context);
   // stages may hand back an image of their own, the frame always ends in the render target
@@ -3007,6 +3062,10 @@ auto RendererInstance::record_frame(
     module.export_to(texture, TEXTURE_REST);
   }
 
+  if (shape.has_lens_flare) {
+    module.export_to(lens_flare_starburst_attachment, TEXTURE_REST);
+  }
+
   for (const auto buffer : {
          values.transforms_world,
          values.transforms_previous,
@@ -3051,6 +3110,78 @@ auto RendererInstance::record_frame(
 
   if (shape.has_tlas) {
     module.export_to(values.tlas, STRUCTURE_REST);
+  }
+}
+
+auto RendererInstance::bind_lens_flare_variables(
+  this const RendererInstance& self, vir::Program& program, const LensFlareVariables& variables
+) -> void {
+  ZoneScoped;
+  auto& render_context = *self.renderer.render_context;
+
+  if (program.has_variable(variables.params)) {
+    const auto& settings = self.lens_flare_settings;
+    const auto& shape = self.frame_params.shape;
+    const auto tan_half_fov_y = std::tan(glm::radians(self.camera_data.fov) * 0.5f);
+    const auto aspect = static_cast<f32>(shape.render_size.x) / static_cast<f32>(std::max(shape.render_size.y, 1u));
+    const auto has_sun = (self.gpu_scene_flags & GPU::SceneFlags::HasDirectionalLight) != 0 &&
+                         (self.gpu_scene_flags & GPU::SceneFlags::HasAtmosphere) != 0;
+
+    auto params = GPU::LensFlareParams{
+      .sun_direction = self.directional_light.direction,
+      .sun_intensity = self.directional_light.intensity,
+      .tan_half_fov = glm::vec2(tan_half_fov_y * aspect, tan_half_fov_y),
+      .focal_length_mm = self.lens_flare_system.focal_length_mm,
+      .front_radius_mm = self.lens_flare_system.front_radius_mm,
+      .stop_radius_mm = lens_stop_radius(self.lens_flare_system, settings.f_number),
+      .entrance_pupil_mm = std::abs(self.lens_flare_system.focal_length_mm) / settings.f_number,
+      .blade_rotation = settings.blade_rotation,
+      .blade_roundness = settings.blade_roundness,
+      .blade_count = settings.blade_count,
+      .ghost_intensity = settings.ghost_intensity,
+      .starburst_intensity = settings.starburst_intensity,
+      .starburst_size = settings.starburst_size,
+      .ghost_count = std::min(static_cast<u32>(self.lens_flare_ghosts.size()), GPU::LENS_FLARE_MAX_GHOSTS),
+      .local_light_count = static_cast<u32>(self.lens_flare_lights.size()),
+      .has_sun = has_sun ? 1_u32 : 0_u32,
+    };
+    for (auto i = 0_u32; i < params.local_light_count; i++) {
+      params.local_lights[i] = self.lens_flare_lights[i];
+    }
+
+    auto staging = render_context.upload_frame_buffer(host_bytes(params), "lens flare params");
+    if (!staging) {
+      OX_LOG_ERROR("failed to stage {}", "lens flare params");
+    }
+    program.set(variables.params, staging.value_or(vir::Buffer{}));
+  }
+
+  if (program.has_variable(variables.halo_push)) {
+    const auto& settings = self.lens_flare_settings;
+    const auto& shape = self.frame_params.shape;
+    const auto halo_extent = glm::uvec2(std::max(shape.display_size.x / 2, 1u), std::max(shape.display_size.y / 2, 1u));
+    program.set_bytes(
+      variables.halo_push,
+      LensFlareHaloPush(
+        halo_extent,
+        settings.halo_intensity,
+        settings.halo_width,
+        settings.halo_mask,
+        settings.halo_compression,
+        settings.halo_chroma_shift
+      )
+    );
+  }
+
+  if (program.has_variable(variables.ghosts)) {
+    const auto empty_ghost = GPU::LensFlareGhost{};
+    const auto ghosts = self.lens_flare_ghosts.empty() ? std::span(&empty_ghost, 1)
+                                                       : std::span<const GPU::LensFlareGhost>(self.lens_flare_ghosts);
+    auto staging = render_context.upload_frame_buffer(host_bytes(ghosts), "lens flare ghosts");
+    if (!staging) {
+      OX_LOG_ERROR("failed to stage {}", "lens flare ghosts");
+    }
+    program.set(variables.ghosts, staging.value_or(vir::Buffer{}));
   }
 }
 
@@ -3320,6 +3451,90 @@ auto RendererInstance::update(this RendererInstance& self, RendererInstanceUpdat
 
   TracyPlot("vsm shadow slots reassigned", static_cast<i64>(self.frame_data.shadow_slots_reassigned));
   TracyPlot("vsm shadow slots invalidated", static_cast<i64>(self.frame_data.shadow_slots_invalidated));
+
+  self.lens_flare_lights.clear();
+  auto lens_flare = LensFlareComponent{};
+  auto is_lens_flare_present = false;
+  self.scene.world
+    .query_builder<const LensFlareComponent>() //
+    .build()
+    .each([&](flecs::entity e, const LensFlareComponent& c) {
+      if (e.enabled() && !is_lens_flare_present) {
+        lens_flare = c;
+        is_lens_flare_present = true;
+      }
+    });
+
+  const auto is_flare_camera_valid = cam.projection == CameraComponent::Projection::Perspective &&
+                                     !cvar.cvar_transparent_background.as_bool();
+  if (is_lens_flare_present && is_flare_camera_valid) {
+    const auto max_lights = std::min(lens_flare.max_local_lights, GPU::LENS_FLARE_MAX_LOCAL_LIGHTS);
+    auto candidates = ankerl::svector<GPU::Light, 32>{};
+    for (const auto& pending : pending_lights) {
+      candidates.push_back(pending.light);
+    }
+
+    self.lens_flare_lights = select_lens_flare_lights(candidates, cam.position, cam.forward, cam.near_clip, max_lights);
+
+    auto& settings = self.lens_flare_settings;
+    settings = LensFlareSettings{
+      .lens = lens_flare.lens,
+      .f_number = std::max(lens_flare.f_number, 1.0f),
+      .blade_count = std::clamp(lens_flare.blade_count, 3_u32, 16_u32),
+      .blade_rotation = glm::radians(lens_flare.blade_rotation_deg),
+      .blade_roundness = std::clamp(lens_flare.blade_roundness, 0.0f, 1.0f),
+      .coating_wavelength_nm = std::clamp(lens_flare.coating_wavelength_nm, 380.0f, 780.0f),
+      .ghost_intensity = std::max(lens_flare.ghost_intensity, 0.0f),
+      .starburst_intensity = std::max(lens_flare.starburst_intensity, 0.0f),
+      .starburst_size = std::max(lens_flare.starburst_size, 0.05f),
+      .max_local_lights = max_lights,
+      .halo_intensity = std::max(lens_flare.halo_intensity, 0.0f),
+      .halo_width = lens_flare.halo_width,
+      .halo_mask = std::clamp(lens_flare.halo_mask, 0.0f, 0.999f),
+      .halo_compression = std::max(lens_flare.halo_compression, 0.01f),
+      .halo_chroma_shift = lens_flare.halo_chroma_shift,
+    };
+
+    // the halo is cut from the thresholded bloom chain, so any bright pixel rings and no source is needed
+    if (settings.halo_intensity > 0.0f && cvar.cvar_bloom_enable.as_bool()) {
+      self.gpu_scene_flags |= GPU::SceneFlags::HasLensFlareHalo;
+    }
+
+    const auto has_sun = (self.gpu_scene_flags & GPU::SceneFlags::HasDirectionalLight) != 0 &&
+                         (self.gpu_scene_flags & GPU::SceneFlags::HasAtmosphere) != 0;
+    if (has_sun || !self.lens_flare_lights.empty()) {
+      self.gpu_scene_flags |= GPU::SceneFlags::HasLensFlare;
+
+      if (
+        !self.is_lens_flare_ghosts_valid || self.lens_flare_ghosts_lens != settings.lens ||
+        self.lens_flare_ghosts_coating_nm != settings.coating_wavelength_nm
+      ) {
+        self.lens_flare_system = lens_system(settings.lens);
+        self.lens_flare_ghosts = build_lens_ghosts(settings.lens, settings.coating_wavelength_nm);
+        self.lens_flare_ghosts_lens = settings.lens;
+        self.lens_flare_ghosts_coating_nm = settings.coating_wavelength_nm;
+        self.is_lens_flare_ghosts_valid = true;
+      }
+
+      // the upload waits on the texture's last read and the frame imports it afterwards, so no in-flight
+      // frame can sample it mid-write. the shader rotates the blades, so rotation never lands here
+      if (
+        !self.is_lens_flare_starburst_valid || self.lens_flare_starburst_blades != settings.blade_count ||
+        self.lens_flare_starburst_roundness != settings.blade_roundness
+      ) {
+        const auto psf = build_starburst_psf(settings.blade_count, settings.blade_roundness, LENS_FLARE_STARBURST_SIZE);
+        self.lens_flare_starburst.upload(
+          {reinterpret_cast<const u8*>(psf.data()), psf.size() * sizeof(f32)},
+          TEXTURE_REST
+        );
+        self.lens_flare_starburst_blades = settings.blade_count;
+        self.lens_flare_starburst_roundness = settings.blade_roundness;
+        self.is_lens_flare_starburst_valid = true;
+      }
+    } else {
+      self.lens_flare_lights.clear();
+    }
+  }
 
   for (auto& pending : pending_lights) {
     self.scene.lights.create_slot(std::move(pending.light));

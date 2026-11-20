@@ -16,6 +16,7 @@
 #include "Render/AccelerationStructure.hpp"
 #include "Render/DebugRenderer.hpp"
 #include "Render/Fwd.hpp"
+#include "Render/LensOptics.hpp"
 #include "Render/Renderer.hpp"
 #include "Render/RendererCVar.hpp"
 #include "Render/Upscaler.hpp"
@@ -318,6 +319,8 @@ struct FrameShape {
   bool has_particles = false;
   bool has_atmosphere = false;
   bool has_clouds = false;
+  bool has_lens_flare = false;
+  bool has_lens_flare_halo = false;
   bool has_directional_light = false;
   bool has_directional_shadows = false;
   bool has_pointspot_shadows = false;
@@ -343,6 +346,24 @@ struct FrameShape {
   std::vector<std::string> stages = {};
 
   auto operator==(const FrameShape&) const -> bool = default;
+};
+
+struct LensFlareSettings {
+  LensPreset lens = LensPreset::DoubleGauss50;
+  f32 f_number = 5.6f;
+  u32 blade_count = 6;
+  f32 blade_rotation = 0.0f;
+  f32 blade_roundness = 0.0f;
+  f32 coating_wavelength_nm = 520.0f;
+  f32 ghost_intensity = 1.0f;
+  f32 starburst_intensity = 1.0f;
+  f32 starburst_size = 64.0f;
+  u32 max_local_lights = 4;
+  f32 halo_intensity = 0.1f;
+  f32 halo_width = 0.6f;
+  f32 halo_mask = 0.5f;
+  f32 halo_compression = 0.65f;
+  f32 halo_chroma_shift = 0.015f;
 };
 
 struct FrameShapeHash {
@@ -814,6 +835,8 @@ struct PostProcessContext {
   vir::ValueID dst_attachment = vir::ValueID::Invalid;
   vir::ValueID final_attachment = vir::ValueID::Invalid;
   vir::ValueID bloom_upsampled_attachment = vir::ValueID::Invalid;
+  vir::ValueID bloom_downsampled_attachment = vir::ValueID::Invalid;
+  vir::ValueID lens_flare_halo_attachment = vir::ValueID::Invalid;
   vir::ValueID color_grading_lut_attachment = vir::ValueID::Invalid;
 };
 
@@ -906,6 +929,23 @@ struct CloudVariables {
   vir::ValueID is_weather_dirty = vir::ValueID::Invalid;
   vir::ValueID weather_push = vir::ValueID::Invalid;
   vir::ValueID params = vir::ValueID::Invalid;
+};
+
+struct LensFlareVariables {
+  vir::ValueID params = vir::ValueID::Invalid;
+  vir::ValueID ghosts = vir::ValueID::Invalid;
+  vir::ValueID halo_push = vir::ValueID::Invalid;
+};
+
+struct LensFlareContext {
+  vir::ValueID final_attachment = vir::ValueID::Invalid;
+  vir::ValueID depth_attachment = vir::ValueID::Invalid;
+  vir::ValueID sky_transmittance_lut_attachment = vir::ValueID::Invalid;
+  vir::ValueID starburst_attachment = vir::ValueID::Invalid;
+  vir::ValueID camera_buffer = vir::ValueID::Invalid;
+  vir::ValueID atmosphere_buffer = vir::ValueID::Invalid;
+  vir::ValueID params_buffer = vir::ValueID::Invalid;
+  vir::ValueID ghosts_buffer = vir::ValueID::Invalid;
 };
 
 struct CloudContext {
@@ -1110,6 +1150,7 @@ struct PreparedFrame {
   ShadowVariables shadow = {};
   PBRVariables pbr = {};
   CloudVariables clouds = {};
+  LensFlareVariables lens_flare = {};
   DDGIVariables ddgi = {};
   FSR3Variables fsr3 = {};
   SSSRVariables sssr = {};
@@ -1318,6 +1359,9 @@ public:
   auto bind_eye_adaptation_variables(
     this const RendererInstance& self, vir::Program& program, const PostProcessVariables& variables
   ) -> void;
+  auto bind_lens_flare_variables(
+    this const RendererInstance& self, vir::Program& program, const LensFlareVariables& variables
+  ) -> void;
   auto bind_bloom_variables(
     this const RendererInstance& self, vir::Program& program, const PostProcessVariables& variables
   ) -> void;
@@ -1372,6 +1416,11 @@ public:
   static auto apply_bloom(
     vir::Module& module, RenderContext& render_context, FrameRecording& recording, PostProcessContext& context
   ) -> void;
+  static auto apply_lens_flare(vir::Module& module, RenderContext& render_context, LensFlareContext& context) -> void;
+  // returns the halo image and the bloom source it read
+  static auto apply_lens_flare_halo(
+    vir::Module& module, RenderContext& render_context, vir::ValueID bloom_downsampled, vir::ValueID push
+  ) -> std::pair<vir::ValueID, vir::ValueID>;
   static auto bake_color_grading(
     vir::Module& module,
     RenderContext& render_context,
@@ -1552,6 +1601,16 @@ private:
   glm::vec3 light_grid_origin = {};
   glm::vec3 previous_sun_direction = {};
   GPU::DirectionalLight directional_light = {};
+  LensFlareSettings lens_flare_settings = {};
+  LensSystem lens_flare_system = {};
+  std::vector<GPU::LensFlareGhost> lens_flare_ghosts = {};
+  ankerl::svector<GPU::Light, GPU::LENS_FLARE_MAX_LOCAL_LIGHTS> lens_flare_lights = {};
+  bool is_lens_flare_ghosts_valid = false;
+  LensPreset lens_flare_ghosts_lens = LensPreset::DoubleGauss50;
+  f32 lens_flare_ghosts_coating_nm = 0.0f;
+  bool is_lens_flare_starburst_valid = false;
+  u32 lens_flare_starburst_blades = 0;
+  f32 lens_flare_starburst_roundness = 0.0f;
   f32 first_clipmap_width = 1.0f;
   f32 clipmap_selection_bias = 2.0f;
   ankerl::svector<GPU::ProbeVolume, 8> probe_volumes = {};
@@ -1586,6 +1645,7 @@ private:
   Texture cloud_weather_map = {};
   Texture cloud_detail_noise = {};
   Texture cloud_curl_noise = {};
+  Texture lens_flare_starburst = {};
   Texture hilbert_noise_lut = {};
   Texture color_grading_lut = {};
   Texture sky_cubemap = {};

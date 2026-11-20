@@ -5,6 +5,7 @@
 
 #include "Audio/AudioEngine.hpp"
 #include "Core/UUID.hpp"
+#include "Render/LensOptics.hpp"
 #include "Scene/SceneGPU.hpp"
 #include "Utils/OxMath.hpp"
 
@@ -350,6 +351,24 @@ struct AutoExposureComponent {
 
 struct VignetteComponent {
   f32 amount = 0.5f;
+};
+
+struct LensFlareComponent {
+  LensPreset lens = LensPreset::DoubleGauss50;
+  f32 f_number = 5.6f;
+  u32 blade_count = 6;
+  f32 blade_rotation_deg = 0.0f;
+  f32 blade_roundness = 0.0f;
+  f32 coating_wavelength_nm = 520.0f;
+  f32 ghost_intensity = 1.0f;
+  f32 starburst_intensity = 1.0f;
+  f32 starburst_size = 64.0f;
+  u32 max_local_lights = 4;
+  f32 halo_intensity = 0.1f;
+  f32 halo_width = 0.6f;
+  f32 halo_mask = 0.5f;
+  f32 halo_compression = 0.65f;
+  f32 halo_chroma_shift = 0.015f;
 };
 
 struct ChromaticAberrationComponent {

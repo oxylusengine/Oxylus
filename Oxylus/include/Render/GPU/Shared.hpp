@@ -435,6 +435,54 @@ struct Light {
   u32 pad = 0;
 };
 
+// --- Lens flare ---
+
+OX_CONST u32 LENS_FLARE_MAX_LOCAL_LIGHTS = 8;
+// the sun is always slot 0, local lights follow
+OX_CONST u32 LENS_FLARE_MAX_SOURCES = LENS_FLARE_MAX_LOCAL_LIGHTS + 1;
+OX_CONST u32 LENS_FLARE_MAX_GHOSTS = 64;
+
+struct LensFlareGhost {
+  f32x3 sensor_a = {};
+  u32 crossing_count = 0;
+  f32x3 sensor_b = {};
+  f32 pad0 = 0.0f;
+  f32x3 crossing_a[3] = {};
+  f32x3 crossing_b[3] = {};
+  f32x3 reflectance = {};
+  f32 pad1 = 0.0f;
+};
+
+struct LensFlareSource {
+  f32x2 ndc = {};
+  // tangent of the source direction on each camera axis, the paraxial ray angle u
+  f32x2 tan_angle = {};
+  // irradiance at the lens times visibility
+  f32x3 irradiance = {};
+  u32 is_active = 0;
+};
+
+struct LensFlareParams {
+  f32x3 sun_direction = {};
+  f32 sun_intensity = 0.0f;
+  f32x2 tan_half_fov = {};
+  f32 focal_length_mm = 0.0f;
+  f32 front_radius_mm = 0.0f;
+  f32 stop_radius_mm = 0.0f;
+  f32 entrance_pupil_mm = 0.0f;
+  f32 blade_rotation = 0.0f;
+  f32 blade_roundness = 0.0f;
+  u32 blade_count = 6;
+  f32 ghost_intensity = 1.0f;
+  f32 starburst_intensity = 1.0f;
+  f32 starburst_size = 1.0f;
+  u32 ghost_count = 0;
+  u32 local_light_count = 0;
+  u32 has_sun = 0;
+  u32 pad = 0;
+  Light local_lights[LENS_FLARE_MAX_LOCAL_LIGHTS] = {};
+};
+
 // --- Decals ---
 
 OX_CONST u32 MAX_DECALS = 256;
@@ -544,6 +592,8 @@ enum class SceneFlags : u32 {
   HasSSSR = 1 << 18,
   HasColorGrading = 1 << 19,
   HasClouds = 1 << 20,
+  HasLensFlare = 1 << 21,
+  HasLensFlareHalo = 1 << 22,
 };
 OX_BITMASK(SceneFlags)
 
