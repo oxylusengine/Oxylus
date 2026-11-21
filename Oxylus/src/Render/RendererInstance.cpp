@@ -579,6 +579,7 @@ auto FrameShapeHash::operator()(const FrameShape& shape) const noexcept -> u64 {
   mix(shape.probe_volume_count);
   mix(shape.ddgi_probe_count);
   mix(shape.ddgi_rays_per_probe);
+  mix(shape.ddgi_update_budget);
   mix(shape.rtgi_pre_blur_iterations);
   for (const auto& stage : shape.stages) {
     mix(ankerl::unordered_dense::hash<std::string>{}(stage));
@@ -761,6 +762,7 @@ RendererInstance::~RendererInstance() {
          &ddgi_probe_states,
          &ddgi_probe_requests,
          &ddgi_probe_update_list,
+         &ddgi_update_pressure,
        }) {
     if (*buffer != BufferID::Invalid) {
       render_context.destroy_buffer(*buffer);
@@ -1200,6 +1202,10 @@ auto RendererInstance::frame_shape(
     .probe_volume_count = static_cast<u32>(self.probe_volumes.size()),
     .ddgi_probe_count = total_probe_count,
     .ddgi_rays_per_probe = static_cast<u32>(std::clamp(cvar.cvar_ddgi_rays_per_probe.get(), 8, 512)),
+    .ddgi_update_budget = std::min(
+      static_cast<u32>(std::max(cvar.cvar_ddgi_max_probe_updates.get(), 64)),
+      total_probe_count
+    ),
     .rtgi_pre_blur_iterations = has_rtgi && cvar.cvar_rtgi_pre_blur.as_bool()
                                   ? static_cast<u32>(std::clamp(cvar.cvar_rtgi_pre_blur_iterations.get(), 1, 4))
                                   : 0_u32,

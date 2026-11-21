@@ -516,6 +516,7 @@ OX_CONST u32 DDGI_DEBUG_SPHERE_VERTEX_COUNT = DDGI_DEBUG_SPHERE_RINGS * DDGI_DEB
 
 struct ProbeUpdateArgs {
   u32 count = 0;
+  u32 wanted = 0;
   DispatchIndirectCommand irradiance = {};
   DispatchIndirectCommand distance = {};
   DispatchIndirectCommand relocate = {};

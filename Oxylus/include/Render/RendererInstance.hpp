@@ -343,10 +343,11 @@ struct FrameShape {
   bool is_particle_sort = false;
   // the bitonic sort is unrolled into one pass per step, so its size fixes the passes
   u32 particle_sorted_count = 0;
-  // one trace and select pass per volume, and the ray data image is sized by the probes and rays
+  // one select pass per volume, the trace and ray data image are sized by the update budget and rays
   u32 probe_volume_count = 0;
   u32 ddgi_probe_count = 0;
   u32 ddgi_rays_per_probe = 0;
+  u32 ddgi_update_budget = 0;
   // the pre blur is one pass per iteration, 0 skips it
   u32 rtgi_pre_blur_iterations = 0;
   std::vector<std::string> stages = {};
@@ -1032,9 +1033,6 @@ struct PBRVariables {
 struct DDGIVolumeVariables {
   vir::ValueID select_push = vir::ValueID::Invalid;
   vir::ValueID select_probe_count = vir::ValueID::Invalid;
-  vir::ValueID trace_push = vir::ValueID::Invalid;
-  vir::ValueID trace_tail_push = vir::ValueID::Invalid;
-  vir::ValueID trace_probe_count = vir::ValueID::Invalid;
   vir::ValueID debug_push = vir::ValueID::Invalid;
   vir::ValueID debug_probe_count = vir::ValueID::Invalid;
 };
@@ -1043,6 +1041,8 @@ struct DDGIVariables {
   std::vector<DDGIVolumeVariables> volumes = {};
   vir::ValueID is_history_invalid = vir::ValueID::Invalid;
   vir::ValueID rays = vir::ValueID::Invalid;
+  vir::ValueID trace_push = vir::ValueID::Invalid;
+  vir::ValueID trace_tail_push = vir::ValueID::Invalid;
   vir::ValueID relocate_push = vir::ValueID::Invalid;
   vir::ValueID irradiance_push = vir::ValueID::Invalid;
   vir::ValueID distance_push = vir::ValueID::Invalid;
@@ -1051,6 +1051,7 @@ struct DDGIVariables {
   vir::ValueID probe_states = vir::ValueID::Invalid;
   vir::ValueID probe_requests = vir::ValueID::Invalid;
   vir::ValueID probe_update_list = vir::ValueID::Invalid;
+  vir::ValueID update_pressure = vir::ValueID::Invalid;
   vir::ValueID irradiance = vir::ValueID::Invalid;
   vir::ValueID distance = vir::ValueID::Invalid;
 };
@@ -1758,6 +1759,7 @@ private:
   BufferID ddgi_probe_states = BufferID::Invalid;
   BufferID ddgi_probe_requests = BufferID::Invalid;
   BufferID ddgi_probe_update_list = BufferID::Invalid;
+  BufferID ddgi_update_pressure = BufferID::Invalid;
 
   // FSR3 history. the ping-pong pairs alternate on `fsr3_history_ping` each frame; sizes are keyed
   // on `fsr3_render_size` / `fsr3_display_size` so a resize reallocates and forces a history reset

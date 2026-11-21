@@ -10,6 +10,7 @@ import ddgi;
 [[vk::binding(3, 0)]] RWStructuredBuffer<u32> probe_update_list;
 [[vk::binding(4, 0)]] RWStructuredBuffer<ProbeUpdateArgs> probe_update_args;
 [[vk::binding(5, 0)]] RWStructuredBuffer<u32> probe_requests;
+[[vk::binding(6, 0)]] StructuredBuffer<u32> update_pressure;
 
 // the probe just snapped from far edge previous frame to where its in current frame
 // force reset it so it doesnt blend with invalid history data anymore
@@ -44,7 +45,8 @@ func cs_main(
     uniform u32 force_update_all,
     uniform u32 distance_culling_enabled,
     uniform u32 requests_enabled,
-    uniform i32x3 scroll_delta
+    uniform i32x3 scroll_delta,
+    uniform u32 budget
 ) -> void {
     let volume = probe_volumes[volume_index];
     let probe_index = thread_id.x;
@@ -98,15 +100,31 @@ func cs_main(
     let view_distance = length(position - camera.position.xyz);
     let distance_interval = clamp(u32(view_distance / max(full_rate_distance, 1e-3)), 1u, max_interval);
     let is_rated = or(!is_requests_disabled, test_frustum(camera.projection_view, position, volume.spacing * 0.5));
-    let interval = select(is_rated, distance_interval, max_interval);
+    // last frame wanted more updates than the budget holds, so every interval spreads to fit
+    let stretch = max((update_pressure[0] + budget - 1u) / max(budget, 1u), 1u);
+    let stretched_interval = min(select(is_rated, distance_interval, max_interval) * stretch, 255u);
+    // a multiple of the rotation period would trace the same ray rotation on every update
+    let interval = stretched_interval + u32(stretched_interval % RAY_ROTATION_PERIOD == 0u);
 
     let mesh_distance_culled = distance_culling_enabled != 0 &&
                                probe_is_mesh_distant(flags) &&
                                !probe_is_inside_geometry(flags);
     let update_interval = mesh_distance_culled ? PROBE_MESH_DISTANCE_RECHECK_INTERVAL : interval;
     let is_due = ((frame_index + probe_index) % update_interval) == 0;
-    let update = and(is_requested, or(or(needs_first_trace, is_waking), or(force_update_all != 0, is_due)));
+    let wants_update = and(is_requested, or(or(needs_first_trace, is_waking), or(force_update_all != 0, is_due)));
+
+    var update = false;
+    if (wants_update) {
+        let slot = __atomic_add(probe_update_args[0].wanted, 1u, MemoryOrder::Relaxed);
+        update = slot < budget;
+        if (update) {
+            probe_update_list[slot] = probe_pack_update_entry(volume_index, probe_index);
+        }
+    }
+
     let untraced = and(needs_first_trace, !update);
+    // a wake that missed the budget is left unrequested so it wakes again next frame
+    let is_dropped_wake = and(is_waking, !update);
 
     probe_states[probe_row].flags = probe_pack_flags(
         !reset && probe_is_inside_geometry(flags),
@@ -114,15 +132,10 @@ func cs_main(
         update,
         and(update, needs_first_trace),
         untraced,
-        is_requested,
+        and(is_requested, !is_dropped_wake),
         is_requested_directly,
         !reset ? probe_mesh_distance_grace(flags) : 0u,
         !reset ? probe_inside_votes(flags) : 0u,
         update_interval
     );
-
-    if (update) {
-        let slot = __atomic_add(probe_update_args[0].count, 1u, MemoryOrder::Relaxed);
-        probe_update_list[slot] = probe_pack_update_entry(volume_index, probe_index);
-    }
 }

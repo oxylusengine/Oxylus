@@ -74,7 +74,7 @@ func cs_main(
 
     u32 ray_data_width, ray_data_height;
     ray_data.GetDimensions(ray_data_width, ray_data_height);
-    let ray_origin = ray_data_row_origin(probe_row, rays_per_probe, ray_data_width);
+    let ray_origin = ray_data_row_origin(work.list_index, rays_per_probe, ray_data_width);
 
     for (u32 ray_index = 0; ray_index < rays_per_probe; ray_index++) {
         let ray = ray_data.Load(u32x3(ray_origin.x + ray_index, ray_origin.y, 0));

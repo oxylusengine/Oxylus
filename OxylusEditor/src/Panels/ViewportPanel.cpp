@@ -1525,6 +1525,13 @@ auto ViewportPanel::draw_render_settings(this ViewportPanel& self, SettingsUI& u
         "Update a probe only while the screen, reflections, RTGI rays or other probes sample it. Unsampled probes keep "
         "their data"
       );
+      ui.drag(
+        "Max Probe Updates",
+        cvar_sys.cvar_ddgi_max_probe_updates,
+        64,
+        65536,
+        "Most probes retraced per frame. The rest wait, and a busy frame stretches every probe's update interval"
+      );
       ui.checkbox(
         "Probe Relocation",
         cvar_sys.cvar_ddgi_probe_relocation,

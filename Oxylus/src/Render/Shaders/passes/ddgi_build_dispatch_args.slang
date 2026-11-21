@@ -3,6 +3,7 @@ import gpu;
 import ddgi;
 
 [[vk::binding(0, 0)]] RWStructuredBuffer<ProbeUpdateArgs> probe_update_args;
+[[vk::binding(1, 0)]] RWStructuredBuffer<u32> update_pressure;
 
 func texel_update_groups_x(u32 count, u32 interior_texels) -> u32 {
     let probes_per_column = DDGI_TEXEL_UPDATE_THREADS_Y / interior_texels;
@@ -14,8 +15,11 @@ func texel_update_groups_x(u32 count, u32 interior_texels) -> u32 {
 
 [[shader("compute")]]
 [[numthreads(1, 1, 1)]]
-func cs_main() -> void {
-    let count = probe_update_args[0].count;
+func cs_main(uniform u32 budget) -> void {
+    let wanted = probe_update_args[0].wanted;
+    let count = min(wanted, budget);
+    probe_update_args[0].count = count;
+    update_pressure[0] = wanted;
 
     DispatchIndirectCommand irradiance;
     irradiance.x = texel_update_groups_x(count, DDGI_IRRADIANCE_TEXELS);

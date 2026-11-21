@@ -29,7 +29,7 @@ func cs_main(
 
     u32 ray_data_width, ray_data_height;
     ray_data.GetDimensions(ray_data_width, ray_data_height);
-    let ray_origin = ray_data_row_origin(probe_row, rays_per_probe, ray_data_width);
+    let ray_origin = ray_data_row_origin(work.list_index, rays_per_probe, ray_data_width);
 
     let max_distance = volume.max_probe_distance;
     let texel_direction = probe_texel_direction(work.texel, DDGI_DISTANCE_TEXELS);

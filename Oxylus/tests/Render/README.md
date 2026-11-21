@@ -24,6 +24,13 @@ route into the tail of the list without blend routing, and that the transmission
 `OX_TRANSPARENCY_GPU_VALIDATION=1` to enable Vulkan validation and synchronization validation. It skips when a
 suitable Vulkan device is unavailable.
 
+`TestDDGISelectGPU` runs the built `ddgi_select_probes` and `ddgi_build_dispatch_args` pipelines on a synthetic
+4x4x4 probe volume with hand-set probe states and requests. It checks that the accepted count is capped by the update
+budget, that the pressure word stores what was wanted, that UPDATE is set exactly for listed probes, that a first trace
+that missed the budget stays untraced, that a dropped wake fires again next frame, and that a pressure of twice the
+budget doubles the stored update interval. Set `OX_DDGI_SELECT_GPU_VALIDATION=1` to enable Vulkan validation and
+synchronization validation. It skips when a suitable Vulkan device is unavailable.
+
 `TestStaticBLASGPU` builds mesh acceleration structures on a headless device through
 `AssetManager::resolve_mesh_blas`, the scene's per-frame address pass, and checks that nothing is built without a
 budget, that a budget defers builds to later frames, and that a mesh larger than the budget still gets one. It skips

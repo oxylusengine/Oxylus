@@ -212,9 +212,9 @@ public func probe_tile_origin(u32 probe_row, u32 interior_texels) -> u32x2 {
     return u32x2(probe_row % DDGI_PROBES_PER_ATLAS_ROW, probe_row / DDGI_PROBES_PER_ATLAS_ROW) * tile;
 }
 
-public func ray_data_row_origin(u32 probe_row, u32 rays_per_probe, u32 ray_data_width) -> u32x2 {
+public func ray_data_row_origin(u32 slot, u32 rays_per_probe, u32 ray_data_width) -> u32x2 {
     let probes_per_row = max(ray_data_width / rays_per_probe, 1u);
-    return u32x2((probe_row % probes_per_row) * rays_per_probe, probe_row / probes_per_row);
+    return u32x2((slot % probes_per_row) * rays_per_probe, slot / probes_per_row);
 }
 
 public func probe_atlas_uv(u32 probe_row, f32x3 direction, u32 interior_texels, f32x2 atlas_size) -> f32x2 {
@@ -333,9 +333,10 @@ public func probe_border_writes(u32x2 texel, u32 interior_texels) -> ProbeBorder
 // repeating low discrepancy sequence makes the estimate periodic instead, and the hysteresis filters that
 // down to a small ripple: about 4x less wander for the same rate.
 //
-// 11 is the smallest period coprime with every update interval ddgi_select_probes can pick (1..8); on a
-// shared factor a probe locks onto one rotation forever and bakes its sampling error into a fixed
-// blotch. Smallest is best - a shorter period ripples faster, where the hysteresis attenuates it harder.
+// 11 is the smallest period coprime with every base update interval ddgi_select_probes can pick (1..8), and
+// the budget stretch skips its multiples. on a shared factor a probe locks onto one rotation forever and
+// bakes its sampling error into a fixed blotch. smallest is best, a shorter period ripples faster, where
+// the hysteresis attenuates it harder
 public constexpr static u32 RAY_ROTATION_PERIOD = 11;
 
 func halton(u32 index, u32 base) -> f32 {

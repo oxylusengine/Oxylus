@@ -11,9 +11,9 @@
 #include "Utils/Log.hpp"
 
 namespace ox {
-using DDGISelectPush = PushConstants<u32, u32, u32, f32, u32, u32, u32, u32, glm::ivec3>;
-using DDGITracePush = PushConstants<u32, u32, u32, u32, u32, u32, f32, f32, f32, f32, glm::vec3, f32, glm::vec3, f32>;
-using DDGITraceTailPush = PushConstants<u32, u32, glm::vec3>;
+using DDGISelectPush = PushConstants<u32, u32, u32, f32, u32, u32, u32, u32, glm::ivec3, u32>;
+using DDGITracePush = PushConstants<u32, u32, u32, u32, u32, f32, f32, f32, f32, glm::vec3, f32, glm::vec3, f32, u32>;
+using DDGITraceTailPush = PushConstants<u32, glm::vec3>;
 using DDGIRelocatePush = PushConstants<u32, u32, f32, u32, u32>;
 using DDGIIrradiancePush = PushConstants<u32, u32, u32, f32, f32, f32, f32>;
 using DDGIDistancePush = PushConstants<u32, u32, f32>;
@@ -99,6 +99,7 @@ auto RendererInstance::allocate_ddgi_atlases(this RendererInstance& self, u32 pr
   reallocate(self.ddgi_probe_states, sizeof(GPU::ProbeState) * probe_count, "ddgi probe states");
   reallocate(self.ddgi_probe_requests, sizeof(u32) * probe_count, "ddgi probe requests");
   reallocate(self.ddgi_probe_update_list, sizeof(u32) * probe_count, "ddgi probe update list");
+  reallocate(self.ddgi_update_pressure, sizeof(u32), "ddgi update pressure");
 
   self.ddgi_atlas_probe_count = probe_count;
   self.ddgi_atlas_layout_key = layout_key;
@@ -177,6 +178,7 @@ auto RendererInstance::bind_ddgi_variables(
 
   if (shape.has_ddgi) {
     program.set(variables.probe_update_list, render_context.buffer(self.ddgi_probe_update_list));
+    program.set(variables.update_pressure, render_context.buffer(self.ddgi_update_pressure));
   }
 
   program.set(variables.is_history_invalid, !params.ddgi_history_valid);
@@ -214,6 +216,32 @@ auto RendererInstance::bind_ddgi_variables(
     );
   }
 
+  if (program.has_variable(variables.trace_push)) {
+    program.set_bytes(
+      variables.trace_push,
+      DDGITracePush(
+        static_cast<u32>(self.probe_volumes.size()),
+        params.ddgi_rays_per_probe,
+        num_frames,
+        static_cast<u32>(self.scene.lights.size()),
+        static_cast<u32>(params.ddgi_history_valid),
+        cvar.cvar_ddgi_max_ray_distance.get(),
+        cvar.cvar_ddgi_shadow_ray_offset.get(),
+        cvar.cvar_ddgi_normal_bias.get(),
+        cvar.cvar_ddgi_view_bias.get(),
+        self.directional_light.direction,
+        self.directional_light.intensity,
+        self.sky_data.ambient_color,
+        cvar.cvar_ddgi_max_ray_radiance.get(),
+        GPU::ddgi_radiance_atlas_y_offset(params.ddgi_total_probe_count)
+      )
+    );
+    program.set_bytes(
+      variables.trace_tail_push,
+      DDGITraceTailPush(static_cast<u32>(params.ddgi_distance_culling_enabled), self.light_grid_origin)
+    );
+  }
+
   if (program.has_variable(variables.apply_push)) {
     program.set_bytes(
       variables.apply_push,
@@ -246,41 +274,11 @@ auto RendererInstance::bind_ddgi_variables(
           static_cast<u32>(params.ddgi_distance_culling_changed),
           static_cast<u32>(params.ddgi_distance_culling_enabled),
           static_cast<u32>(cvar.cvar_ddgi_probe_requests.get() != 0),
-          volume_index < params.ddgi_scroll_deltas.size() ? params.ddgi_scroll_deltas[volume_index] : glm::ivec3(0)
+          volume_index < params.ddgi_scroll_deltas.size() ? params.ddgi_scroll_deltas[volume_index] : glm::ivec3(0),
+          shape.ddgi_update_budget
         )
       );
       program.set(volume.select_probe_count, probe_count);
-    }
-
-    if (program.has_variable(volume.trace_push)) {
-      program.set_bytes(
-        volume.trace_push,
-        DDGITracePush(
-          volume_index,
-          static_cast<u32>(self.probe_volumes.size()),
-          params.ddgi_rays_per_probe,
-          num_frames,
-          static_cast<u32>(self.scene.lights.size()),
-          static_cast<u32>(params.ddgi_history_valid),
-          cvar.cvar_ddgi_max_ray_distance.get(),
-          cvar.cvar_ddgi_shadow_ray_offset.get(),
-          cvar.cvar_ddgi_normal_bias.get(),
-          cvar.cvar_ddgi_view_bias.get(),
-          self.directional_light.direction,
-          self.directional_light.intensity,
-          self.sky_data.ambient_color,
-          cvar.cvar_ddgi_max_ray_radiance.get()
-        )
-      );
-      program.set_bytes(
-        volume.trace_tail_push,
-        DDGITraceTailPush(
-          GPU::ddgi_radiance_atlas_y_offset(params.ddgi_total_probe_count),
-          static_cast<u32>(params.ddgi_distance_culling_enabled),
-          self.light_grid_origin
-        )
-      );
-      program.set(volume.trace_probe_count, probe_count);
     }
 
     if (program.has_variable(volume.debug_push)) {
@@ -309,6 +307,9 @@ auto RendererInstance::record_ddgi(
     variables.is_history_invalid = module.declare_bool_var("ddgi history invalid", false);
   }
   variables.rays = module.declare_u32_var("ddgi rays per probe", 0);
+  variables.trace_push = module.declare_bytes_var("ddgi trace push", sizeof(DDGITracePush));
+  variables.trace_tail_push = module.declare_bytes_var("ddgi trace tail push", sizeof(DDGITraceTailPush));
+  variables.update_pressure = module.declare_buffer_var("ddgi update pressure", vir::Access::MemoryRW);
   variables.relocate_push = module.declare_bytes_var("ddgi relocate push", sizeof(DDGIRelocatePush));
   variables.irradiance_push = module.declare_bytes_var("ddgi update irradiance push", sizeof(DDGIIrradiancePush));
   variables.distance_push = module.declare_bytes_var("ddgi update distance push", sizeof(DDGIDistancePush));
@@ -319,17 +320,26 @@ auto RendererInstance::record_ddgi(
 
   // a history that cannot be trusted is cleared, and the hysteresis below drops to 0 so the first
   // update writes the traced values straight through
-  std::tie(context.irradiance_attachment, context.distance_attachment) = std::tuple_cat(module.set_condition(
-    variables.is_history_invalid,
-    [&](vir::Module& arm) {
-      const auto black = vir::ClearValue::rgba_f32(0.0f, 0.0f, 0.0f, 1.0f);
-      return std::array{arm.clear(context.irradiance_attachment, black), arm.clear(context.distance_attachment, black)};
-    },
-    [&](vir::Module&) { return std::array{context.irradiance_attachment, context.distance_attachment}; }
-  ));
+  auto update_pressure_buffer = variables.update_pressure;
+  std::tie(context.irradiance_attachment, context.distance_attachment, update_pressure_buffer) = std::tuple_cat(
+    module.set_condition(
+      variables.is_history_invalid,
+      [&](vir::Module& arm) {
+        const auto black = vir::ClearValue::rgba_f32(0.0f, 0.0f, 0.0f, 1.0f);
+        return std::array{
+          arm.clear(context.irradiance_attachment, black),
+          arm.clear(context.distance_attachment, black),
+          arm.fill_buffer(update_pressure_buffer, 0),
+        };
+      },
+      [&](vir::Module&) {
+        return std::array{context.irradiance_attachment, context.distance_attachment, update_pressure_buffer};
+      }
+    )
+  );
 
   context.ray_data_attachment = module.transient_image({
-    .extent = GPU::ddgi_ray_data_extent(shape.ddgi_probe_count, shape.ddgi_rays_per_probe),
+    .extent = GPU::ddgi_ray_data_extent(shape.ddgi_update_budget, shape.ddgi_rays_per_probe),
     .format = vir::Format::RGBA16Sfloat,
     .name = "ddgi ray data",
   });
@@ -361,16 +371,18 @@ auto RendererInstance::record_ddgi(
       values.camera,
       context.probe_update_list_buffer,
       context.probe_update_args_buffer,
-      context.probe_requests_buffer
+      context.probe_requests_buffer,
+      update_pressure_buffer
     ) = std::tuple_cat( //
       module
         .begin_compute(
           {{context.probe_states_buffer, vir::Access::ComputeRW},
            {context.probe_volumes_buffer, vir::Access::ComputeRead},
            {values.camera, vir::Access::ComputeUniformRead},
-           {context.probe_update_list_buffer, vir::Access::ComputeRW},
+           {context.probe_update_list_buffer, vir::Access::ComputeWrite},
            {context.probe_update_args_buffer, vir::Access::ComputeRW},
-           {context.probe_requests_buffer, vir::Access::ComputeRW}}
+           {context.probe_requests_buffer, vir::Access::ComputeRW},
+           {update_pressure_buffer, vir::Access::ComputeRead}}
         )
         .with_name("ddgi select probes")
         .bind_compute_pipeline(render_context.pipeline("ddgi_select_probes"))
@@ -380,109 +392,111 @@ auto RendererInstance::record_ddgi(
         .bind_buffer(0, 3, context.probe_update_list_buffer)
         .bind_buffer(0, 4, context.probe_update_args_buffer)
         .bind_buffer(0, 5, context.probe_requests_buffer)
+        .bind_buffer(0, 6, update_pressure_buffer)
         .push_constants_from(volume.select_push)
         .dispatch_invocations(volume.select_probe_count, 1, 1)
         .end_compute()
     );
   }
 
-  context.probe_update_args_buffer = //
-    module.begin_compute({{context.probe_update_args_buffer, vir::Access::ComputeRW}})
+  std::tie(context.probe_update_args_buffer, update_pressure_buffer) = std::tuple_cat( //
+    module
+      .begin_compute(
+        {{context.probe_update_args_buffer, vir::Access::ComputeRW},
+         {update_pressure_buffer, vir::Access::ComputeWrite}}
+      )
       .with_name("ddgi build dispatch args")
       .bind_compute_pipeline(render_context.pipeline("ddgi_build_dispatch_args"))
       .bind_buffer(0, 0, context.probe_update_args_buffer)
+      .bind_buffer(0, 1, update_pressure_buffer)
+      .push_constants(shape.ddgi_update_budget)
       .dispatch(1, 1, 1)
-      .end_compute()[0];
+      .end_compute()
+  );
+  module.export_to(update_pressure_buffer, vir::Access::MemoryRW);
 
   // --- trace ---
-  for (u32 volume_index = 0; volume_index < volume_count; volume_index++) {
-    auto& volume = variables.volumes[volume_index];
-    volume.trace_push = module.declare_bytes_var(
-      stack.format("ddgi trace push {}", volume_index),
-      sizeof(DDGITracePush)
-    );
-    volume.trace_tail_push = module.declare_bytes_var(
-      stack.format("ddgi trace tail push {}", volume_index),
-      sizeof(DDGITraceTailPush)
-    );
-    volume.trace_probe_count = module.declare_u32_var(stack.format("ddgi trace volume {} probes", volume_index), 0);
+  static_assert(DDGITracePush::TOTAL_SIZE == 72);
 
-    static_assert(DDGITracePush::TOTAL_SIZE == 72);
-
-    auto trace_pass = //
-      module
-        .begin_compute(
-          {{context.ray_data_attachment, vir::Access::RayTracingWrite},
-           {context.irradiance_attachment, vir::Access::RayTracingSampled},
-           {context.distance_attachment, vir::Access::RayTracingSampled},
-           {context.tlas_buffer, vir::Access::RayTracingRead},
-           {context.probe_volumes_buffer, vir::Access::RayTracingRead},
-           {values.mesh_instances, vir::Access::RayTracingRead},
-           {values.meshes, vir::Access::RayTracingRead},
-           {values.transforms_world, vir::Access::RayTracingRead},
-           {values.materials, vir::Access::RayTracingRead},
-           {values.lights, vir::Access::RayTracingRead},
-           {context.pointspot_page_table_attachment, vir::Access::RayTracingSampled},
-           {context.vsm_physical_pages_attachment, vir::Access::RayTracingSampled},
-           {values.atmosphere, vir::Access::RayTracingRead},
-           {context.sky_view_lut_attachment, vir::Access::RayTracingSampled},
-           {context.sky_transmittance_lut_attachment, vir::Access::RayTracingSampled},
-           {context.probe_states_buffer, vir::Access::RayTracingRead},
-           {context.light_grid_buffer, vir::Access::RayTracingRead},
-           {context.pointspot_views_buffer, vir::Access::RayTracingRead},
-           {context.probe_requests_buffer, vir::Access::RayTracingRW}}
-        )
-        .with_name("ddgi trace")
-        .bind_ray_tracing_pipeline(render_context.pipeline("ddgi_trace"));
-    std::tie(
-      context.ray_data_attachment,
-      context.irradiance_attachment,
-      context.distance_attachment,
-      context.tlas_buffer,
-      context.probe_volumes_buffer,
-      values.mesh_instances,
-      values.meshes,
-      values.transforms_world,
-      values.materials,
-      values.lights,
-      context.pointspot_page_table_attachment,
-      context.vsm_physical_pages_attachment,
-      values.atmosphere,
-      context.sky_view_lut_attachment,
-      context.sky_transmittance_lut_attachment,
-      context.probe_states_buffer,
-      context.light_grid_buffer,
-      context.pointspot_views_buffer,
-      context.probe_requests_buffer
-    ) = std::tuple_cat( //
-      bind_vsm_pointspot_spec_constants(trace_pass)
-        .bind_acceleration_structure(0, 0, context.tlas_buffer, self.tlas_handle())
-        .bind_buffer(0, 1, context.probe_volumes_buffer)
-        .bind_buffer(0, 2, values.mesh_instances)
-        .bind_buffer(0, 3, values.meshes)
-        .bind_buffer(0, 4, values.transforms_world)
-        .bind_buffer(0, 5, values.materials)
-        .bind_buffer(0, 6, values.lights)
-        .bind_image(0, 7, context.sky_view_lut_attachment)
-        .bind_image(0, 8, context.sky_transmittance_lut_attachment)
-        .bind_sampler(0, 9, linear_clamped)
-        .bind_image(0, 10, context.ray_data_attachment)
-        .bind_image(0, 11, context.irradiance_attachment)
-        .bind_image(0, 12, context.distance_attachment)
-        .bind_buffer(0, 13, context.probe_states_buffer)
-        .bind_image(0, 14, context.pointspot_page_table_attachment)
-        .bind_image(0, 15, context.vsm_physical_pages_attachment)
-        .bind_buffer(0, 16, context.probe_requests_buffer)
-        .specialize_constant(0, std::to_underlying(recording.shape.scene_flags))
-        .push_constant_address(0, values.atmosphere)
-        .push_constants_from_at(8, volume.trace_push)
-        .push_constant_address(80, context.light_grid_buffer)
-        .push_constant_address(88, context.pointspot_views_buffer)
-        .push_constants_from_at(96, volume.trace_tail_push)
-        .trace_rays(variables.rays, volume.trace_probe_count, 1)
-        .end_compute()
-    );
-  }
+  auto trace_pass = //
+    module
+      .begin_compute(
+        {{context.ray_data_attachment, vir::Access::RayTracingWrite},
+         {context.irradiance_attachment, vir::Access::RayTracingSampled},
+         {context.distance_attachment, vir::Access::RayTracingSampled},
+         {context.tlas_buffer, vir::Access::RayTracingRead},
+         {context.probe_volumes_buffer, vir::Access::RayTracingRead},
+         {values.mesh_instances, vir::Access::RayTracingRead},
+         {values.meshes, vir::Access::RayTracingRead},
+         {values.transforms_world, vir::Access::RayTracingRead},
+         {values.materials, vir::Access::RayTracingRead},
+         {values.lights, vir::Access::RayTracingRead},
+         {context.pointspot_page_table_attachment, vir::Access::RayTracingSampled},
+         {context.vsm_physical_pages_attachment, vir::Access::RayTracingSampled},
+         {values.atmosphere, vir::Access::RayTracingRead},
+         {context.sky_view_lut_attachment, vir::Access::RayTracingSampled},
+         {context.sky_transmittance_lut_attachment, vir::Access::RayTracingSampled},
+         {context.probe_states_buffer, vir::Access::RayTracingRead},
+         {context.light_grid_buffer, vir::Access::RayTracingRead},
+         {context.pointspot_views_buffer, vir::Access::RayTracingRead},
+         {context.probe_requests_buffer, vir::Access::RayTracingRW},
+         {context.probe_update_list_buffer, vir::Access::RayTracingRead},
+         {context.probe_update_args_buffer, vir::Access::RayTracingRead}}
+      )
+      .with_name("ddgi trace")
+      .bind_ray_tracing_pipeline(render_context.pipeline("ddgi_trace"));
+  std::tie(
+    context.ray_data_attachment,
+    context.irradiance_attachment,
+    context.distance_attachment,
+    context.tlas_buffer,
+    context.probe_volumes_buffer,
+    values.mesh_instances,
+    values.meshes,
+    values.transforms_world,
+    values.materials,
+    values.lights,
+    context.pointspot_page_table_attachment,
+    context.vsm_physical_pages_attachment,
+    values.atmosphere,
+    context.sky_view_lut_attachment,
+    context.sky_transmittance_lut_attachment,
+    context.probe_states_buffer,
+    context.light_grid_buffer,
+    context.pointspot_views_buffer,
+    context.probe_requests_buffer,
+    context.probe_update_list_buffer,
+    context.probe_update_args_buffer
+  ) = std::tuple_cat( //
+    bind_vsm_pointspot_spec_constants(trace_pass)
+      .bind_acceleration_structure(0, 0, context.tlas_buffer, self.tlas_handle())
+      .bind_buffer(0, 1, context.probe_volumes_buffer)
+      .bind_buffer(0, 2, values.mesh_instances)
+      .bind_buffer(0, 3, values.meshes)
+      .bind_buffer(0, 4, values.transforms_world)
+      .bind_buffer(0, 5, values.materials)
+      .bind_buffer(0, 6, values.lights)
+      .bind_image(0, 7, context.sky_view_lut_attachment)
+      .bind_image(0, 8, context.sky_transmittance_lut_attachment)
+      .bind_sampler(0, 9, linear_clamped)
+      .bind_image(0, 10, context.ray_data_attachment)
+      .bind_image(0, 11, context.irradiance_attachment)
+      .bind_image(0, 12, context.distance_attachment)
+      .bind_buffer(0, 13, context.probe_states_buffer)
+      .bind_image(0, 14, context.pointspot_page_table_attachment)
+      .bind_image(0, 15, context.vsm_physical_pages_attachment)
+      .bind_buffer(0, 16, context.probe_requests_buffer)
+      .bind_buffer(0, 17, context.probe_update_list_buffer)
+      .bind_buffer(0, 18, context.probe_update_args_buffer)
+      .specialize_constant(0, std::to_underlying(recording.shape.scene_flags))
+      .push_constant_address(0, values.atmosphere)
+      .push_constants_from_at(8, variables.trace_push)
+      .push_constant_address(80, context.light_grid_buffer)
+      .push_constant_address(88, context.pointspot_views_buffer)
+      .push_constants_from_at(96, variables.trace_tail_push)
+      .trace_rays(variables.rays, shape.ddgi_update_budget, 1)
+      .end_compute()
+  );
 
   // --- relocate ---
   std::tie(

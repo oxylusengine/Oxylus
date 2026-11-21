@@ -12,10 +12,11 @@ import rmvsm;
 [[vk::constant_id(0)]] const u32 scene_flags = 0;
 
 [[vk::binding(10, 0)]] RWTexture2D<f32x4, 1, ImageFormat.RGBA16F> ray_data;
+[[vk::binding(17, 0)]] StructuredBuffer<u32> probe_update_list;
+[[vk::binding(18, 0)]] StructuredBuffer<ProbeUpdateArgs> probe_update_args;
 
 struct TraceConstants {
     Atmosphere *atmosphere;
-    u32 volume_index;
     u32 volume_count;
     u32 rays_per_probe;
     u32 frame_index;
@@ -29,9 +30,9 @@ struct TraceConstants {
     f32 sun_intensity;
     f32x3 ambient_color;
     f32 max_ray_radiance;
+    u32 radiance_atlas_y_offset;
     LightGridCell *light_grid;
     VSMPointSpotView *pointspot_views;
-    u32 radiance_atlas_y_offset;
     u32 distance_culling_enabled;
     f32x3 light_grid_origin;
 };
@@ -43,16 +44,15 @@ struct TraceConstants {
 [[shader("raygeneration")]]
 [[require(spvRayTracingKHR)]]
 func rgs_main() -> void {
-    let volume = probe_volumes[constants.volume_index];
     let ray_index = DispatchRaysIndex().x;
-    let probe_index = DispatchRaysIndex().y;
-    if (ray_index >= constants.rays_per_probe || probe_index >= volume.probe_count) {
+    let slot = DispatchRaysIndex().y;
+    if (ray_index >= constants.rays_per_probe || slot >= probe_update_args[0].count) {
         return;
     }
 
-    if (!probe_updates_this_frame(probe_states[volume.probe_offset + probe_index].flags)) {
-        return;
-    }
+    let entry = probe_update_list[slot];
+    let volume = probe_volumes[probe_update_entry_volume(entry)];
+    let probe_index = probe_update_entry_index(entry);
 
     let origin = probe_world_position(volume, probe_states, probe_index);
     let direction = probe_ray_direction(ray_index, constants.rays_per_probe, constants.frame_index);
@@ -83,7 +83,7 @@ func rgs_main() -> void {
 
     u32 ray_data_width, ray_data_height;
     ray_data.GetDimensions(ray_data_width, ray_data_height);
-    let ray_origin = ray_data_row_origin(volume.probe_offset + probe_index, constants.rays_per_probe, ray_data_width);
+    let ray_origin = ray_data_row_origin(slot, constants.rays_per_probe, ray_data_width);
 
     ray_data[ray_origin + u32x2(ray_index, 0)] = f32x4(radiance, payload.hit_distance);
 }
@@ -97,9 +97,10 @@ func closesthit_main(inout ProbeRayPayload payload, in BuiltInTriangleIntersecti
         return;
     }
 
-    let volume = probe_volumes[constants.volume_index];
+    let entry = probe_update_list[DispatchRaysIndex().y];
+    let volume = probe_volumes[probe_update_entry_volume(entry)];
     let direction = WorldRayDirection();
-    let probe_flags = probe_states[volume.probe_offset + DispatchRaysIndex().y].flags;
+    let probe_flags = probe_states[volume.probe_offset + probe_update_entry_index(entry)].flags;
     let request_mode = select(probe_is_requested_directly(probe_flags), PROBE_REQUEST_INDIRECT, PROBE_REQUEST_NONE);
 
     let use_radiance_cache = constants.distance_culling_enabled != 0 &&

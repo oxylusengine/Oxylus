@@ -53,7 +53,7 @@ func cs_main(
 
     u32 ray_data_width, ray_data_height;
     ray_data.GetDimensions(ray_data_width, ray_data_height);
-    let ray_origin = ray_data_row_origin(probe_row, rays_per_probe, ray_data_width);
+    let ray_origin = ray_data_row_origin(list_index, rays_per_probe, ray_data_width);
     let rotation = probe_ray_rotation(frame_index);
 
     for (u32 ray_index = 0; ray_index < rays_per_probe; ray_index++) {

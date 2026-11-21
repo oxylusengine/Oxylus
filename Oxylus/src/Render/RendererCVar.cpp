@@ -182,6 +182,8 @@ auto RendererCVar::init(this RendererCVar& self) -> void {
   );
   self.cvar_ddgi_probe_requests
     .init(self.system, "rr.ddgi_probe_requests", "update probes only while something samples them", 1);
+  self.cvar_ddgi_max_probe_updates
+    .init(self.system, "rr.ddgi_max_probe_updates", "most probes retraced per frame, the rest wait", 16384);
   self.cvar_ddgi_probe_relocation
     .init(self.system, "rr.ddgi_probe_relocation", "move probes out of the geometry they are buried in", 1);
   self.cvar_ddgi_min_frontface_distance
@@ -361,6 +363,7 @@ auto RendererCVar::to_json(this const RendererCVar& self, JsonWriter& writer) ->
   writer["probe_debug_radius"] = self.cvar_ddgi_probe_debug_radius.get();
   writer["distance_culling"] = self.cvar_ddgi_distance_culling.as_bool();
   writer["probe_requests"] = self.cvar_ddgi_probe_requests.as_bool();
+  writer["max_probe_updates"] = self.cvar_ddgi_max_probe_updates.get();
   writer["visibility_floor"] = self.cvar_ddgi_visibility_floor.get();
   writer["visibility_power"] = self.cvar_ddgi_visibility_power.get();
   writer["facing_bias"] = self.cvar_ddgi_facing_bias.get();
@@ -561,6 +564,9 @@ auto RendererCVar::from_json(this const RendererCVar& self, simdjson::ondemand::
     auto probe_requests_obj = ddgi_obj["probe_requests"];
     if (!probe_requests_obj.error())
       self.cvar_ddgi_probe_requests.set(probe_requests_obj.get_bool());
+    if (auto max_probe_updates = ddgi_obj["max_probe_updates"]; !max_probe_updates.error()) {
+      self.cvar_ddgi_max_probe_updates.set(static_cast<i32>(max_probe_updates.get_int64()));
+    }
     if (auto floor = ddgi_obj["visibility_floor"]; !floor.error()) {
       self.cvar_ddgi_visibility_floor.set(static_cast<f32>(floor.get_double()));
     }
