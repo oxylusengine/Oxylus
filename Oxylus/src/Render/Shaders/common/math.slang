@@ -61,13 +61,26 @@ public func draine_phase(f32 alpha, f32 g, f32 cos_theta) -> f32 {
            ((1.0 + (alpha * cos_theta * cos_theta)) / (1.0 + (alpha * (1.0 / 3.0) * (1.0 + (2.0 * g * g)))));
 }
 
-public func henyey_greenstein_draine_phase(f32 g, f32 cos_theta) -> f32 {
-    const f32 g_hg = exp(-(0.0990567 / (g - 1.67154)));
-    const f32 g_d = exp(-(2.20679 / (g + 3.91029)) - 0.428934);
-    const f32 alpha = exp(3.62489 - (8.29288 / (g + 5.52825)));
-    const f32 w_d = exp(-(0.599085 / (g - 0.641583)) - 0.665888);
+public struct HenyeyGreensteinDraineParams {
+    public f32 g_hg;
+    public f32 g_d;
+    public f32 alpha;
+    public f32 w_d;
+};
 
-    return lerp(draine_phase(0, g_hg, cos_theta), draine_phase(alpha, g_d, cos_theta), w_d);
+public func henyey_greenstein_draine_params(f32 droplet_diameter_um) -> HenyeyGreensteinDraineParams {
+    const f32 g = droplet_diameter_um;
+    HenyeyGreensteinDraineParams result;
+    result.g_hg = exp(-(0.0990567 / (g - 1.67154)));
+    result.g_d = exp(-(2.20679 / (g + 3.91029)) - 0.428934);
+    result.alpha = exp(3.62489 - (8.29288 / (g + 5.52825)));
+    result.w_d = exp(-(0.599085 / (g - 0.641583)) - 0.665888);
+    return result;
+}
+
+public func henyey_greenstein_draine_phase(f32 g, f32 cos_theta) -> f32 {
+    const let params = henyey_greenstein_draine_params(g);
+    return lerp(draine_phase(0, params.g_hg, cos_theta), draine_phase(params.alpha, params.g_d, cos_theta), params.w_d);
 }
 
 /// GENERAL MATH

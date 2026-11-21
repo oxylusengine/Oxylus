@@ -153,6 +153,8 @@ auto RendererCVar::init(this RendererCVar& self) -> void {
   self.cvar_ddgi_probe_debug_radius
     .init(self.system, "rr.ddgi_probe_debug_radius", "world space radius of debug drawn probes", 0.1f);
 
+  self.cvar_clouds_neural_ms.init(self.system, "clouds.neural_ms", "learned multiple scattering for clouds", 1);
+
   self.cvar_bloom_enable.init(self.system, "pp.bloom", "use bloom", 1);
   self.cvar_bloom_threshold.init(self.system, "pp.bloom_threshold", "bloom threshold", 1.0f);
   self.cvar_bloom_soft_threshold.init(self.system, "pp.bloom_soft_threshold", "bloom soft threshold", 0.125f);
@@ -258,6 +260,10 @@ auto RendererCVar::to_json(this const RendererCVar& self, JsonWriter& writer) ->
   writer["intensity"] = self.cvar_ddgi_intensity.get();
   writer["probe_debug_radius"] = self.cvar_ddgi_probe_debug_radius.get();
   writer["distance_culling"] = self.cvar_ddgi_distance_culling.as_bool();
+  writer.end_obj();
+
+  writer["clouds"].begin_obj();
+  writer["neural_ms"] = self.cvar_clouds_neural_ms.as_bool();
   writer.end_obj();
 
   writer["bloom"].begin_obj();
@@ -380,6 +386,13 @@ auto RendererCVar::from_json(this const RendererCVar& self, simdjson::ondemand::
     auto distance_culling_obj = ddgi_obj["distance_culling"];
     if (!distance_culling_obj.error())
       self.cvar_ddgi_distance_culling.set(distance_culling_obj.get_bool());
+  }
+
+  auto clouds_obj = json["clouds"];
+  if (!clouds_obj.error()) {
+    auto neural_ms_obj = clouds_obj["neural_ms"];
+    if (!neural_ms_obj.error())
+      self.cvar_clouds_neural_ms.set(neural_ms_obj.get_bool());
   }
 
   auto bloom_obj = json["bloom"];

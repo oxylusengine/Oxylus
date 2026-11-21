@@ -40,7 +40,12 @@ auto RendererInstance::bind_atmosphere_variables(
   );
   program.set_bytes(
     variables.sky_cubemap_push,
-    SkyCubemapPush(self.directional_light.direction, self.directional_light.intensity, 0.15f, num_frames)
+    SkyCubemapPush(
+      self.directional_light.direction,
+      self.directional_light.intensity,
+      GPU::SKY_IBL_SUN_AMBIENT,
+      num_frames
+    )
   );
   program.set_bytes(
     variables.aerial_push,

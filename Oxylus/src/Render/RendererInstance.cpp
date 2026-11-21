@@ -557,18 +557,22 @@ RendererInstance::RendererInstance(Scene& owner_scene, Renderer& parent_renderer
   cloud_shape_noise = Texture::create({
     .format = vir::Format::RGBA8Unorm,
     .extent = {.width = 128, .height = 128, .depth = 128},
+    .level_count = CloudContext::SHAPE_NOISE_LEVEL_COUNT,
     .image_type = vir::ImageType::e3D,
-    .usage = vir::ImageUsageFlags::Sampled | vir::ImageUsageFlags::Storage,
+    .usage = vir::ImageUsageFlags::Sampled | vir::ImageUsageFlags::Storage | vir::ImageUsageFlags::TransferSrc |
+             vir::ImageUsageFlags::TransferDst,
     .view_type = vir::ImageViewType::e3D,
     .sampler_info = LinearSamplerRepeated,
   });
   OX_ASSERT(cloud_shape_noise);
 
   cloud_weather_map = Texture::create({
-    .format = vir::Format::RGBA8Unorm,
+    .format = vir::Format::RGBA16Unorm,
     .extent = {.width = 512, .height = 512, .depth = 1},
     .layer_count = GPU::CLOUD_LAYER_COUNT,
-    .usage = vir::ImageUsageFlags::Sampled | vir::ImageUsageFlags::Storage,
+    .level_count = CloudContext::WEATHER_LEVEL_COUNT,
+    .usage = vir::ImageUsageFlags::Sampled | vir::ImageUsageFlags::Storage | vir::ImageUsageFlags::TransferSrc |
+             vir::ImageUsageFlags::TransferDst,
     .view_type = vir::ImageViewType::e2DArray,
     .sampler_info = LinearSamplerRepeated,
   });
@@ -1030,7 +1034,7 @@ auto RendererInstance::render(
   if (ticket && shape.has_clouds) {
     self.cloud_shape_noise_dirty = false;
     self.cloud_weather_dirty = false;
-    self.cloud_baked_seeds = self.cloud_seeds;
+    self.cloud_baked_weather_hashes = self.cloud_weather_hashes;
   }
   if (ticket && (shape.scene_flags & GPU::SceneFlags::HasColorGrading) != 0) {
     self.color_grading_baked_settings = self.color_grading_settings;
@@ -1263,6 +1267,11 @@ auto RendererInstance::prepare_frame_params(
     params.fsr3_history_ping = self.fsr3_history_ping;
   }
 
+  if (shape.has_clouds && shape.has_atmosphere && shape.has_directional_light && !shape.is_transparent) {
+    self.allocate_cloud_reference_resources(shape.render_size);
+  }
+  self.update_cloud_reference(shape);
+
   params.sssr_reset = false;
   if (shape.has_sssr) {
     self.allocate_sssr_resources(shape.render_size);
@@ -1438,6 +1447,7 @@ auto RendererInstance::bind_frame(
     auto params = self.cloud_params;
     params.sun_direction = self.directional_light.direction;
     params.sun_intensity = self.directional_light.intensity;
+    params.sky_cube_sun_ambient = GPU::SKY_IBL_SUN_AMBIENT;
     // only a temporal upscaler averages the dither, it stays put otherwise so the noise doesn't crawl
     params.frame_index = self.jitter_frame_index;
     auto staging = render_context.upload_frame_buffer(host_bytes(params), "clouds");
@@ -2532,6 +2542,7 @@ auto RendererInstance::record_frame(
       .sky_transmittance_lut_attachment = sky_transmittance_lut_attachment,
       .sky_multiscatter_lut_attachment = sky_multiscatter_lut_attachment,
       .sky_cubemap_attachment = sky_cubemap_attachment,
+      .sky_view_lut_attachment = sky_view_lut_attachment,
       .camera_buffer = values.camera,
       .atmosphere_buffer = values.atmosphere,
     };
@@ -2542,6 +2553,7 @@ auto RendererInstance::record_frame(
     sky_transmittance_lut_attachment = cloud_context.sky_transmittance_lut_attachment;
     sky_multiscatter_lut_attachment = cloud_context.sky_multiscatter_lut_attachment;
     sky_cubemap_attachment = cloud_context.sky_cubemap_attachment;
+    sky_view_lut_attachment = cloud_context.sky_view_lut_attachment;
     values.camera = cloud_context.camera_buffer;
     values.atmosphere = cloud_context.atmosphere_buffer;
     cloud_shape_noise_attachment = cloud_context.shape_noise_attachment;
@@ -3377,25 +3389,32 @@ auto RendererInstance::update(this RendererInstance& self, RendererInstanceUpdat
 
   // accumulated in double so hours of wind don't eat the offset's precision
   const auto cloud_delta_time = static_cast<f64>(App::get_timestep().get_millis()) * 0.001;
+  const auto is_cloud_reference_active = is_cloud_reference_view(
+                                           static_cast<GPU::DebugView>(cvar.cvar_debug_view.get())
+                                         ) &&
+                                         cvar.cvar_enable_debug_renderer.as_bool();
   self.cloud_params.layer_count = static_cast<u32>(cloud_layers.size());
+  self.cloud_params.ms_model = cvar.cvar_clouds_neural_ms.as_bool() ? GPU::CloudMsModel::Neural
+                                                                    : GPU::CloudMsModel::Octaves;
+  self.cloud_weather_hashes = {};
   for (auto slot = 0_u32; slot < cloud_layers.size(); slot++) {
     const auto& cloud_info = cloud_layers[slot];
     auto& layer = self.cloud_params.layers[slot];
     layer = cloud_layer_from_component(cloud_info);
     layer.weather_slice = slot;
-    self.cloud_seeds[slot] = cloud_info.seed;
+    self.cloud_weather_hashes[slot] = cloud_weather_hash(layer);
 
     const auto wind_delta = glm::dvec2(layer.wind_direction) *
                             (static_cast<f64>(cloud_info.wind_speed_mps) * 0.001 * cloud_delta_time);
-    self.cloud_wind_offsets_km[slot] += wind_delta;
+    self.cloud_wind_offsets_km[slot] += wind_delta * (is_cloud_reference_active ? 0.0 : 1.0);
     layer.wind_offset_km = glm::vec2(self.cloud_wind_offsets_km[slot]);
     layer.weather_offset_km = glm::vec2(self.cloud_wind_offsets_km[slot] * static_cast<f64>(cloud_info.weather_drift));
-    layer.wind_frame_delta_km = glm::vec2(wind_delta);
+    layer.wind_frame_delta_km = glm::vec2(wind_delta * (is_cloud_reference_active ? 0.0 : 1.0));
   }
 
   if (!cloud_layers.empty()) {
     self.gpu_scene_flags |= GPU::SceneFlags::HasClouds;
-    if (self.cloud_seeds != self.cloud_baked_seeds) {
+    if (self.cloud_weather_hashes != self.cloud_baked_weather_hashes) {
       self.cloud_weather_dirty = true;
     }
   }

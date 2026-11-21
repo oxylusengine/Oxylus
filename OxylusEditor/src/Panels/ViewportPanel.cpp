@@ -1125,7 +1125,9 @@ auto ViewportPanel::draw_render_settings(this ViewportPanel& self, SettingsUI& u
         "Reactive Mask",
         "Cloud Optical Depth",
         "Cloud Weather Map",
-        "Cloud Shape Noise"
+        "Cloud Shape Noise",
+        "Cloud Reference",
+        "Cloud Reference Split"
       };
       ui.combo("Visualization", cvar_sys.cvar_debug_view, debug_views);
     }
@@ -1262,6 +1264,14 @@ auto ViewportPanel::draw_render_settings(this ViewportPanel& self, SettingsUI& u
       "Keep culling against the current view so you can move away and inspect the result"
     );
     ui.end_advanced();
+  });
+
+  ui.section({.name = "Clouds"}, [&] {
+    ui.checkbox(
+      "Neural Multiple Scattering",
+      cvar_sys.cvar_clouds_neural_ms,
+      "Light the clouds with a network trained on the path tracer instead of scattering octaves"
+    );
   });
 
   ui.section({.name = "Bloom", .toggle = &cvar_sys.cvar_bloom_enable}, [&] {

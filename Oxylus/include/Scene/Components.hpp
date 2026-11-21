@@ -293,47 +293,50 @@ struct AtmosphereComponent {
   glm::vec3 ozone_absorption = {0.650f, 1.881f, 0.085f};
   f32 ozone_height = 25.0f;
   f32 ozone_thickness = 15.0f;
-  f32 aerial_perspective_start_km = 8.0f;
+  f32 aerial_perspective_start_km = 0.8f;
   f32 aerial_perspective_exposure = 1.0f;
 };
 
 struct CloudComponent {
-  u32 seed = 79;
-  f32 coverage = 0.35f;
-  f32 cloud_type = 0.7f;
-  f32 type_variation = 0.5f;
-  f32 layer_bottom_km = 3.0f;
-  f32 layer_thickness_km = 1.6f;
+  GPU::CloudForm form = GPU::CloudForm::Cumuliform;
+  GPU::CloudPhase phase = GPU::CloudPhase::Water;
+  u32 seed = 8;
+  f32 layer_bottom_km = 1.5f;
+  f32 layer_thickness_km = 3.0f;
+  f32 coverage = 0.25f;
+  f32 coverage_variation = 0.5f;
   f32 weather_extent_km = 48.0f;
-  f32 shape_noise_scale_km = 6.0f;
+
+  f32 cloud_size_km = 1.0f;
+  f32 size_spread = 0.8f;
+  f32 aspect = 0.8f;
+  f32 aspect_spread = 0.35f;
+
+  f32 water_content_g_m3 = 0.5f;
+  f32 effective_radius_um = 7.0f;
+  f32 base_water_fraction = 0.25f;
+
+  f32 billow_scale_km = 2.9f;
+  f32 billow_depth_km = 0.6f;
+  f32 detail_scale_km = 0.8f;
+  f32 detail_depth_km = 0.08f;
+  f32 edge_width_km = 0.07f;
   f32 edge_softness = 0.15f;
-  f32 extinction_per_km = 31.0f;
-  u32 max_steps = 256;
-  f32 step_scale = 1.0f;
-  f32 light_step_km = 0.08f;
-  f32 max_distance_km = 60.0f;
-  f32 detail_noise_scale_km = 1.6f;
-  f32 detail_strength = 0.65f;
-  f32 detail_mix = 0.5f;
-  f32 curl_noise_scale_km = 4.0f;
-  f32 curl_strength_km = 0.5f;
-  f32 detail_distance_km = 20.0f;
-  f32 powder_strength = 0.75f;
-  f32 droplet_diameter_um = 20.0f;
-  f32 ms_contribution = 0.7f;
-  f32 ms_occlusion = 0.7f;
-  f32 ms_eccentricity = 0.5f;
-  f32 ms_forward_g = 0.85f;
-  f32 ms_backward_g = 0.5f;
-  f32 ms_backward_weight = 0.5f;
-  f32 ambient_strength = 1.0f;
+  f32 dome_roundness = 3.0f;
+  f32 curl_scale_km = 4.0f;
+  f32 curl_strength_km = 0.1f;
+
   f32 wind_direction_degrees = 0.0f;
   f32 wind_skew_km = 0.5f;
   f32 wind_stretch = 1.0f;
   f32 wind_veer_degrees = 0.0f;
   f32 wind_speed_mps = 0.0f;
-  f32 weather_drift = 14.95f;
-  f32 wispiness = 0.3f;
+  f32 weather_drift = 12.75f;
+
+  u32 max_steps = 256;
+  f32 step_scale = 1.0f;
+  f32 max_distance_km = 80.0f;
+  f32 detail_distance_km = 25.0f;
 
   static auto stratus() -> CloudComponent;
   static auto cumulus() -> CloudComponent;

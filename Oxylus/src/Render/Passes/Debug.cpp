@@ -52,9 +52,11 @@ auto RendererInstance::apply_debug_view(
   const auto& shape = recording.shape;
   const auto debug_view = shape.debug_view;
   switch (debug_view) {
-    case GPU::DebugView::CloudOpticalDepth:
-    case GPU::DebugView::CloudWeatherMap  :
-    case GPU::DebugView::CloudShapeNoise  : {
+    case GPU::DebugView::CloudOpticalDepth  :
+    case GPU::DebugView::CloudWeatherMap    :
+    case GPU::DebugView::CloudShapeNoise    :
+    case GPU::DebugView::CloudReference     :
+    case GPU::DebugView::CloudReferenceSplit: {
       return dst;
     }
     default: break;

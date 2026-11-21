@@ -72,6 +72,36 @@ path = "passes/clouds_apply.slang"
 entry_points = ["cs_main"]
 
 [[shader_sessions.programs]]
+name = "cloud_shadow_volume"
+path = "passes/cloud_shadow_volume.slang"
+entry_points = ["cs_main"]
+
+[[shader_sessions.programs]]
+name = "cloud_shadow_near_volume"
+path = "passes/cloud_shadow_near_volume.slang"
+entry_points = ["cs_main"]
+
+[[shader_sessions.programs]]
+name = "cloud_density_probe"
+path = "passes/cloud_density_probe.slang"
+entry_points = ["cs_main"]
+
+[[shader_sessions.programs]]
+name = "cloud_sun_probe"
+path = "passes/cloud_sun_probe.slang"
+entry_points = ["cs_main"]
+
+[[shader_sessions.programs]]
+name = "clouds_reference"
+path = "passes/clouds_reference.slang"
+entry_points = ["cs_main"]
+
+[[shader_sessions.programs]]
+name = "cloud_ms_capture"
+path = "passes/cloud_ms_capture.slang"
+entry_points = ["cs_main"]
+
+[[shader_sessions.programs]]
 name = "sky_view"
 path = "passes/sky_view.slang"
 entry_points = ["cs_main"]

@@ -78,6 +78,8 @@ struct RendererCVar {
   AutoCVar_Float cvar_ddgi_intensity;
   AutoCVar_Float cvar_ddgi_probe_debug_radius;
 
+  AutoCVar_Int cvar_clouds_neural_ms;
+
   AutoCVar_Int cvar_bloom_enable;
   AutoCVar_Float cvar_bloom_threshold;
   AutoCVar_Float cvar_bloom_soft_threshold;

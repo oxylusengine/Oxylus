@@ -3,106 +3,134 @@
 #include "Scene/ComponentRegistry.hpp"
 
 namespace ox {
+// extinction follows from the water content over the effective radius, so the microphysics below sets how dense each
+// form looks. water clouds grow their content with height, the base fraction stands in for the smaller droplets there
+
+// continental stratus nebulosus, an overcast deck a few hundred metres up
 auto CloudComponent::stratus() -> CloudComponent {
   auto cloud = CloudComponent{};
+  cloud.form = GPU::CloudForm::Stratiform;
   cloud.seed = 13;
-  cloud.coverage = 0.35f;
-  cloud.cloud_type = 1.0f;
-  cloud.type_variation = 0.2f;
-  cloud.layer_bottom_km = 1.6f;
-  cloud.layer_thickness_km = 0.35f;
-  cloud.shape_noise_scale_km = 12.0f;
+  cloud.layer_bottom_km = 0.3f;
+  cloud.layer_thickness_km = 0.5f;
+  cloud.coverage = 0.95f;
+  cloud.coverage_variation = 0.2f;
+  cloud.water_content_g_m3 = 0.25f;
+  cloud.effective_radius_um = 7.0f;
+  cloud.base_water_fraction = 0.2f;
+  cloud.billow_scale_km = 12.0f;
+  cloud.detail_scale_km = 1.5f;
+  cloud.detail_depth_km = 0.05f;
+  cloud.edge_width_km = 0.05f;
   cloud.edge_softness = 0.35f;
-  cloud.extinction_per_km = 15.0f;
-  cloud.detail_strength = 0.4f;
+  cloud.curl_scale_km = 4.0f;
   cloud.curl_strength_km = 0.6f;
-  cloud.wispiness = 0.5f;
   cloud.wind_stretch = 2.0f;
+  cloud.max_distance_km = 60.0f;
   return cloud;
 }
 
+// continental fair weather cumulus, humilis to mediocris, based at the lifting condensation level and capped by the
+// inversion
 auto CloudComponent::cumulus() -> CloudComponent {
   auto cloud = CloudComponent{};
-  cloud.seed = 110;
-  cloud.coverage = 0.3f;
-  cloud.layer_bottom_km = 4.4f;
-  cloud.edge_softness = 0.25f;
-  cloud.curl_noise_scale_km = 7.1f;
-  cloud.powder_strength = 0.95f;
-  cloud.wind_speed_mps = 10.0f;
-  cloud.wispiness = 1.0f;
+  cloud.seed = 8;
+  cloud.layer_bottom_km = 1.5f;
+  cloud.layer_thickness_km = 3.0f;
+  cloud.coverage = 0.25f;
+  cloud.cloud_size_km = 1.0f;
+  cloud.size_spread = 0.8f;
+  cloud.aspect = 0.8f;
+  cloud.aspect_spread = 0.35f;
+  cloud.water_content_g_m3 = 0.5f;
+  cloud.effective_radius_um = 7.0f;
+  cloud.base_water_fraction = 0.25f;
   return cloud;
 }
 
-// mid level mackerel sky, patches of small cells
+// altocumulus stratiformis, a sheet of supercooled droplet cloudlets 1 to 5 degrees across seen from below
 auto CloudComponent::altocumulus() -> CloudComponent {
   auto cloud = CloudComponent{};
   cloud.seed = 57;
-  cloud.coverage = 0.3f;
-  cloud.cloud_type = 0.6f;
-  cloud.type_variation = 0.4f;
-  cloud.layer_bottom_km = 6.2f;
-  cloud.layer_thickness_km = 0.6f;
+  cloud.layer_bottom_km = 4.0f;
+  cloud.layer_thickness_km = 0.4f;
+  cloud.coverage = 0.5f;
   cloud.weather_extent_km = 12.0f;
-  cloud.shape_noise_scale_km = 2.5f;
-  cloud.edge_softness = 0.2f;
-  cloud.extinction_per_km = 18.0f;
-  cloud.detail_noise_scale_km = 0.4f;
-  cloud.detail_strength = 0.5f;
-  cloud.curl_noise_scale_km = 3.0f;
-  cloud.curl_strength_km = 0.4f;
-  cloud.wispiness = 0.4f;
+  cloud.cloud_size_km = 0.3f;
+  cloud.size_spread = 0.6f;
+  cloud.aspect = 0.5f;
+  cloud.aspect_spread = 0.4f;
+  cloud.dome_roundness = 2.0f;
+  cloud.water_content_g_m3 = 0.15f;
+  cloud.effective_radius_um = 6.0f;
+  cloud.base_water_fraction = 0.25f;
+  cloud.billow_scale_km = 0.5f;
+  cloud.billow_depth_km = 0.03f;
+  cloud.detail_scale_km = 0.2f;
+  cloud.detail_depth_km = 0.015f;
+  cloud.edge_width_km = 0.025f;
+  cloud.curl_scale_km = 3.0f;
+  cloud.curl_strength_km = 0.05f;
   cloud.wind_stretch = 1.3f;
   cloud.wind_skew_km = 0.2f;
   cloud.max_distance_km = 80.0f;
+  cloud.detail_distance_km = 12.0f;
   return cloud;
 }
 
-// high, thin ripples of tiny cells
+// cirrocumulus, a thin ice sheet of grains under a degree across
 auto CloudComponent::cirrocumulus() -> CloudComponent {
   auto cloud = CloudComponent{};
+  cloud.phase = GPU::CloudPhase::Ice;
   cloud.seed = 67;
-  cloud.coverage = 0.28f;
-  cloud.cloud_type = 0.6f;
-  cloud.type_variation = 0.3f;
   cloud.layer_bottom_km = 7.0f;
-  cloud.layer_thickness_km = 0.25f;
+  cloud.layer_thickness_km = 0.3f;
+  cloud.coverage = 0.4f;
   cloud.weather_extent_km = 8.0f;
-  cloud.shape_noise_scale_km = 1.5f;
-  cloud.edge_softness = 0.25f;
-  cloud.extinction_per_km = 6.0f;
-  cloud.detail_noise_scale_km = 0.3f;
-  cloud.detail_strength = 0.6f;
-  cloud.curl_noise_scale_km = 2.0f;
-  cloud.curl_strength_km = 0.3f;
-  cloud.wispiness = 0.7f;
+  cloud.cloud_size_km = 0.15f;
+  cloud.size_spread = 0.5f;
+  cloud.aspect = 1.0f;
+  cloud.aspect_spread = 0.3f;
+  cloud.dome_roundness = 2.0f;
+  cloud.water_content_g_m3 = 0.03f;
+  cloud.effective_radius_um = 15.0f;
+  cloud.base_water_fraction = 0.4f;
+  cloud.billow_scale_km = 0.3f;
+  cloud.billow_depth_km = 0.015f;
+  cloud.detail_scale_km = 0.1f;
+  cloud.detail_depth_km = 0.008f;
+  cloud.edge_width_km = 0.02f;
+  cloud.curl_scale_km = 2.0f;
+  cloud.curl_strength_km = 0.03f;
   cloud.wind_stretch = 1.5f;
   cloud.wind_skew_km = 0.0f;
-  cloud.powder_strength = 0.3f;
   cloud.max_distance_km = 100.0f;
+  cloud.detail_distance_km = 12.0f;
   return cloud;
 }
 
+// mid-latitude cirrus fibratus, optically thin with an optical depth around 0.5, drawn out along the upper wind
 auto CloudComponent::cirrus() -> CloudComponent {
   auto cloud = CloudComponent{};
+  cloud.form = GPU::CloudForm::Cirriform;
+  cloud.phase = GPU::CloudPhase::Ice;
   cloud.seed = 41;
-  cloud.coverage = 0.42f;
-  cloud.cloud_type = 1.0f;
-  cloud.type_variation = 0.3f;
   cloud.layer_bottom_km = 9.0f;
-  cloud.layer_thickness_km = 0.4f;
+  cloud.layer_thickness_km = 2.0f;
+  cloud.coverage = 0.4f;
   cloud.weather_extent_km = 64.0f;
-  cloud.shape_noise_scale_km = 12.0f;
+  cloud.water_content_g_m3 = 0.01f;
+  cloud.effective_radius_um = 35.0f;
+  cloud.base_water_fraction = 0.5f;
+  cloud.billow_scale_km = 12.0f;
+  cloud.detail_scale_km = 1.5f;
+  cloud.detail_depth_km = 0.1f;
+  cloud.edge_width_km = 0.09f;
   cloud.edge_softness = 0.3f;
-  cloud.extinction_per_km = 3.0f;
-  cloud.detail_noise_scale_km = 1.5f;
-  cloud.detail_strength = 0.8f;
-  cloud.curl_noise_scale_km = 6.0f;
+  cloud.curl_scale_km = 6.0f;
   cloud.curl_strength_km = 1.5f;
-  cloud.wispiness = 1.0f;
   cloud.wind_stretch = 6.0f;
   cloud.wind_skew_km = 0.0f;
-  cloud.powder_strength = 0.2f;
   cloud.max_distance_km = 120.0f;
   return cloud;
 }
@@ -150,6 +178,8 @@ CoreComponentsModule::CoreComponentsModule(flecs::world& world) {
   registry.bind_enum<VehicleComponent::CollisionMode>("VehicleCollisionMode");
   registry.bind_enum<GPU::TonemapType>("TonemapType");
   registry.bind_enum<LensPreset>("LensPreset");
+  registry.bind_enum<GPU::CloudForm>("CloudForm");
+  registry.bind_enum<GPU::CloudPhase>("CloudPhase");
 
   {
     using C = TransformComponent;
@@ -318,42 +348,40 @@ CoreComponentsModule::CoreComponentsModule(flecs::world& world) {
   {
     using C = CloudComponent;
     registry.bind<
+      &C::form,
+      &C::phase,
       &C::seed,
-      &C::coverage,
-      &C::cloud_type,
-      &C::type_variation,
       &C::layer_bottom_km,
       &C::layer_thickness_km,
+      &C::coverage,
+      &C::coverage_variation,
       &C::weather_extent_km,
-      &C::shape_noise_scale_km,
+      &C::cloud_size_km,
+      &C::size_spread,
+      &C::aspect,
+      &C::aspect_spread,
+      &C::water_content_g_m3,
+      &C::effective_radius_um,
+      &C::base_water_fraction,
+      &C::billow_scale_km,
+      &C::billow_depth_km,
+      &C::detail_scale_km,
+      &C::detail_depth_km,
+      &C::edge_width_km,
       &C::edge_softness,
-      &C::extinction_per_km,
-      &C::max_steps,
-      &C::step_scale,
-      &C::light_step_km,
-      &C::max_distance_km,
-      &C::detail_noise_scale_km,
-      &C::detail_strength,
-      &C::detail_mix,
-      &C::curl_noise_scale_km,
+      &C::dome_roundness,
+      &C::curl_scale_km,
       &C::curl_strength_km,
-      &C::detail_distance_km,
-      &C::powder_strength,
-      &C::droplet_diameter_um,
-      &C::ms_contribution,
-      &C::ms_occlusion,
-      &C::ms_eccentricity,
-      &C::ms_forward_g,
-      &C::ms_backward_g,
-      &C::ms_backward_weight,
-      &C::ambient_strength,
       &C::wind_direction_degrees,
       &C::wind_skew_km,
       &C::wind_stretch,
       &C::wind_veer_degrees,
       &C::wind_speed_mps,
       &C::weather_drift,
-      &C::wispiness>();
+      &C::max_steps,
+      &C::step_scale,
+      &C::max_distance_km,
+      &C::detail_distance_km>();
   }
 
   {

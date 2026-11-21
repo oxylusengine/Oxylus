@@ -927,8 +927,10 @@ struct ShadowVariables {
 struct CloudVariables {
   vir::ValueID is_shape_noise_dirty = vir::ValueID::Invalid;
   vir::ValueID is_weather_dirty = vir::ValueID::Invalid;
-  vir::ValueID weather_push = vir::ValueID::Invalid;
   vir::ValueID params = vir::ValueID::Invalid;
+  vir::ValueID reference_push = vir::ValueID::Invalid;
+  vir::ValueID reference_radiance = vir::ValueID::Invalid;
+  vir::ValueID reference_distance = vir::ValueID::Invalid;
 };
 
 struct LensFlareVariables {
@@ -949,6 +951,10 @@ struct LensFlareContext {
 };
 
 struct CloudContext {
+  // the filtered density reads mips of the weather map and the base shape
+  constexpr static u32 SHAPE_NOISE_LEVEL_COUNT = 8;
+  constexpr static u32 WEATHER_LEVEL_COUNT = 10;
+
   vir::ValueID shape_noise_attachment = vir::ValueID::Invalid;
   vir::ValueID weather_attachment = vir::ValueID::Invalid;
   vir::ValueID detail_noise_attachment = vir::ValueID::Invalid;
@@ -959,6 +965,12 @@ struct CloudContext {
   vir::ValueID sky_transmittance_lut_attachment = vir::ValueID::Invalid;
   vir::ValueID sky_multiscatter_lut_attachment = vir::ValueID::Invalid;
   vir::ValueID sky_cubemap_attachment = vir::ValueID::Invalid;
+  vir::ValueID sky_view_lut_attachment = vir::ValueID::Invalid;
+  vir::ValueID reference_radiance_attachment = vir::ValueID::Invalid;
+  vir::ValueID reference_distance_attachment = vir::ValueID::Invalid;
+  vir::ValueID reference_push = vir::ValueID::Invalid;
+  vir::ValueID shadow_volume_attachment = vir::ValueID::Invalid;
+  vir::ValueID near_shadow_volume_attachment = vir::ValueID::Invalid;
   vir::ValueID camera_buffer = vir::ValueID::Invalid;
   vir::ValueID atmosphere_buffer = vir::ValueID::Invalid;
   vir::ValueID params_buffer = vir::ValueID::Invalid;
@@ -1379,6 +1391,7 @@ public:
     this RendererInstance& self, vir::Module& module, FrameRecording& recording, AtmosphereContext& context
   ) -> void;
   static auto cloud_layer_from_component(const CloudComponent& component) -> GPU::CloudLayer;
+  static auto cloud_weather_hash(const GPU::CloudLayer& layer) -> u64;
   static auto bake_cloud_shape_noise(
     vir::Module& module, RenderContext& render_context, vir::ValueID noise, vir::ValueID is_dirty
   ) -> vir::ValueID;
@@ -1389,11 +1402,20 @@ public:
     vir::Module& module, RenderContext& render_context, vir::ValueID noise, vir::ValueID is_dirty
   ) -> vir::ValueID;
   static auto bake_cloud_weather(
-    vir::Module& module, RenderContext& render_context, vir::ValueID weather, vir::ValueID is_dirty, vir::ValueID push
-  ) -> vir::ValueID;
+    vir::Module& module, RenderContext& render_context, vir::ValueID weather, vir::ValueID is_dirty, vir::ValueID params
+  ) -> std::array<vir::ValueID, 2>;
+  static auto is_cloud_reference_view(GPU::DebugView debug_view) -> bool;
+  static auto trace_cloud_reference(
+    vir::Module& module, RenderContext& render_context, CloudContext& context, glm::uvec2 render_size
+  ) -> void;
+  // the far and the near cascade
+  static auto bake_cloud_shadow_volume(vir::Module& module, RenderContext& render_context, CloudContext& context)
+    -> std::array<vir::ValueID, 2>;
   static auto apply_clouds(
     vir::Module& module, RenderContext& render_context, CloudContext& context, GPU::DebugView debug_view
   ) -> void;
+  auto allocate_cloud_reference_resources(this RendererInstance& self, glm::uvec2 render_size) -> void;
+  auto update_cloud_reference(this RendererInstance& self, const FrameShape& shape) -> void;
   auto draw_clouds(this RendererInstance& self, vir::Module& module, FrameRecording& recording, CloudContext& context)
     -> void;
   auto generate_ambient_occlusion(
@@ -1623,12 +1645,15 @@ private:
   bool atmosphere_lut_state_valid = false;
   bool atmosphere_luts_dirty = true;
   GPU::Clouds cloud_params = {};
-  std::array<u32, GPU::CLOUD_LAYER_COUNT> cloud_seeds = {};
-  std::array<u32, GPU::CLOUD_LAYER_COUNT> cloud_baked_seeds = {};
+  std::array<u64, GPU::CLOUD_LAYER_COUNT> cloud_weather_hashes = {};
+  std::array<u64, GPU::CLOUD_LAYER_COUNT> cloud_baked_weather_hashes = {};
   bool has_warned_cloud_layer_limit = false;
   bool cloud_shape_noise_dirty = true;
   bool cloud_weather_dirty = true;
   std::array<glm::dvec2, GPU::CLOUD_LAYER_COUNT> cloud_wind_offsets_km = {};
+  glm::uvec2 cloud_reference_size = {};
+  u64 cloud_reference_hash = 0;
+  u32 cloud_reference_sample_index = 0;
   GPU::Sky sky_data = {};
   GPU::EyeAdaptationSettings eye_adaptation = {};
   GPU::VBGTAOSettings vbgtao_info = {};
@@ -1645,6 +1670,8 @@ private:
   Texture cloud_weather_map = {};
   Texture cloud_detail_noise = {};
   Texture cloud_curl_noise = {};
+  Texture cloud_reference_radiance = {};
+  Texture cloud_reference_distance = {};
   Texture lens_flare_starburst = {};
   Texture hilbert_noise_lut = {};
   Texture color_grading_lut = {};
