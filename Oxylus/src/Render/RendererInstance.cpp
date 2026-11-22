@@ -63,12 +63,14 @@ static auto is_sssr_debug_view(GPU::DebugView debug_view) -> bool {
 
 static auto is_rtgi_debug_view(GPU::DebugView debug_view) -> bool {
   switch (debug_view) {
-    case GPU::DebugView::RTGIHalfRes      :
-    case GPU::DebugView::RTGIRaw          :
-    case GPU::DebugView::RTGIDenoised     :
-    case GPU::DebugView::RTGIRayCount     :
-    case GPU::DebugView::RTGIFireflyFactor: return true;
-    default                               : return false;
+    case GPU::DebugView::RTGIHalfRes         :
+    case GPU::DebugView::RTGIRaw             :
+    case GPU::DebugView::RTGIDenoised        :
+    case GPU::DebugView::RTGIRayCount        :
+    case GPU::DebugView::RTGIFireflyFactor   :
+    case GPU::DebugView::RTGIHashGridCells   :
+    case GPU::DebugView::RTGIHashGridRadiance: return true;
+    default                                  : return false;
   }
 }
 
@@ -563,6 +565,7 @@ auto FrameShapeHash::operator()(const FrameShape& shape) const noexcept -> u64 {
     shape.has_sssr,
     shape.has_rtgi,
     shape.has_rtgi_pioneer,
+    shape.has_rtgi_hash_grid,
     shape.has_tlas,
     shape.has_debug_renderer,
     shape.use_mesh_shaders,
@@ -763,6 +766,7 @@ RendererInstance::~RendererInstance() {
          &ddgi_probe_requests,
          &ddgi_probe_update_list,
          &ddgi_update_pressure,
+         &rtgi_hash_grid,
        }) {
     if (*buffer != BufferID::Invalid) {
       render_context.destroy_buffer(*buffer);
@@ -1193,6 +1197,7 @@ auto RendererInstance::frame_shape(
     .has_sssr = static_cast<bool>(flags & GPU::SceneFlags::HasSSSR),
     .has_rtgi = static_cast<bool>(flags & GPU::SceneFlags::HasRTGI),
     .has_rtgi_pioneer = has_rtgi && cvar.cvar_rtgi_pioneer_guiding.as_bool(),
+    .has_rtgi_hash_grid = has_rtgi && cvar.cvar_rtgi_hash_grid.as_bool(),
     .has_tlas = has_tlas,
     .has_debug_renderer = cvar.cvar_enable_debug_renderer.as_bool(),
     .use_mesh_shaders = self.frame_data.use_mesh_shaders,
@@ -1316,6 +1321,10 @@ auto RendererInstance::prepare_frame_params(
   params.rtgi_reset = false;
   if (shape.has_rtgi) {
     self.allocate_rtgi_resources(shape.render_size);
+    if (shape.has_rtgi_hash_grid) {
+      self.allocate_rtgi_hash_grid();
+    }
+
     params.rtgi_reset = !self.rtgi_history_valid || (params.is_upscaling && params.fsr3_reset);
     params.rtgi_history_ping = self.rtgi_history_ping;
   }
@@ -3175,6 +3184,7 @@ auto RendererInstance::record_frame(
       .rtgi_post_blur_diffuse2_attachment = rtgi_context.post_blur_diffuse2,
       .rtgi_ray_count_attachment = rtgi_context.ray_count,
       .rtgi_firefly_factor_attachment = rtgi_context.firefly_factor,
+      .rtgi_hash_grid_buffer = rtgi_context.hash_grid_buffer,
     };
     dst_attachment = self.apply_debug_view(module, recording, debug_context, dst_attachment);
     sssr_context.radiance = debug_context.sssr_reflection_attachment;
@@ -3188,6 +3198,7 @@ auto RendererInstance::record_frame(
     rtgi_context.post_blur_diffuse2 = debug_context.rtgi_post_blur_diffuse2_attachment;
     rtgi_context.ray_count = debug_context.rtgi_ray_count_attachment;
     rtgi_context.firefly_factor = debug_context.rtgi_firefly_factor_attachment;
+    rtgi_context.hash_grid_buffer = debug_context.rtgi_hash_grid_buffer;
     vsm_virtual_page_table_attachment = debug_context.vsm_page_table_attachment;
     vsm_pointspot_page_table_attachment = debug_context.vsm_pointspot_page_table_attachment;
     if (module.resource_root(dst_attachment) == render_target_root) {
@@ -3295,6 +3306,10 @@ auto RendererInstance::record_frame(
           rtgi_context.temporal_perceptual_radiance,
           rtgi_context.previous_temporal_perceptual_radiance}) {
       module.export_to(history, RTGIContext::HISTORY_REST);
+    }
+
+    if (shape.has_rtgi_hash_grid) {
+      module.export_to(rtgi_context.hash_grid_buffer, RTGIContext::HASH_GRID_REST);
     }
   }
 

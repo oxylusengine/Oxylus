@@ -79,6 +79,12 @@ struct RendererCVar {
   AutoCVar_Int cvar_rtgi_ddgi_bounce;
   AutoCVar_Float cvar_rtgi_bounce_range;
   AutoCVar_Float cvar_rtgi_guide_concentration;
+  AutoCVar_Int cvar_rtgi_hash_grid;
+  AutoCVar_Float cvar_rtgi_hash_grid_cell_size_px;
+  AutoCVar_Float cvar_rtgi_hash_grid_min_cell_size;
+  AutoCVar_Int cvar_rtgi_hash_grid_max_untouched_frames;
+  AutoCVar_Int cvar_rtgi_hash_grid_disocclusion_fill;
+  AutoCVar_Int cvar_rtgi_hash_grid_bounce;
 
   AutoCVar_Int cvar_ddgi_enable;
   AutoCVar_Int cvar_ddgi_rays_per_probe;

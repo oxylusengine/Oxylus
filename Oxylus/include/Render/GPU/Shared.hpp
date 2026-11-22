@@ -139,6 +139,8 @@ enum class DebugView : i32 {
   RTGIDenoised,
   RTGIRayCount,
   RTGIFireflyFactor,
+  RTGIHashGridCells,
+  RTGIHashGridRadiance,
 
   Count,
 };
@@ -594,6 +596,34 @@ struct RTGISettings {
   u32 firefly_clamp_mode = 0;
   u32 pre_blur_iterations = 1;
   f32 pre_blur_base_width = 20.0f;
+  f32 hash_grid_cell_size_px = 4.0f;
+  f32 hash_grid_min_cell_size = 0.05f;
+  u32 hash_grid_max_untouched_frames = 64;
+  // world width of one half res pixel per unit of distance from the camera
+  f32 hash_grid_pixel_width_per_distance = 0.0f;
+  u32 hash_grid_disocclusion_fill = 0;
+};
+
+OX_CONST u32 RTGI_TRACE_FLAG_GUIDING = 1u << 0u;
+OX_CONST u32 RTGI_TRACE_FLAG_HASH_GRID_BOUNCE = 1u << 1u;
+
+OX_CONST u32 RTGI_HASH_GRID_CAPACITY = 1u << 20u;
+OX_CONST u32 RTGI_HASH_GRID_MAX_PROBES = 16;
+OX_CONST u32 RTGI_HASH_GRID_MAX_LEVEL = 15;
+OX_CONST u32 RTGI_HASH_GRID_INVALID_CELL = 0xffffffffu;
+OX_CONST f32 RTGI_HASH_GRID_MAX_FOOTPRINT_STRETCH = 16.0f;
+OX_CONST u32 RTGI_HASH_GRID_BLEND_MAX_PIXELS = 64;
+
+struct RTGIHashGridCell {
+  f32x4 sh_y = {};
+  f32x2 co_cg = {};
+  f32 sample_count = 0.0f;
+  u32 frames_untouched = 0;
+  // checksum of the cell key, 0 is an empty slot
+  u32 key = 0;
+  u32 pixel_count = 0;
+  u32 list_offset = 0;
+  u32 pad = 0;
 };
 
 // --- Post processing ---

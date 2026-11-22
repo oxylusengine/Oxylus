@@ -111,6 +111,8 @@ func shade_probe_hit(
         constants.view_bias,
         constants.light_count,
         constants.bounce_valid,
+        false,
+        f32x3(0.0),
         constants.atmosphere,
         request_mode
     );

@@ -1054,14 +1054,14 @@ TEST(RenderContext, ProbeDebugRecordingDeclaresDistinctVolumeInputsWithoutTraceI
   auto program = device.context.compile(std::move(module));
   ASSERT_TRUE(program);
   ASSERT_EQ(prepared.ddgi.volumes.size(), 2);
+  EXPECT_EQ(prepared.ddgi.trace_push, vir::ValueID::Invalid);
+  EXPECT_EQ(prepared.ddgi.trace_tail_push, vir::ValueID::Invalid);
   EXPECT_NE(prepared.ddgi.volumes[0].debug_push, prepared.ddgi.volumes[1].debug_push);
   EXPECT_NE(prepared.ddgi.volumes[0].debug_probe_count, prepared.ddgi.volumes[1].debug_probe_count);
   for (const auto& volume : prepared.ddgi.volumes) {
     EXPECT_TRUE(program->has_variable(volume.debug_push));
     EXPECT_TRUE(program->has_variable(volume.debug_probe_count));
     EXPECT_EQ(volume.select_push, vir::ValueID::Invalid);
-    EXPECT_EQ(volume.trace_push, vir::ValueID::Invalid);
-    EXPECT_EQ(volume.trace_tail_push, vir::ValueID::Invalid);
   }
   program->set(prepared.ddgi.volumes[0].debug_probe_count, 3_u32);
   program->set(prepared.ddgi.volumes[1].debug_probe_count, 7_u32);

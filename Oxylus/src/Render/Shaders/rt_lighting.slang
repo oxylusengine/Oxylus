@@ -134,6 +134,8 @@ func shade_hit(
     f32 view_bias,
     u32 light_count,
     u32 bounce_valid,
+    bool is_bounce_resolved,
+    f32x3 resolved_bounce,
     Atmosphere *atmosphere,
     u32 request_mode,
     f32 bounce_scale = 1.0
@@ -177,7 +179,9 @@ func shade_hit(
         }
     }
 
-    if (bounce_valid != 0) {
+    radiance += diffuse_albedo * resolved_bounce * f32(is_bounce_resolved);
+
+    if (and(bounce_valid != 0, !is_bounce_resolved)) {
         ProbeSampleParams params;
         params.world_position = hit.position;
         params.normal = N;

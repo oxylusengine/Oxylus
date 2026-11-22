@@ -1164,7 +1164,9 @@ auto ViewportPanel::draw_render_settings(this ViewportPanel& self, SettingsUI& u
         "RTGI Raw Radiance",
         "RTGI Denoised",
         "RTGI Ray Count",
-        "RTGI Firefly Factor"
+        "RTGI Firefly Factor",
+        "RTGI Hash Grid Cells",
+        "RTGI Hash Grid Radiance"
       };
       ui.combo("Visualization", cvar_sys.cvar_debug_view, debug_views);
     }
@@ -1429,6 +1431,46 @@ auto ViewportPanel::draw_render_settings(this ViewportPanel& self, SettingsUI& u
       ui.checkbox("DDGI Bounce", cvar_sys.cvar_rtgi_ddgi_bounce);
       ui.checkbox("Pioneer Guiding", cvar_sys.cvar_rtgi_pioneer_guiding);
       ui.drag("Guide Concentration", cvar_sys.cvar_rtgi_guide_concentration, 0.0f, 0.99f);
+      ui.checkbox(
+        "Hash Grid",
+        cvar_sys.cvar_rtgi_hash_grid,
+        "World space cache of the RTGI result. Disocclusion fill, the bounce at RTGI ray hits and the hash grid debug "
+        "views read it"
+      );
+      ui.drag(
+        "Hash Grid Cell Size",
+        cvar_sys.cvar_rtgi_hash_grid_cell_size_px,
+        1.0f,
+        64.0f,
+        "Target cell width in half resolution pixels, cells grow in powers of two with distance"
+      );
+      ui.drag(
+        "Hash Grid Min Cell Size",
+        cvar_sys.cvar_rtgi_hash_grid_min_cell_size,
+        0.005f,
+        1.0f,
+        "World space width of the smallest cells, used close to the camera"
+      );
+      ui.drag(
+        "Hash Grid Max Untouched Frames",
+        cvar_sys.cvar_rtgi_hash_grid_max_untouched_frames,
+        1,
+        1024,
+        "Frames a cell no pixel sees survives before it is freed"
+      );
+      ui.checkbox(
+        "Hash Grid Disocclusion Fill",
+        cvar_sys.cvar_rtgi_hash_grid_disocclusion_fill,
+        "Pixels that were on screen last frame but are disoccluded now start from their cell's history instead of from "
+        "scratch, and the upscale prefers the cell where the half resolution taps match poorly. Needs Hash Grid"
+      );
+      ui.checkbox(
+        "Hash Grid Bounce",
+        cvar_sys.cvar_rtgi_hash_grid_bounce,
+        "RTGI ray hits read the cell at the hit for their indirect bounce instead of the DDGI probes, so RTGI bounces "
+        "light without probe volumes. Surfaces the screen has not seen recently have no cell and fall back to DDGI. "
+        "Needs Hash Grid"
+      );
     }
   );
 

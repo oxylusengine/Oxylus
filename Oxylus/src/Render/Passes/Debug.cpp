@@ -295,6 +295,47 @@ auto RendererInstance::apply_debug_view(
 
       return dst;
     }
+    case GPU::DebugView::RTGIHashGridCells   :
+    case GPU::DebugView::RTGIHashGridRadiance: {
+      if (!shape.has_rtgi_hash_grid) {
+        return dst;
+      }
+
+      const auto mode = debug_view == GPU::DebugView::RTGIHashGridCells ? 0_u32 : 1_u32;
+      std::tie(
+        dst,
+        values.camera,
+        context.depth_attachment,
+        context.normal_attachment,
+        context.rtgi_hash_grid_buffer,
+        context.rtgi_half_res_depth_attachment
+      ) = std::tuple_cat( //
+        module
+          .begin_rendering(
+            {{dst, vir::Access::ColorWrite},
+             {values.camera, vir::Access::FragmentUniformRead},
+             {context.depth_attachment, vir::Access::FragmentSampled},
+             {context.normal_attachment, vir::Access::FragmentSampled},
+             {context.rtgi_hash_grid_buffer, vir::Access::FragmentRead},
+             {context.rtgi_half_res_depth_attachment, vir::Access::FragmentSampled}}
+          )
+          .with_name("rtgi hash grid debug pass")
+          .bind_graphics_pipeline(render_context.pipeline("rtgi_debug_hash_grid"))
+          .set_viewport(0, vir::Rect2D::framebuffer())
+          .set_scissor(0, vir::Rect2D::framebuffer())
+          .bind_buffer(0, 0, values.camera)
+          .bind_image(0, 1, context.depth_attachment)
+          .bind_image(0, 2, context.normal_attachment)
+          .bind_buffer(0, 3, context.rtgi_hash_grid_buffer)
+          .bind_image(0, 4, context.rtgi_half_res_depth_attachment)
+          .push_constants_from(prepared.rtgi.settings)
+          .push_constants_at(static_cast<u32>(sizeof(GPU::RTGISettings)), mode)
+          .draw(3, 1)
+          .end_rendering()
+      );
+
+      return dst;
+    }
     default: break;
   }
 

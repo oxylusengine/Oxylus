@@ -31,6 +31,14 @@ that missed the budget stays untraced, that a dropped wake fires again next fram
 budget doubles the stored update interval. Set `OX_DDGI_SELECT_GPU_VALIDATION=1` to enable Vulkan validation and
 synchronization validation. It skips when a suitable Vulkan device is unavailable.
 
+`TestRTGIHashGridGPU` runs the built `rtgi_hash_grid_query`, `_allocate`, `_scatter` and `_blend` pipelines on synthetic
+half resolution inputs: a flat wall and a concave corner of two walls with different normals and SH, seen from an
+identity view. It checks that every cell holds the mean of its pixels, that no cell mixes the two walls, that the stored
+keys match a CPU port of the key math and both normal buckets appear, that a second identical frame reuses every cell,
+and that a cell no pixel sees survives `max_untouched_frames` frames and is cleared on the next. Set
+`OX_RTGI_HASH_GRID_GPU_VALIDATION=1` to enable Vulkan validation and synchronization validation. It skips when a
+suitable Vulkan device is unavailable.
+
 `TestStaticBLASGPU` builds mesh acceleration structures on a headless device through
 `AssetManager::resolve_mesh_blas`, the scene's per-frame address pass, and checks that nothing is built without a
 budget, that a budget defers builds to later frames, and that a mesh larger than the budget still gets one. It skips

@@ -131,7 +131,7 @@ func rgs_main() -> void {
     var direction = f32x3(0.0);
     var guide_weight = 1.0;
     var is_guided = false;
-    if (constants.is_guiding_enabled != 0) {
+    if ((constants.flags & RTGI_TRACE_FLAG_GUIDING) != 0u) {
         f32x3 guide_direction;
         f32 guide_brightness;
         if (rtgi_fetch_ray_guide(

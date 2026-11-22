@@ -3,6 +3,8 @@ import gpu;
 import scene;
 import rtgi_common;
 
+#include <rtgi_hash_grid.slang>
+
 [[vk::binding(0, 0)]] ConstantBuffer<Camera> camera;
 [[vk::binding(1, 0)]] Texture2D<f32x4> half_res_diffuse_image;
 [[vk::binding(2, 0)]] Texture2D<f32x2> half_res_diffuse2_image;
@@ -11,10 +13,12 @@ import rtgi_common;
 [[vk::binding(5, 0)]] Texture2D<f32> depth_image;
 [[vk::binding(6, 0)]] Texture2D<f32x4> normal_image;
 [[vk::binding(7, 0)]] RWTexture2D<f32x4> resolved_diffuse_image;
+[[vk::binding(8, 0)]] StructuredBuffer<RTGIHashGridCell> cells;
 
 static const i32 UPSCALE_X = 16;
 static const i32 GS_PRELOAD_WIDTH = UPSCALE_X / 2 + 2;
 static const f32 WIDE_FOOTPRINT_SIGMA = 1.0;
+static const f32 GRID_FALLBACK_WEIGHT = 0.1;
 
 groupshared f32x4 gs_half_diffuse[GS_PRELOAD_WIDTH][GS_PRELOAD_WIDTH];
 groupshared f32x2 gs_half_diffuse2[GS_PRELOAD_WIDTH][GS_PRELOAD_WIDTH];
@@ -27,6 +31,7 @@ func cs_main(
     u32x2 dtid : SV_DispatchThreadID,
     i32x2 group_id : SV_GroupID,
     i32x2 in_group_id : SV_GroupThreadID,
+    uniform RTGISettings settings,
     uniform u32x2 render_size
 ) {
     let full_size = i32x2(render_size);
@@ -113,10 +118,24 @@ func cs_main(
     }
 
     let is_geometry_match = acc_weight > 1e-5;
-    let sh_y = select(is_geometry_match, acc_diffuse / (acc_weight + 1e-7), fallback_diffuse / (fallback_weight + 1e-7));
-    let co_cg = select(is_geometry_match, acc_diffuse2 / (acc_weight + 1e-7), fallback_diffuse2 / (fallback_weight + 1e-7));
+    var sh_y = select(is_geometry_match, acc_diffuse / (acc_weight + 1e-7), fallback_diffuse / (fallback_weight + 1e-7));
+    var co_cg = select(is_geometry_match, acc_diffuse2 / (acc_weight + 1e-7), fallback_diffuse2 / (fallback_weight + 1e-7));
 
-    let is_covered = fallback_weight > 0.0;
+    // weakly matched pixels lean on the cell at their own position, unmatched ones take it fully
+    let grid_trust = saturate(acc_weight / GRID_FALLBACK_WEIGHT);
+    var is_cell_found = false;
+    if (and(settings.hash_grid_disocclusion_fill != 0u, grid_trust < 1.0)) {
+        let grid_params = rtgi_hash_grid_params(settings);
+        let key = rtgi_hash_grid_make_key(position, pixel_face_normal, camera.position.xyz, grid_params);
+        let cell_index = rtgi_hash_grid_find_nearest_level(cells, position, key, grid_params);
+        let is_cell_valid = cell_index != RTGI_HASH_GRID_INVALID_CELL;
+        let cell = cells[select(is_cell_valid, cell_index, 0u)];
+        is_cell_found = and(is_cell_valid, cell.sample_count > 0.0);
+        sh_y = select(is_cell_found, lerp(cell.sh_y, sh_y, grid_trust), sh_y);
+        co_cg = select(is_cell_found, lerp(cell.co_cg, co_cg, grid_trust), co_cg);
+    }
+
+    let is_covered = or(fallback_weight > 0.0, is_cell_found);
     resolved_diffuse_image[dtid] = select(
         is_covered,
         f32x4(rtgi_sh_resolve_diffuse(sh_y, co_cg, pixel_detail_normal), 1.0),

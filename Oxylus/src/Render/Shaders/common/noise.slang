@@ -1,14 +1,18 @@
 implementing common;
 
 public namespace com {
-public func hash_u32x3(u32x3 v) -> u32 {
-    var h = v.x * 73856093u ^ v.y * 19349663u ^ v.z * 83492791u;
+public func lowbias32(u32 x) -> u32 {
+    var h = x;
     h ^= h >> 16;
     h *= 0x7feb352du;
     h ^= h >> 15;
     h *= 0x846ca68bu;
     h ^= h >> 16;
     return h;
+}
+
+public func hash_u32x3(u32x3 v) -> u32 {
+    return lowbias32(v.x * 73856093u ^ v.y * 19349663u ^ v.z * 83492791u);
 }
 
 // gradient noise roughly in [-1, 1], the lattice repeats every `period` cells, which must be a power of two

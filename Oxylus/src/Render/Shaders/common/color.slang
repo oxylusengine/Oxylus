@@ -109,4 +109,10 @@ public func inferno(f32 t) -> f32x3 {
     return c0 + t * (c1 + t * (c2 + t * (c3 + t * (c4 + t * (c5 + t * c6)))));
 }
 
+// hue in [0, 1)
+public func hsv_to_rgb(f32x3 hsv) -> f32x3 {
+    let k = (f32x3(5.0, 3.0, 1.0) + hsv.x * 6.0) % 6.0;
+    return hsv.z - hsv.z * hsv.y * max(f32x3(0.0), min(k, min(4.0 - k, f32x3(1.0))));
+}
+
 }

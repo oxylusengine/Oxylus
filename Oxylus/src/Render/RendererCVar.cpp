@@ -154,6 +154,25 @@ auto RendererCVar::init(this RendererCVar& self) -> void {
     "how strongly guided rtgi rays favour the guide direction",
     0.92f
   );
+  self.cvar_rtgi_hash_grid.init(self.system, "rr.rtgi_hash_grid", "world space cache of the rtgi result", 1);
+  self.cvar_rtgi_hash_grid_cell_size_px
+    .init(self.system, "rr.rtgi_hash_grid_cell_size_px", "target rtgi hash grid cell width in half res pixels", 4.0f);
+  self.cvar_rtgi_hash_grid_min_cell_size.init(
+    self.system,
+    "rr.rtgi_hash_grid_min_cell_size",
+    "world space width of the smallest rtgi hash grid cells",
+    0.05f
+  );
+  self.cvar_rtgi_hash_grid_max_untouched_frames.init(
+    self.system,
+    "rr.rtgi_hash_grid_max_untouched_frames",
+    "frames an unseen rtgi hash grid cell survives before it is freed",
+    64
+  );
+  self.cvar_rtgi_hash_grid_disocclusion_fill
+    .init(self.system, "rr.rtgi_hash_grid_disocclusion_fill", "fill disoccluded rtgi pixels from the hash grid", 1);
+  self.cvar_rtgi_hash_grid_bounce
+    .init(self.system, "rr.rtgi_hash_grid_bounce", "rtgi ray hits read the hash grid for their indirect bounce", 1);
 
   self.cvar_ddgi_enable.init(self.system, "rr.ddgi", "enable dynamic diffuse global illumination probe volumes", 1);
   self.cvar_ddgi_rays_per_probe
@@ -342,6 +361,12 @@ auto RendererCVar::to_json(this const RendererCVar& self, JsonWriter& writer) ->
   writer["ddgi_bounce"] = self.cvar_rtgi_ddgi_bounce.as_bool();
   writer["pioneer_guiding"] = self.cvar_rtgi_pioneer_guiding.as_bool();
   writer["guide_concentration"] = self.cvar_rtgi_guide_concentration.get();
+  writer["hash_grid"] = self.cvar_rtgi_hash_grid.as_bool();
+  writer["hash_grid_cell_size_px"] = self.cvar_rtgi_hash_grid_cell_size_px.get();
+  writer["hash_grid_min_cell_size"] = self.cvar_rtgi_hash_grid_min_cell_size.get();
+  writer["hash_grid_max_untouched_frames"] = self.cvar_rtgi_hash_grid_max_untouched_frames.get();
+  writer["hash_grid_disocclusion_fill"] = self.cvar_rtgi_hash_grid_disocclusion_fill.as_bool();
+  writer["hash_grid_bounce"] = self.cvar_rtgi_hash_grid_bounce.as_bool();
   writer.end_obj();
 
   writer["ddgi"].begin_obj();
@@ -532,6 +557,24 @@ auto RendererCVar::from_json(this const RendererCVar& self, simdjson::ondemand::
     }
     if (auto concentration = rtgi_obj["guide_concentration"]; !concentration.error()) {
       self.cvar_rtgi_guide_concentration.set(static_cast<f32>(concentration.get_double()));
+    }
+    if (auto hash_grid = rtgi_obj["hash_grid"]; !hash_grid.error()) {
+      self.cvar_rtgi_hash_grid.set(hash_grid.get_bool());
+    }
+    if (auto cell_size_px = rtgi_obj["hash_grid_cell_size_px"]; !cell_size_px.error()) {
+      self.cvar_rtgi_hash_grid_cell_size_px.set(static_cast<f32>(cell_size_px.get_double()));
+    }
+    if (auto min_cell_size = rtgi_obj["hash_grid_min_cell_size"]; !min_cell_size.error()) {
+      self.cvar_rtgi_hash_grid_min_cell_size.set(static_cast<f32>(min_cell_size.get_double()));
+    }
+    if (auto untouched = rtgi_obj["hash_grid_max_untouched_frames"]; !untouched.error()) {
+      self.cvar_rtgi_hash_grid_max_untouched_frames.set(static_cast<i32>(untouched.get_int64()));
+    }
+    if (auto disocclusion_fill = rtgi_obj["hash_grid_disocclusion_fill"]; !disocclusion_fill.error()) {
+      self.cvar_rtgi_hash_grid_disocclusion_fill.set(disocclusion_fill.get_bool());
+    }
+    if (auto hash_grid_bounce = rtgi_obj["hash_grid_bounce"]; !hash_grid_bounce.error()) {
+      self.cvar_rtgi_hash_grid_bounce.set(hash_grid_bounce.get_bool());
     }
   }
 

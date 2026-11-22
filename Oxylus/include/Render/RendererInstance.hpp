@@ -336,6 +336,7 @@ struct FrameShape {
   bool has_sssr = false;
   bool has_rtgi = false;
   bool has_rtgi_pioneer = false;
+  bool has_rtgi_hash_grid = false;
   bool has_tlas = false;
   bool has_debug_renderer = false;
   bool use_mesh_shaders = false;
@@ -804,6 +805,7 @@ struct DebugContext {
   vir::ValueID rtgi_post_blur_diffuse2_attachment = vir::ValueID::Invalid;
   vir::ValueID rtgi_ray_count_attachment = vir::ValueID::Invalid;
   vir::ValueID rtgi_firefly_factor_attachment = vir::ValueID::Invalid;
+  vir::ValueID rtgi_hash_grid_buffer = vir::ValueID::Invalid;
 };
 
 // Reactivity is a coverage value in [0, 1], so overlapping alpha blended draws combine as
@@ -874,6 +876,7 @@ struct SSSRContext {
 
 struct RTGIContext {
   constexpr static auto HISTORY_REST = vir::Access::ComputeSampled;
+  constexpr static auto HASH_GRID_REST = vir::Access::ComputeRW;
 
   vir::ValueID depth_attachment = vir::ValueID::Invalid;
   vir::ValueID albedo_attachment = vir::ValueID::Invalid;
@@ -920,6 +923,7 @@ struct RTGIContext {
   vir::ValueID post_blur_diffuse = vir::ValueID::Invalid;
   vir::ValueID post_blur_diffuse2 = vir::ValueID::Invalid;
   vir::ValueID resolved_diffuse = vir::ValueID::Invalid;
+  vir::ValueID hash_grid_buffer = vir::ValueID::Invalid;
 };
 
 struct PostProcessContext {
@@ -1115,6 +1119,7 @@ struct RTGIVariables {
   vir::ValueID previous_half_res_ao_guide = vir::ValueID::Invalid;
   vir::ValueID temporal_perceptual_radiance = vir::ValueID::Invalid;
   vir::ValueID previous_temporal_perceptual_radiance = vir::ValueID::Invalid;
+  vir::ValueID hash_grid = vir::ValueID::Invalid;
   vir::ValueID trace_push = vir::ValueID::Invalid;
   vir::ValueID trace_groups = vir::ValueID::Invalid;
   vir::ValueID settings = vir::ValueID::Invalid;
@@ -1570,6 +1575,7 @@ public:
   ) -> std::pair<vir::ValueID, vir::ValueID>;
 
   auto allocate_rtgi_resources(this RendererInstance& self, glm::uvec2 render_size) -> void;
+  auto allocate_rtgi_hash_grid(this RendererInstance& self) -> void;
   auto record_rtgi(
     this RendererInstance& self,
     vir::Module& module,
@@ -1799,6 +1805,7 @@ private:
   std::array<Texture, 2> rtgi_fast_temporal_history{};
   std::array<Texture, 2> rtgi_half_res_ao_guide{};
   std::array<Texture, 2> rtgi_temporal_perceptual_radiance{};
+  BufferID rtgi_hash_grid = BufferID::Invalid;
 
   Texture vsm_virtual_page_table = {};
   Texture vsm_pointspot_virtual_page_table = {};

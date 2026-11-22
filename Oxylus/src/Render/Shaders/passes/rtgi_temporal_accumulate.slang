@@ -3,6 +3,8 @@ import gpu;
 import scene;
 import rtgi_common;
 
+#include <rtgi_hash_grid.slang>
+
 [[vk::binding(0, 0)]] [[format("r16ui")]] RWTexture2D<u32> sample_count_image;
 [[vk::binding(1, 0)]] [[format("r16ui")]] Texture2D<u32> previous_sample_count_image;
 [[vk::binding(2, 0)]] [[format("r8ui")]] Texture2D<u32> ray_count_image;
@@ -22,6 +24,8 @@ import rtgi_common;
 [[vk::binding(16, 0)]] RWTexture2D<f32x2> fast_history_image;
 [[vk::binding(17, 0)]] RWTexture2D<f32> ao_guide_history_image;
 [[vk::binding(18, 0)]] RWTexture2D<f32> perceptual_radiance_history_image;
+[[vk::binding(19, 0)]] [[format("r32ui")]] Texture2D<u32> revive_cell_image;
+[[vk::binding(20, 0)]] StructuredBuffer<RTGIHashGridCell> cells;
 
 [[shader("compute")]]
 [numthreads(16, 16, 1)]
@@ -51,7 +55,14 @@ func cs_main(u32x2 half_pixel : SV_DispatchThreadID, uniform RTGISettings settin
     let sample_weights = reproject_weights_image.Load(load);
     let max_texel = i32x2(settings.half_size) - 1;
     let is_geometry_disocclusion = dot(sample_weights, f32x4(1.0)) < 0.025;
-    let is_disocclusion = is_geometry_disocclusion;
+
+    var revive_cell = RTGI_HASH_GRID_INVALID_CELL;
+    if (settings.hash_grid_disocclusion_fill != 0u) {
+        revive_cell = revive_cell_image.Load(load).x;
+    }
+
+    let is_revived = revive_cell != RTGI_HASH_GRID_INVALID_CELL;
+    let is_disocclusion = and(is_geometry_disocclusion, !is_revived);
 
     u32x3 taps[4];
     for (u32 t = 0u; t < 4u; t++) {
@@ -66,7 +77,7 @@ func cs_main(u32x2 half_pixel : SV_DispatchThreadID, uniform RTGISettings settin
         previous_diffuse_image.Load(taps[3]),
         sample_weights
     );
-    let reprojected_diffuse = select(any(isnan(bilinear_diffuse)), f32x4(0.0), bilinear_diffuse);
+    var reprojected_diffuse = select(any(isnan(bilinear_diffuse)), f32x4(0.0), bilinear_diffuse);
 
     let bilinear_diffuse2 = com::apply_bilinear_weights(
         previous_diffuse2_image.Load(taps[0]),
@@ -75,7 +86,7 @@ func cs_main(u32x2 half_pixel : SV_DispatchThreadID, uniform RTGISettings settin
         previous_diffuse2_image.Load(taps[3]),
         sample_weights
     );
-    let reprojected_diffuse2 = select(any(isnan(bilinear_diffuse2)), f32x2(0.0), bilinear_diffuse2);
+    var reprojected_diffuse2 = select(any(isnan(bilinear_diffuse2)), f32x2(0.0), bilinear_diffuse2);
 
     let bilinear_fast = com::apply_bilinear_weights(
         previous_fast_history_image.Load(taps[0]),
@@ -84,7 +95,7 @@ func cs_main(u32x2 half_pixel : SV_DispatchThreadID, uniform RTGISettings settin
         previous_fast_history_image.Load(taps[3]),
         sample_weights
     );
-    let reprojected_fast = select(any(isnan(bilinear_fast)), f32x2(0.0), bilinear_fast);
+    var reprojected_fast = select(any(isnan(bilinear_fast)), f32x2(0.0), bilinear_fast);
 
     let bilinear_ao_guide = com::apply_bilinear_weights(
         previous_ao_guide_image.Load(taps[0]),
@@ -111,7 +122,16 @@ func cs_main(u32x2 half_pixel : SV_DispatchThreadID, uniform RTGISettings settin
         rtgi_unpack_fast_count(previous_sample_count_image.Load(taps[3])),
         sample_weights
     );
-    let reprojected_fast_frames = select(isnan(bilinear_fast_frames), 0.0, bilinear_fast_frames);
+    var reprojected_fast_frames = select(isnan(bilinear_fast_frames), 0.0, bilinear_fast_frames);
+
+    // a revived pixel takes the cell's diffuse history, the fast history is full so the anti-lag sees no mismatch
+    if (is_revived) {
+        let cell = cells[revive_cell];
+        reprojected_diffuse = cell.sh_y;
+        reprojected_diffuse2 = cell.co_cg;
+        reprojected_fast = f32x2(cell.sh_y.w, 0.0);
+        reprojected_fast_frames = 15.0;
+    }
 
     // fast history age counts frames, not ray samples, a stretched pixel resets it with the same penalty
     let accumulated_fast_frames = select(is_disocclusion, 0.0, (reprojected_fast_frames + 1.0) * (1.0 - parallax_penalty));
@@ -143,14 +163,23 @@ func cs_main(u32x2 half_pixel : SV_DispatchThreadID, uniform RTGISettings settin
     let slow_to_fast_mean_ratio = max(slow_history_mean, accumulated_fast_mean) / (min(slow_history_mean, accumulated_fast_mean) + 0.00000001);
     let fast_mean_diff_scaling = com::square(1.0 / max(1.0, slow_to_fast_mean_ratio));
 
-    // no ray this frame and valid history, the reprojected history passes straight through
-    if (and(rays_shot == 0.0, !is_geometry_disocclusion)) {
+    let raw_perceptual_radiance = perceptual_radiance_image.Load(load);
+    let is_new_perceptual_radiance_invalid = isinf(raw_perceptual_radiance);
+    let new_perceptual_radiance = select(is_new_perceptual_radiance_invalid, 0.0, raw_perceptual_radiance);
+
+    // no ray this frame and valid or revived history, the reprojected history passes straight through. a revived
+    // pixel has no guide history, so it takes this frame's guides like any disocclusion
+    if (and(rays_shot == 0.0, !is_disocclusion)) {
         sample_count_image[half_pixel] = rtgi_pack_sample_counts(accumulated_sample_count, reprojected_fast_frames * (1.0 - parallax_penalty));
         diffuse_image[half_pixel] = reprojected_diffuse;
         diffuse2_image[half_pixel] = reprojected_diffuse2;
         fast_history_image[half_pixel] = reprojected_fast;
-        ao_guide_history_image[half_pixel] = reprojected_ao_guide;
-        perceptual_radiance_history_image[half_pixel] = reprojected_perceptual_radiance;
+        ao_guide_history_image[half_pixel] = select(is_geometry_disocclusion, new_ao_guide, reprojected_ao_guide);
+        perceptual_radiance_history_image[half_pixel] = select(
+            is_geometry_disocclusion,
+            new_perceptual_radiance,
+            reprojected_perceptual_radiance
+        );
         return;
     }
 
@@ -170,10 +199,6 @@ func cs_main(u32x2 half_pixel : SV_DispatchThreadID, uniform RTGISettings settin
     // guides ramp on the fast history first, then follow the slow color blend once the fast window is full
     let guide_blend = select(accumulated_fast_frames < fast_history_frames, fast_blend_factor, blend);
     let accumulated_ao_guide = select(is_geometry_disocclusion, new_ao_guide, lerp(reprojected_ao_guide, new_ao_guide, guide_blend));
-
-    let raw_perceptual_radiance = perceptual_radiance_image.Load(load);
-    let is_new_perceptual_radiance_invalid = isinf(raw_perceptual_radiance);
-    let new_perceptual_radiance = select(is_new_perceptual_radiance_invalid, 0.0, raw_perceptual_radiance);
 
     let accumulated_perceptual_radiance = select(
         is_geometry_disocclusion,

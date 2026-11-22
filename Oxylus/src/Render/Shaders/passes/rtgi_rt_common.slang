@@ -1,4 +1,5 @@
 #include <rmvsm_pointspot.slang>
+#include <rtgi_hash_grid.slang>
 
 [[vk::constant_id(0)]] const u32 scene_flags = 0;
 
@@ -21,6 +22,7 @@
 [[vk::binding(16, 0)]] Texture2D<f32> half_res_depth;
 [[vk::binding(17, 0)]] Texture2D<u32> half_res_face_normal;
 [[vk::binding(23, 0)]] RWStructuredBuffer<u32> probe_requests;
+[[vk::binding(24, 0)]] StructuredBuffer<RTGIHashGridCell> hash_grid_cells;
 
 static const f32 HIT_TEXTURE_LOD = 3.0;
 static const f32 RTGI_ALPHA_LOD = 2.0f;
@@ -37,7 +39,7 @@ struct TraceConstants {
     u32 distance_culling_enabled;
     u32 frame_index;
     u32 ray_list_limit;
-    u32 is_guiding_enabled;
+    u32 flags;
     f32 max_distance;
     f32 shadow_ray_offset;
     f32 normal_bias;
@@ -48,6 +50,8 @@ struct TraceConstants {
     f32x3 sun_direction;
     f32x3 ambient_color;
     f32x3 light_grid_origin;
+    f32 hash_grid_level_scale;
+    f32 hash_grid_min_cell_size;
 };
 
 [[vk::push_constant]] ConstantBuffer<TraceConstants> constants;
@@ -97,8 +101,7 @@ func shade_ray_hit(in RTGIPayload payload, f32x3 origin, f32x3 direction) -> f32
     let geometry = SceneGeometry(mesh_instances, meshes, transforms, materials);
 
     if (!is_front_face) {
-        let material_flags = materials[mesh_instances[payload.instance_id].material_index].flags;
-        let is_two_sided = (material_flags & (MaterialFlag::AlphaMask | MaterialFlag::AlphaBlend)) != 0;
+        let is_two_sided = materials[mesh_instances[payload.instance_id].material_index].is_double_sided();
         if (!is_two_sided) {
             return f32x3(0.0);
         }
@@ -154,6 +157,27 @@ func shade_ray_hit(in RTGIPayload payload, f32x3 origin, f32x3 direction) -> f32
         return f32x3(0.0);
     }
 
+    var is_bounce_resolved = false;
+    var resolved_bounce = f32x3(0.0);
+    if ((constants.flags & RTGI_TRACE_FLAG_HASH_GRID_BOUNCE) != 0u) {
+        RTGIHashGridParams grid_params;
+        grid_params.level_scale = constants.hash_grid_level_scale;
+        grid_params.min_cell_size = constants.hash_grid_min_cell_size;
+
+        // the screen keys cells by the face normal on the viewer's side
+        let facing_normal = select(dot(hit.face_normal, direction) > 0.0, -hit.face_normal, hit.face_normal);
+        let key = rtgi_hash_grid_make_key(hit.position, facing_normal, camera.position.xyz, grid_params);
+        let cell_index = rtgi_hash_grid_find_nearest_level(hash_grid_cells, hit.position, key, grid_params);
+        let is_cell_valid = cell_index != RTGI_HASH_GRID_INVALID_CELL;
+        let cell = hash_grid_cells[select(is_cell_valid, cell_index, 0u)];
+        is_bounce_resolved = and(is_cell_valid, cell.sample_count > 0.0);
+        resolved_bounce = clamp(
+            com::sanitize(rtgi_sh_resolve_diffuse(cell.sh_y, cell.co_cg, hit.surface.normal) / RTGI_RADIANCE_SCALE),
+            f32x3(0.0),
+            f32x3(com::HALF_MAX)
+        );
+    }
+
     return shade_hit(
         hit,
         constants.volume_count,
@@ -166,6 +190,8 @@ func shade_ray_hit(in RTGIPayload payload, f32x3 origin, f32x3 direction) -> f32
         constants.view_bias,
         constants.light_count,
         constants.bounce_valid,
+        is_bounce_resolved,
+        resolved_bounce,
         constants.atmosphere,
         PROBE_REQUEST_INDIRECT,
         rtgi_bounce_scale(t)

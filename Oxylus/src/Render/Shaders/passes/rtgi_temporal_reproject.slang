@@ -3,6 +3,8 @@ import gpu;
 import scene;
 import rtgi_common;
 
+#include <rtgi_hash_grid.slang>
+
 [[vk::binding(0, 0)]] ConstantBuffer<Camera> camera;
 [[vk::binding(1, 0)]] Texture2D<f32> half_res_depth_image;
 [[vk::binding(2, 0)]] Texture2D<u32> half_res_face_normal_image;
@@ -14,6 +16,9 @@ import rtgi_common;
 [[vk::binding(8, 0)]] RWTexture2D<f32x4> reproject_weights_image;
 [[vk::binding(9, 0)]] RWTexture2D<f32x4> ray_impact_image;
 [[vk::binding(10, 0)]] RWStructuredBuffer<RTGIRayCounters> counters;
+[[vk::binding(11, 0)]] Texture2D<u32x2> hash_grid_pixel_cell_image;
+[[vk::binding(12, 0)]] [[format("r32ui")]] RWTexture2D<u32> revive_cell_image;
+[[vk::binding(13, 0)]] StructuredBuffer<RTGIHashGridCell> cells;
 
 groupshared u32 gs_tile_total_desired;
 groupshared u32 gs_tile_geo_count;
@@ -30,6 +35,10 @@ func reproject_pixel(u32x2 half_pixel, in RTGISettings settings) -> u32 {
         sample_count_image[half_pixel] = rtgi_pack_sample_counts_sky();
         reproject_corner_image[half_pixel] = u32x2(0u);
         reproject_weights_image[half_pixel] = f32x4(0.0);
+        if (settings.hash_grid_disocclusion_fill != 0u) {
+            revive_cell_image[half_pixel] = RTGI_HASH_GRID_INVALID_CELL;
+        }
+
         ray_impact_image[half_pixel] = f32x4(rtgi_pack_ray_impact_factor(1.0), 0.0, 0.0, 0.0);
         return 0u;
     }
@@ -99,14 +108,33 @@ func reproject_pixel(u32x2 half_pixel, in RTGISettings settings) -> u32 {
     );
 
     // an active penalty first caps the history at the ray demand target, then scales it
-    let history_count = select(
+    let screen_history_count = select(
         parallax_penalty > 0.0,
         min(carried_count, settings.fast_convergence_samples) * (1.0 - parallax_penalty),
         carried_count
     );
 
+    // a pixel that was on screen last frame adopts its cell's history when that is longer, the cell comes from last
+    // frame's grid update. the count is capped so a revived pixel still takes extra rays and a wrong revive corrects itself
+    var cell_index = RTGI_HASH_GRID_INVALID_CELL;
+    var cell_sample_count = 0.0;
+    if (settings.hash_grid_disocclusion_fill != 0u) {
+        cell_index = hash_grid_pixel_cell_image.Load(load).x;
+        let is_cell_valid = cell_index != RTGI_HASH_GRID_INVALID_CELL;
+        cell_sample_count = select(is_cell_valid, cells[select(is_cell_valid, cell_index, 0u)].sample_count, 0.0);
+    }
+
+    let revive_count = min(min(cell_sample_count, RTGI_COUNT_NORMAL_MAX), 0.25 * settings.fast_convergence_samples);
+    let is_revived = and(and(is_in_screen, cell_sample_count > 0.0), revive_count > screen_history_count + 0.25);
+    let history_count = select(is_revived, revive_count, screen_history_count);
+    let stored_parallax_penalty = select(is_revived, 0.0, parallax_penalty);
+
+    if (settings.hash_grid_disocclusion_fill != 0u) {
+        revive_cell_image[half_pixel] = select(is_revived, cell_index, RTGI_HASH_GRID_INVALID_CELL);
+    }
+
     // the fast field borrows the parallax penalty for the accumulate pass, which overwrites it with the real fast count
-    sample_count_image[half_pixel] = rtgi_pack_sample_counts(history_count, parallax_penalty * 15.0);
+    sample_count_image[half_pixel] = rtgi_pack_sample_counts(history_count, stored_parallax_penalty * 15.0);
     reproject_corner_image[half_pixel] = u32x2(origin + 1);
     reproject_weights_image[half_pixel] = sample_weights;
 
