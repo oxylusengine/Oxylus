@@ -14,6 +14,7 @@ import rtgi_common;
 [[vk::binding(6, 0)]] Texture2D<f32x4> normal_image;
 [[vk::binding(7, 0)]] RWTexture2D<f32x4> resolved_diffuse_image;
 [[vk::binding(8, 0)]] StructuredBuffer<RTGIHashGridCell> cells;
+[[vk::binding(9, 0)]] StructuredBuffer<u32> keys;
 
 static const i32 UPSCALE_X = 16;
 static const i32 GS_PRELOAD_WIDTH = UPSCALE_X / 2 + 2;
@@ -126,13 +127,20 @@ func cs_main(
     var is_cell_found = false;
     if (and(settings.hash_grid_disocclusion_fill != 0u, grid_trust < 1.0)) {
         let grid_params = rtgi_hash_grid_params(settings);
-        let key = rtgi_hash_grid_make_key(position, pixel_face_normal, camera.position.xyz, grid_params);
-        let cell_index = rtgi_hash_grid_find_nearest_level(cells, position, key, grid_params);
-        let is_cell_valid = cell_index != RTGI_HASH_GRID_INVALID_CELL;
-        let cell = cells[select(is_cell_valid, cell_index, 0u)];
-        is_cell_found = and(is_cell_valid, cell.sample_count > 0.0);
-        sh_y = select(is_cell_found, lerp(cell.sh_y, sh_y, grid_trust), sh_y);
-        co_cg = select(is_cell_found, lerp(cell.co_cg, co_cg, grid_trust), co_cg);
+        let sample = rtgi_hash_grid_lookup_jittered(
+            keys,
+            cells,
+            position,
+            pixel_face_normal,
+            camera.position.xyz,
+            grid_params,
+            rtgi_hash_grid_seed(u32(full_pixel.x) | (u32(full_pixel.y) << 16u), settings.frame_index),
+            4u,
+            RTGI_HASH_GRID_INVALID_CELL
+        );
+        is_cell_found = sample.cell != RTGI_HASH_GRID_INVALID_CELL;
+        sh_y = select(is_cell_found, lerp(sample.sh_y, sh_y, grid_trust), sh_y);
+        co_cg = select(is_cell_found, lerp(sample.co_cg, co_cg, grid_trust), co_cg);
     }
 
     let is_covered = or(fallback_weight > 0.0, is_cell_found);

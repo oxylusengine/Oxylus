@@ -12,6 +12,8 @@ import rtgi_common;
 
 [[vk::binding(18, 0)]] RWTexture2D<f32x4> pioneer_hit_y;
 
+static const u32 RTGI_PIONEER_SEED_SALT = 0x51ED270Bu;
+
 [[shader("raygeneration")]]
 [[require(spvRayTracingKHR)]]
 func rgs_pioneer() -> void {
@@ -70,7 +72,13 @@ func rgs_pioneer() -> void {
             constants.ambient_color
         );
     } else {
-        radiance = shade_ray_hit(payload, ray.Origin, direction);
+        radiance = shade_ray_hit(
+            payload,
+            ray.Origin,
+            direction,
+            (constants.flags & RTGI_TRACE_FLAG_HASH_GRID_TOUCH) != 0u,
+            rtgi_hash_grid_seed((half_pixel.x | (half_pixel.y << 16u)) ^ RTGI_PIONEER_SEED_SALT, constants.frame_index)
+        );
     }
 
     // a sky miss reports RTGI_RAY_MISS_T, far past TMax, and would overflow the position

@@ -85,6 +85,8 @@ struct RendererCVar {
   AutoCVar_Int cvar_rtgi_hash_grid_max_untouched_frames;
   AutoCVar_Int cvar_rtgi_hash_grid_disocclusion_fill;
   AutoCVar_Int cvar_rtgi_hash_grid_bounce;
+  AutoCVar_Int cvar_rtgi_hash_grid_history;
+  AutoCVar_Int cvar_rtgi_hash_grid_trace_budget;
 
   AutoCVar_Int cvar_ddgi_enable;
   AutoCVar_Int cvar_ddgi_rays_per_probe;

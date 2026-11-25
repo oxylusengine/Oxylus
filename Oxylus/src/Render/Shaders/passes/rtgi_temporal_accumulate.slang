@@ -3,8 +3,6 @@ import gpu;
 import scene;
 import rtgi_common;
 
-#include <rtgi_hash_grid.slang>
-
 [[vk::binding(0, 0)]] [[format("r16ui")]] RWTexture2D<u32> sample_count_image;
 [[vk::binding(1, 0)]] [[format("r16ui")]] Texture2D<u32> previous_sample_count_image;
 [[vk::binding(2, 0)]] [[format("r8ui")]] Texture2D<u32> ray_count_image;
@@ -24,8 +22,8 @@ import rtgi_common;
 [[vk::binding(16, 0)]] RWTexture2D<f32x2> fast_history_image;
 [[vk::binding(17, 0)]] RWTexture2D<f32> ao_guide_history_image;
 [[vk::binding(18, 0)]] RWTexture2D<f32> perceptual_radiance_history_image;
-[[vk::binding(19, 0)]] [[format("r32ui")]] Texture2D<u32> revive_cell_image;
-[[vk::binding(20, 0)]] StructuredBuffer<RTGIHashGridCell> cells;
+[[vk::binding(19, 0)]] Texture2D<f32x4> revive_diffuse_image;
+[[vk::binding(20, 0)]] Texture2D<f32x4> revive_diffuse2_image;
 
 [[shader("compute")]]
 [numthreads(16, 16, 1)]
@@ -56,12 +54,14 @@ func cs_main(u32x2 half_pixel : SV_DispatchThreadID, uniform RTGISettings settin
     let max_texel = i32x2(settings.half_size) - 1;
     let is_geometry_disocclusion = dot(sample_weights, f32x4(1.0)) < 0.025;
 
-    var revive_cell = RTGI_HASH_GRID_INVALID_CELL;
+    var revive_diffuse = f32x4(0.0);
+    var revive_diffuse2 = f32x4(0.0);
     if (settings.hash_grid_disocclusion_fill != 0u) {
-        revive_cell = revive_cell_image.Load(load).x;
+        revive_diffuse = revive_diffuse_image.Load(load);
+        revive_diffuse2 = revive_diffuse2_image.Load(load);
     }
 
-    let is_revived = revive_cell != RTGI_HASH_GRID_INVALID_CELL;
+    let is_revived = revive_diffuse2.z > 0.5;
     let is_disocclusion = and(is_geometry_disocclusion, !is_revived);
 
     u32x3 taps[4];
@@ -126,10 +126,9 @@ func cs_main(u32x2 half_pixel : SV_DispatchThreadID, uniform RTGISettings settin
 
     // a revived pixel takes the cell's diffuse history, the fast history is full so the anti-lag sees no mismatch
     if (is_revived) {
-        let cell = cells[revive_cell];
-        reprojected_diffuse = cell.sh_y;
-        reprojected_diffuse2 = cell.co_cg;
-        reprojected_fast = f32x2(cell.sh_y.w, 0.0);
+        reprojected_diffuse = revive_diffuse;
+        reprojected_diffuse2 = revive_diffuse2.xy;
+        reprojected_fast = f32x2(revive_diffuse.w, 0.0);
         reprojected_fast_frames = 15.0;
     }
 

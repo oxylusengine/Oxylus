@@ -84,7 +84,8 @@ auto RendererInstance::bind_rtgi_variables(
                                                          );
   const auto is_hash_grid_bounce = params.shape.has_rtgi_hash_grid && cvar.cvar_rtgi_hash_grid_bounce.as_bool();
   const auto trace_flags = (params.shape.has_rtgi_pioneer ? GPU::RTGI_TRACE_FLAG_GUIDING : 0_u32) |
-                           (is_hash_grid_bounce ? GPU::RTGI_TRACE_FLAG_HASH_GRID_BOUNCE : 0_u32);
+                           (is_hash_grid_bounce ? GPU::RTGI_TRACE_FLAG_HASH_GRID_BOUNCE : 0_u32) |
+                           (params.shape.has_rtgi_hash_grid ? GPU::RTGI_TRACE_FLAG_HASH_GRID_TOUCH : 0_u32);
   program.set(variables.trace_groups, (ray_list_limit + RTGI_TRACE_GROUP_WIDTH - 1_u32) / RTGI_TRACE_GROUP_WIDTH);
   program.set_bytes(
     variables.trace_push,
@@ -142,11 +143,16 @@ auto RendererInstance::bind_rtgi_variables(
       .hash_grid_disocclusion_fill = static_cast<u32>(
         params.shape.has_rtgi_hash_grid && cvar.cvar_rtgi_hash_grid_disocclusion_fill.as_bool()
       ),
+      .hash_grid_history_samples = static_cast<f32>(std::clamp(cvar.cvar_rtgi_hash_grid_history.get(), 1, 1024)),
     }
   );
 
   if (program.has_variable(variables.hash_grid)) {
     program.set(variables.hash_grid, self.renderer.render_context->buffer(self.rtgi_hash_grid));
+  }
+
+  if (program.has_variable(variables.hash_grid_keys)) {
+    program.set(variables.hash_grid_keys, self.renderer.render_context->buffer(self.rtgi_hash_grid_keys));
   }
 
   const auto current_index = params.rtgi_history_ping ? 1 : 0;
@@ -268,23 +274,39 @@ auto RendererInstance::allocate_rtgi_resources(this RendererInstance& self, cons
 auto RendererInstance::allocate_rtgi_hash_grid(this RendererInstance& self) -> void {
   ZoneScoped;
 
-  if (self.rtgi_hash_grid != BufferID::Invalid) {
+  if (self.rtgi_hash_grid != BufferID::Invalid && self.rtgi_hash_grid_keys != BufferID::Invalid) {
     return;
   }
 
   auto& render_context = *self.renderer.render_context;
-  const auto size = sizeof(GPU::RTGIHashGridCell) * GPU::RTGI_HASH_GRID_CAPACITY;
-  if (const auto allocated = render_context.resize_buffer(self.rtgi_hash_grid, size, "rtgi hash grid"); !allocated) {
+  const auto cells_size = sizeof(GPU::RTGIHashGridCell) * GPU::RTGI_HASH_GRID_CAPACITY;
+  if (
+    const auto allocated = render_context.resize_buffer(self.rtgi_hash_grid, cells_size, "rtgi hash grid"); !allocated
+  ) {
     OX_LOG_FATAL("failed to allocate the RTGI hash grid ({})", std::to_underlying(allocated.error()));
     return;
   }
 
+  const auto keys_size = sizeof(u32) * GPU::RTGI_HASH_GRID_CAPACITY;
+  if (
+    const auto allocated = render_context.resize_buffer(self.rtgi_hash_grid_keys, keys_size, "rtgi hash grid keys");
+    !allocated
+  ) {
+    OX_LOG_FATAL("failed to allocate the RTGI hash grid keys ({})", std::to_underlying(allocated.error()));
+    return;
+  }
+
   auto module = vir::Module{};
-  const auto cleared = module.fill_buffer(
+  const auto cleared_cells = module.fill_buffer(
     module.import_buffer(render_context.buffer(self.rtgi_hash_grid), vir::Access::None),
     0
   );
-  module.export_to(cleared, RTGIContext::HASH_GRID_REST);
+  module.export_to(cleared_cells, RTGIContext::HASH_GRID_REST);
+  const auto cleared_keys = module.fill_buffer(
+    module.import_buffer(render_context.buffer(self.rtgi_hash_grid_keys), vir::Access::None),
+    0
+  );
+  module.export_to(cleared_keys, RTGIContext::HASH_GRID_REST);
   if (const auto initialized = render_context.execute_blocking(std::move(module)); !initialized) {
     OX_LOG_FATAL("failed to clear the RTGI hash grid ({})", std::to_underlying(initialized.error()));
   }
@@ -455,11 +477,14 @@ auto RendererInstance::record_rtgi(
   const auto& shape = recording.shape;
   if (shape.has_rtgi_hash_grid) {
     variables.hash_grid = module.declare_buffer_var("rtgi hash grid", RTGIContext::HASH_GRID_REST);
-    std::tie(context.hash_grid_buffer) = std::tuple_cat( //
+    variables.hash_grid_keys = module.declare_buffer_var("rtgi hash grid keys", RTGIContext::HASH_GRID_REST);
+    std::tie(context.hash_grid_buffer, context.hash_grid_keys_buffer) = std::tuple_cat( //
       module.set_condition(
         variables.is_reset,
-        [&](vir::Module& arm) { return std::array{arm.fill_buffer(variables.hash_grid, 0)}; },
-        [&](vir::Module&) { return std::array{variables.hash_grid}; }
+        [&](vir::Module& arm) {
+          return std::array{arm.fill_buffer(variables.hash_grid, 0), arm.fill_buffer(variables.hash_grid_keys, 0)};
+        },
+        [&](vir::Module&) { return std::array{variables.hash_grid, variables.hash_grid_keys}; }
       )
     );
   }
@@ -509,15 +534,18 @@ auto RendererInstance::record_rtgi(
   );
 
   auto hash_grid_pixel_cell = vir::ValueID::Invalid;
+  auto grid_cells = context.hash_grid_buffer;
+  auto grid_keys = context.hash_grid_keys_buffer;
   if (shape.has_rtgi_hash_grid) {
     hash_grid_pixel_cell = module.transient_image(
-      {.extent = half_extent, .format = vir::Format::RG32Uint, .name = "rtgi hash grid pixel cell"}
+      {.extent = half_extent, .format = vir::Format::RGBA32Uint, .name = "rtgi hash grid pixel cell"}
     );
     std::tie(
       values.camera,
       context.half_res_depth,
       context.half_res_face_normal,
-      context.hash_grid_buffer,
+      grid_cells,
+      grid_keys,
       hash_grid_pixel_cell
     ) = std::tuple_cat( //
       module
@@ -525,7 +553,8 @@ auto RendererInstance::record_rtgi(
           {{values.camera, vir::Access::ComputeUniformRead},
            {context.half_res_depth, vir::Access::ComputeSampled},
            {context.half_res_face_normal, vir::Access::ComputeSampled},
-           {context.hash_grid_buffer, vir::Access::ComputeRW},
+           {grid_cells, vir::Access::ComputeRW},
+           {grid_keys, vir::Access::ComputeRW},
            {hash_grid_pixel_cell, vir::Access::ComputeWrite}}
         )
         .with_name("rtgi hash grid query")
@@ -533,23 +562,16 @@ auto RendererInstance::record_rtgi(
         .bind_buffer(0, 0, values.camera)
         .bind_image(0, 1, context.half_res_depth)
         .bind_image(0, 2, context.half_res_face_normal)
-        .bind_buffer(0, 3, context.hash_grid_buffer)
+        .bind_buffer(0, 3, grid_cells)
         .bind_image(0, 4, hash_grid_pixel_cell)
+        .bind_buffer(0, 12, grid_keys)
         .push_constants_from(variables.settings)
         .dispatch_invocations(half_extent.width, half_extent.height, 1)
         .end_compute()
     );
+    context.hash_grid_buffer = grid_cells;
+    context.hash_grid_keys_buffer = grid_keys;
   } else {
-    hash_grid_pixel_cell = module.clear(
-      module.transient_image(
-        {.extent = {1, 1, 1}, .format = vir::Format::RG32Uint, .name = "rtgi hash grid stand-in pixel cell"}
-      ),
-      vir::ClearValue::rgba_u32(0, 0, 0, 0)
-    );
-  }
-
-  auto grid_cells = context.hash_grid_buffer;
-  if (!shape.has_rtgi_hash_grid) {
     grid_cells = module.fill_buffer(
       module.transient_buffer({
         .size = sizeof(GPU::RTGIHashGridCell),
@@ -559,15 +581,27 @@ auto RendererInstance::record_rtgi(
       }),
       0
     );
+    grid_keys = module.fill_buffer(
+      module.transient_buffer({
+        .size = sizeof(u32),
+        .usage = TRANSIENT_BUFFER_USAGE,
+        .location = vir::MemoryLocation::GpuOnly,
+        .name = "rtgi hash grid stand-in keys",
+      }),
+      0
+    );
   }
 
-  auto revive_cell = module.transient_image({
-    .extent = shape.has_rtgi_hash_grid ? half_extent : vir::Extent3D{1, 1, 1},
-    .format = vir::Format::R32Uint,
-    .name = "rtgi revive cell",
-  });
+  const auto revive_extent = shape.has_rtgi_hash_grid ? half_extent : vir::Extent3D{1, 1, 1};
+  auto revive_diffuse = module.transient_image(
+    {.extent = revive_extent, .format = vir::Format::RGBA16Sfloat, .name = "rtgi revive diffuse"}
+  );
+  auto revive_diffuse2 = module.transient_image(
+    {.extent = revive_extent, .format = vir::Format::RGBA16Sfloat, .name = "rtgi revive diffuse2"}
+  );
   if (!shape.has_rtgi_hash_grid) {
-    revive_cell = module.clear(revive_cell, vir::ClearValue::rgba_u32(0, 0, 0, 0));
+    revive_diffuse = module.clear(revive_diffuse, vir::ClearValue::rgba_f32(0.0f, 0.0f, 0.0f, 0.0f));
+    revive_diffuse2 = module.clear(revive_diffuse2, vir::ClearValue::rgba_f32(0.0f, 0.0f, 0.0f, 0.0f));
   }
 
   const auto pixel_count = half_extent.width * half_extent.height;
@@ -624,9 +658,10 @@ auto RendererInstance::record_rtgi(
     reproject_weights,
     ray_impact,
     counters,
-    hash_grid_pixel_cell,
-    revive_cell,
-    grid_cells
+    grid_cells,
+    grid_keys,
+    revive_diffuse,
+    revive_diffuse2
   ) = std::tuple_cat( //
     module
       .begin_compute(
@@ -641,9 +676,10 @@ auto RendererInstance::record_rtgi(
          {reproject_weights, vir::Access::ComputeWrite},
          {ray_impact, vir::Access::ComputeWrite},
          {counters, vir::Access::ComputeRW},
-         {hash_grid_pixel_cell, vir::Access::ComputeSampled},
-         {revive_cell, vir::Access::ComputeWrite},
-         {grid_cells, vir::Access::ComputeRead}}
+         {grid_cells, vir::Access::ComputeRead},
+         {grid_keys, vir::Access::ComputeRead},
+         {revive_diffuse, vir::Access::ComputeWrite},
+         {revive_diffuse2, vir::Access::ComputeWrite}}
       )
       .with_name("rtgi temporal reproject")
       .bind_compute_pipeline(render_context.pipeline("rtgi_temporal_reproject"))
@@ -658,9 +694,10 @@ auto RendererInstance::record_rtgi(
       .bind_image(0, 8, reproject_weights)
       .bind_image(0, 9, ray_impact)
       .bind_buffer(0, 10, counters)
-      .bind_image(0, 11, hash_grid_pixel_cell)
-      .bind_image(0, 12, revive_cell)
-      .bind_buffer(0, 13, grid_cells)
+      .bind_buffer(0, 11, grid_cells)
+      .bind_buffer(0, 12, grid_keys)
+      .bind_image(0, 13, revive_diffuse)
+      .bind_image(0, 14, revive_diffuse2)
       .push_constants_from(variables.settings)
       .dispatch_invocations(half_extent.width, half_extent.height, 1)
       .end_compute()
@@ -733,7 +770,8 @@ auto RendererInstance::record_rtgi(
            {context.light_grid_buffer, vir::Access::RayTracingRead},
            {context.pointspot_views_buffer, vir::Access::RayTracingRead},
            {context.probe_requests_buffer, vir::Access::RayTracingRW},
-           {grid_cells, vir::Access::RayTracingRead}}
+           {grid_cells, vir::Access::RayTracingRW},
+           {grid_keys, vir::Access::RayTracingRW}}
         )
         .with_name("rtgi pioneer trace")
         .bind_ray_tracing_pipeline(render_context.pipeline("rtgi_pioneer"));
@@ -760,7 +798,8 @@ auto RendererInstance::record_rtgi(
       context.light_grid_buffer,
       context.pointspot_views_buffer,
       context.probe_requests_buffer,
-      grid_cells
+      grid_cells,
+      grid_keys
     ) = std::tuple_cat( //
       bind_vsm_pointspot_spec_constants(pioneer_pass)
         .bind_acceleration_structure(0, 0, context.tlas_buffer, self.tlas_handle())
@@ -784,6 +823,7 @@ auto RendererInstance::record_rtgi(
         .bind_image(0, 18, pioneer_hit_y)
         .bind_buffer(0, 23, context.probe_requests_buffer)
         .bind_buffer(0, 24, grid_cells)
+        .bind_buffer(0, 25, grid_keys)
         .specialize_constant(0, std::to_underlying(shape.scene_flags))
         .push_constant_address(0, values.atmosphere)
         .push_constant_address(8, context.light_grid_buffer)
@@ -885,7 +925,8 @@ auto RendererInstance::record_rtgi(
          {context.light_grid_buffer, vir::Access::RayTracingRead},
          {context.pointspot_views_buffer, vir::Access::RayTracingRead},
          {context.probe_requests_buffer, vir::Access::RayTracingRW},
-         {grid_cells, vir::Access::RayTracingRead}}
+         {grid_cells, vir::Access::RayTracingRW},
+         {grid_keys, vir::Access::RayTracingRW}}
       )
       .with_name("rtgi trace")
       .bind_ray_tracing_pipeline(render_context.pipeline("rtgi_trace"));
@@ -916,7 +957,8 @@ auto RendererInstance::record_rtgi(
     context.light_grid_buffer,
     context.pointspot_views_buffer,
     context.probe_requests_buffer,
-    grid_cells
+    grid_cells,
+    grid_keys
   ) = std::tuple_cat( //
     bind_vsm_pointspot_spec_constants(trace_pass)
       .bind_acceleration_structure(0, 0, context.tlas_buffer, self.tlas_handle())
@@ -944,6 +986,7 @@ auto RendererInstance::record_rtgi(
       .bind_image(0, 22, pioneer_guide_hit_y)
       .bind_buffer(0, 23, context.probe_requests_buffer)
       .bind_buffer(0, 24, grid_cells)
+      .bind_buffer(0, 25, grid_keys)
       .specialize_constant(0, std::to_underlying(shape.scene_flags))
       .push_constant_address(0, values.atmosphere)
       .push_constant_address(8, context.light_grid_buffer)
@@ -1161,8 +1204,8 @@ auto RendererInstance::record_rtgi(
     context.fast_temporal_history,
     context.half_res_ao_guide,
     context.temporal_perceptual_radiance,
-    revive_cell,
-    grid_cells
+    revive_diffuse,
+    revive_diffuse2
   ) = std::tuple_cat( //
     module
       .begin_compute(
@@ -1185,8 +1228,8 @@ auto RendererInstance::record_rtgi(
          {context.fast_temporal_history, vir::Access::ComputeWrite},
          {context.half_res_ao_guide, vir::Access::ComputeWrite},
          {context.temporal_perceptual_radiance, vir::Access::ComputeWrite},
-         {revive_cell, vir::Access::ComputeSampled},
-         {grid_cells, vir::Access::ComputeRead}}
+         {revive_diffuse, vir::Access::ComputeSampled},
+         {revive_diffuse2, vir::Access::ComputeSampled}}
       )
       .with_name("rtgi temporal accumulate")
       .bind_compute_pipeline(render_context.pipeline("rtgi_temporal_accumulate"))
@@ -1209,8 +1252,8 @@ auto RendererInstance::record_rtgi(
       .bind_image(0, 16, context.fast_temporal_history)
       .bind_image(0, 17, context.half_res_ao_guide)
       .bind_image(0, 18, context.temporal_perceptual_radiance)
-      .bind_image(0, 19, revive_cell)
-      .bind_buffer(0, 20, grid_cells)
+      .bind_image(0, 19, revive_diffuse)
+      .bind_image(0, 20, revive_diffuse2)
       .push_constants_from(variables.settings)
       .dispatch_invocations(half_extent.width, half_extent.height, 1)
       .end_compute()
@@ -1219,9 +1262,7 @@ auto RendererInstance::record_rtgi(
   context.ray_count = ray_count_image;
 
   if (shape.has_rtgi_hash_grid) {
-    context.hash_grid_buffer = grid_cells;
-
-    const auto zero_hash_grid_counters = std::array<u32, 2>{};
+    const auto zero_hash_grid_counters = GPU::RTGIHashGridCounters{};
     auto hash_grid_counters = module.transient_buffer({
       .size = sizeof(zero_hash_grid_counters),
       .usage = TRANSIENT_BUFFER_USAGE,
@@ -1230,7 +1271,7 @@ auto RendererInstance::record_rtgi(
     });
     hash_grid_counters = module.update_buffer(
       hash_grid_counters,
-      std::span{reinterpret_cast<const u8*>(zero_hash_grid_counters.data()), sizeof(zero_hash_grid_counters)}
+      std::span{reinterpret_cast<const u8*>(&zero_hash_grid_counters), sizeof(zero_hash_grid_counters)}
     );
     auto segment_cells = module.transient_buffer({
       .size = GPU::RTGI_HASH_GRID_CAPACITY * sizeof(u32),
@@ -1238,40 +1279,50 @@ auto RendererInstance::record_rtgi(
       .location = vir::MemoryLocation::GpuOnly,
       .name = "rtgi hash grid segment cells",
     });
+    auto candidate_cells = module.transient_buffer({
+      .size = GPU::RTGI_HASH_GRID_CAPACITY * sizeof(u32),
+      .usage = TRANSIENT_BUFFER_USAGE,
+      .location = vir::MemoryLocation::GpuOnly,
+      .name = "rtgi hash grid candidate cells",
+    });
     auto hash_grid_pixel_list = module.transient_buffer({
-      .size = pixel_count * sizeof(u32),
+      .size = 2_u64 * pixel_count * sizeof(u32),
       .usage = TRANSIENT_BUFFER_USAGE,
       .location = vir::MemoryLocation::GpuOnly,
       .name = "rtgi hash grid pixel list",
     });
 
-    std::tie(context.hash_grid_buffer, hash_grid_counters, segment_cells) = std::tuple_cat( //
+    std::tie(grid_cells, grid_keys, hash_grid_counters, segment_cells, candidate_cells) = std::tuple_cat( //
       module
         .begin_compute(
-          {{context.hash_grid_buffer, vir::Access::ComputeRW},
+          {{grid_cells, vir::Access::ComputeRW},
+           {grid_keys, vir::Access::ComputeRW},
            {hash_grid_counters, vir::Access::ComputeRW},
-           {segment_cells, vir::Access::ComputeWrite}}
+           {segment_cells, vir::Access::ComputeWrite},
+           {candidate_cells, vir::Access::ComputeWrite}}
         )
         .with_name("rtgi hash grid allocate")
         .bind_compute_pipeline(render_context.pipeline("rtgi_hash_grid_allocate"))
-        .bind_buffer(0, 3, context.hash_grid_buffer)
+        .bind_buffer(0, 3, grid_cells)
         .bind_buffer(0, 5, hash_grid_counters)
         .bind_buffer(0, 6, segment_cells)
+        .bind_buffer(0, 12, grid_keys)
+        .bind_buffer(0, 13, candidate_cells)
         .push_constants_from(variables.settings)
         .dispatch_invocations(GPU::RTGI_HASH_GRID_CAPACITY, 1, 1)
         .end_compute()
     );
 
-    std::tie(context.hash_grid_buffer, hash_grid_pixel_cell, hash_grid_pixel_list) = std::tuple_cat( //
+    std::tie(grid_cells, hash_grid_pixel_cell, hash_grid_pixel_list) = std::tuple_cat( //
       module
         .begin_compute(
-          {{context.hash_grid_buffer, vir::Access::ComputeRead},
+          {{grid_cells, vir::Access::ComputeRead},
            {hash_grid_pixel_cell, vir::Access::ComputeSampled},
            {hash_grid_pixel_list, vir::Access::ComputeWrite}}
         )
         .with_name("rtgi hash grid scatter")
         .bind_compute_pipeline(render_context.pipeline("rtgi_hash_grid_scatter"))
-        .bind_buffer(0, 3, context.hash_grid_buffer)
+        .bind_buffer(0, 3, grid_cells)
         .bind_buffer(0, 7, hash_grid_pixel_list)
         .bind_image(0, 8, hash_grid_pixel_cell)
         .push_constants_from(variables.settings)
@@ -1280,7 +1331,7 @@ auto RendererInstance::record_rtgi(
     );
 
     std::tie(
-      context.hash_grid_buffer,
+      grid_cells,
       hash_grid_counters,
       segment_cells,
       hash_grid_pixel_list,
@@ -1290,7 +1341,7 @@ auto RendererInstance::record_rtgi(
     ) = std::tuple_cat( //
       module
         .begin_compute(
-          {{context.hash_grid_buffer, vir::Access::ComputeRW},
+          {{grid_cells, vir::Access::ComputeRW},
            {hash_grid_counters, vir::Access::ComputeRead},
            {segment_cells, vir::Access::ComputeRead},
            {hash_grid_pixel_list, vir::Access::ComputeRead},
@@ -1300,7 +1351,7 @@ auto RendererInstance::record_rtgi(
         )
         .with_name("rtgi hash grid blend")
         .bind_compute_pipeline(render_context.pipeline("rtgi_hash_grid_blend"))
-        .bind_buffer(0, 3, context.hash_grid_buffer)
+        .bind_buffer(0, 3, grid_cells)
         .bind_buffer(0, 5, hash_grid_counters)
         .bind_buffer(0, 6, segment_cells)
         .bind_buffer(0, 7, hash_grid_pixel_list)
@@ -1312,7 +1363,138 @@ auto RendererInstance::record_rtgi(
         .end_compute()
     );
 
-    grid_cells = context.hash_grid_buffer;
+    const auto trace_budget = shape.rtgi_hash_grid_trace_budget;
+    static_assert(sizeof(GPU::RTGISettings) + 4 <= 128);
+    std::tie(hash_grid_counters) = std::tuple_cat( //
+      module.begin_compute({{hash_grid_counters, vir::Access::ComputeRW}})
+        .with_name("rtgi hash grid trace args")
+        .bind_compute_pipeline(render_context.pipeline("rtgi_hash_grid_trace_args"))
+        .bind_buffer(0, 5, hash_grid_counters)
+        .push_constants_from(variables.settings)
+        .push_constants_at(static_cast<u32>(sizeof(GPU::RTGISettings)), trace_budget)
+        .dispatch_invocations(1, 1, 1)
+        .end_compute()
+    );
+
+    auto trace_results = module.transient_buffer({
+      .size = static_cast<u64>(trace_budget) * sizeof(GPU::RTGIHashGridTraceResult),
+      .usage = TRANSIENT_BUFFER_USAGE,
+      .location = vir::MemoryLocation::GpuOnly,
+      .name = "rtgi hash grid trace results",
+    });
+    auto cell_trace_pass = //
+      module
+        .begin_compute(
+          {{context.tlas_buffer, vir::Access::RayTracingRead},
+           {context.probe_volumes_buffer, vir::Access::RayTracingRead},
+           {values.mesh_instances, vir::Access::RayTracingRead},
+           {values.meshes, vir::Access::RayTracingRead},
+           {values.transforms_world, vir::Access::RayTracingRead},
+           {values.materials, vir::Access::RayTracingRead},
+           {values.lights, vir::Access::RayTracingRead},
+           {context.sky_view_lut_attachment, vir::Access::RayTracingSampled},
+           {context.sky_transmittance_lut_attachment, vir::Access::RayTracingSampled},
+           {context.irradiance_attachment, vir::Access::RayTracingSampled},
+           {context.distance_attachment, vir::Access::RayTracingSampled},
+           {context.probe_states_buffer, vir::Access::RayTracingRead},
+           {context.pointspot_page_table_attachment, vir::Access::RayTracingSampled},
+           {context.vsm_physical_pages_attachment, vir::Access::RayTracingSampled},
+           {values.camera, vir::Access::RayTracingUniformRead},
+           {context.half_res_depth, vir::Access::RayTracingSampled},
+           {context.half_res_face_normal, vir::Access::RayTracingSampled},
+           {hash_grid_counters, vir::Access::RayTracingRead},
+           {candidate_cells, vir::Access::RayTracingRead},
+           {trace_results, vir::Access::RayTracingWrite},
+           {values.atmosphere, vir::Access::RayTracingRead},
+           {context.light_grid_buffer, vir::Access::RayTracingRead},
+           {context.pointspot_views_buffer, vir::Access::RayTracingRead},
+           {context.probe_requests_buffer, vir::Access::RayTracingRW},
+           {grid_cells, vir::Access::RayTracingRead},
+           {grid_keys, vir::Access::RayTracingRead}}
+        )
+        .with_name("rtgi hash grid trace")
+        .bind_ray_tracing_pipeline(render_context.pipeline("rtgi_hash_grid_trace"));
+    std::tie(
+      context.tlas_buffer,
+      context.probe_volumes_buffer,
+      values.mesh_instances,
+      values.meshes,
+      values.transforms_world,
+      values.materials,
+      values.lights,
+      context.sky_view_lut_attachment,
+      context.sky_transmittance_lut_attachment,
+      context.irradiance_attachment,
+      context.distance_attachment,
+      context.probe_states_buffer,
+      context.pointspot_page_table_attachment,
+      context.vsm_physical_pages_attachment,
+      values.camera,
+      context.half_res_depth,
+      context.half_res_face_normal,
+      hash_grid_counters,
+      candidate_cells,
+      trace_results,
+      values.atmosphere,
+      context.light_grid_buffer,
+      context.pointspot_views_buffer,
+      context.probe_requests_buffer,
+      grid_cells,
+      grid_keys
+    ) = std::tuple_cat( //
+      bind_vsm_pointspot_spec_constants(cell_trace_pass)
+        .bind_acceleration_structure(0, 0, context.tlas_buffer, self.tlas_handle())
+        .bind_buffer(0, 1, context.probe_volumes_buffer)
+        .bind_buffer(0, 2, values.mesh_instances)
+        .bind_buffer(0, 3, values.meshes)
+        .bind_buffer(0, 4, values.transforms_world)
+        .bind_buffer(0, 5, values.materials)
+        .bind_buffer(0, 6, values.lights)
+        .bind_image(0, 7, context.sky_view_lut_attachment)
+        .bind_image(0, 8, context.sky_transmittance_lut_attachment)
+        .bind_sampler(0, 9, render_context.cached_sampler_handle(LinearSamplerClamped))
+        .bind_image(0, 10, context.irradiance_attachment)
+        .bind_image(0, 11, context.distance_attachment)
+        .bind_buffer(0, 12, context.probe_states_buffer)
+        .bind_image(0, 13, context.pointspot_page_table_attachment)
+        .bind_image(0, 14, context.vsm_physical_pages_attachment)
+        .bind_buffer(0, 15, values.camera)
+        .bind_image(0, 16, context.half_res_depth)
+        .bind_image(0, 17, context.half_res_face_normal)
+        .bind_buffer(0, 18, hash_grid_counters)
+        .bind_buffer(0, 19, candidate_cells)
+        .bind_buffer(0, 20, trace_results)
+        .bind_buffer(0, 23, context.probe_requests_buffer)
+        .bind_buffer(0, 24, grid_cells)
+        .bind_buffer(0, 25, grid_keys)
+        .specialize_constant(0, std::to_underlying(shape.scene_flags))
+        .push_constant_address(0, values.atmosphere)
+        .push_constant_address(8, context.light_grid_buffer)
+        .push_constant_address(16, context.pointspot_views_buffer)
+        .push_constants_from_at(24, variables.trace_push)
+        .trace_rays(RTGI_TRACE_GROUP_WIDTH, (trace_budget + RTGI_TRACE_GROUP_WIDTH - 1_u32) / RTGI_TRACE_GROUP_WIDTH, 1)
+        .end_compute()
+    );
+
+    std::tie(grid_cells, hash_grid_counters, trace_results) = std::tuple_cat( //
+      module
+        .begin_compute(
+          {{grid_cells, vir::Access::ComputeRW},
+           {hash_grid_counters, vir::Access::ComputeRead},
+           {trace_results, vir::Access::ComputeRead}}
+        )
+        .with_name("rtgi hash grid integrate")
+        .bind_compute_pipeline(render_context.pipeline("rtgi_hash_grid_integrate"))
+        .bind_buffer(0, 3, grid_cells)
+        .bind_buffer(0, 5, hash_grid_counters)
+        .bind_buffer(0, 14, trace_results)
+        .push_constants_from(variables.settings)
+        .dispatch_invocations(trace_budget, 1, 1)
+        .end_compute()
+    );
+
+    context.hash_grid_buffer = grid_cells;
+    context.hash_grid_keys_buffer = grid_keys;
   }
 
   auto horizontal_diffuse = module.transient_image(
@@ -1424,6 +1606,7 @@ auto RendererInstance::record_rtgi(
      .format = vir::Format::RGBA16Sfloat,
      .name = "rtgi resolved diffuse"}
   );
+  static_assert(sizeof(GPU::RTGISettings) + 8 <= 128);
   std::tie(
     values.camera,
     context.post_blur_diffuse,
@@ -1433,7 +1616,8 @@ auto RendererInstance::record_rtgi(
     context.depth_attachment,
     context.normal_attachment,
     context.resolved_diffuse,
-    grid_cells
+    grid_cells,
+    grid_keys
   ) = std::tuple_cat( //
     module
       .begin_compute(
@@ -1445,7 +1629,8 @@ auto RendererInstance::record_rtgi(
          {context.depth_attachment, vir::Access::ComputeSampled},
          {context.normal_attachment, vir::Access::ComputeSampled},
          {context.resolved_diffuse, vir::Access::ComputeWrite},
-         {grid_cells, vir::Access::ComputeRead}}
+         {grid_cells, vir::Access::ComputeRead},
+         {grid_keys, vir::Access::ComputeRead}}
       )
       .with_name("rtgi upscale")
       .bind_compute_pipeline(render_context.pipeline("rtgi_upscale"))
@@ -1458,14 +1643,61 @@ auto RendererInstance::record_rtgi(
       .bind_image(0, 6, context.normal_attachment)
       .bind_image(0, 7, context.resolved_diffuse)
       .bind_buffer(0, 8, grid_cells)
+      .bind_buffer(0, 9, grid_keys)
       .push_constants_from(variables.settings)
       .push_constants_at(static_cast<u32>(sizeof(GPU::RTGISettings)), shape.render_size)
       .dispatch_invocations(shape.render_size.x, shape.render_size.y, 1)
       .end_compute()
   );
 
+  const auto is_hash_grid_debug = shape.has_rtgi_hash_grid && shape.is_debugging &&
+                                  (shape.debug_view == GPU::DebugView::RTGIHashGridCells ||
+                                   shape.debug_view == GPU::DebugView::RTGIHashGridRadiance ||
+                                   shape.debug_view == GPU::DebugView::RTGIHashGridSamples);
+  if (is_hash_grid_debug) {
+    const auto mode = shape.debug_view == GPU::DebugView::RTGIHashGridCells      ? 0_u32
+                      : shape.debug_view == GPU::DebugView::RTGIHashGridRadiance ? 1_u32
+                                                                                 : 2_u32;
+    context.hash_grid_debug = module.transient_image(
+      {.extent = {shape.render_size.x, shape.render_size.y, 1},
+       .format = vir::Format::RGBA8Unorm,
+       .name = "rtgi hash grid debug"}
+    );
+    std::tie(
+      values.camera,
+      context.depth_attachment,
+      context.normal_attachment,
+      grid_cells,
+      grid_keys,
+      context.hash_grid_debug
+    ) = std::tuple_cat( //
+      module
+        .begin_compute(
+          {{values.camera, vir::Access::ComputeUniformRead},
+           {context.depth_attachment, vir::Access::ComputeSampled},
+           {context.normal_attachment, vir::Access::ComputeSampled},
+           {grid_cells, vir::Access::ComputeRead},
+           {grid_keys, vir::Access::ComputeRead},
+           {context.hash_grid_debug, vir::Access::ComputeWrite}}
+        )
+        .with_name("rtgi hash grid debug")
+        .bind_compute_pipeline(render_context.pipeline("rtgi_debug_hash_grid_compute"))
+        .bind_buffer(0, 0, values.camera)
+        .bind_image(0, 1, context.depth_attachment)
+        .bind_image(0, 2, context.normal_attachment)
+        .bind_buffer(0, 3, grid_cells)
+        .bind_buffer(0, 4, grid_keys)
+        .bind_image(0, 5, context.hash_grid_debug)
+        .push_constants_from(variables.settings)
+        .push_constants_at(static_cast<u32>(sizeof(GPU::RTGISettings)), mode)
+        .dispatch_invocations(shape.render_size.x, shape.render_size.y, 1)
+        .end_compute()
+    );
+  }
+
   if (shape.has_rtgi_hash_grid) {
     context.hash_grid_buffer = grid_cells;
+    context.hash_grid_keys_buffer = grid_keys;
   }
 }
 } // namespace ox

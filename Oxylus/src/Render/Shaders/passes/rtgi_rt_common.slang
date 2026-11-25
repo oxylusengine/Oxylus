@@ -22,7 +22,8 @@
 [[vk::binding(16, 0)]] Texture2D<f32> half_res_depth;
 [[vk::binding(17, 0)]] Texture2D<u32> half_res_face_normal;
 [[vk::binding(23, 0)]] RWStructuredBuffer<u32> probe_requests;
-[[vk::binding(24, 0)]] StructuredBuffer<RTGIHashGridCell> hash_grid_cells;
+[[vk::binding(24, 0)]] RWStructuredBuffer<RTGIHashGridCell> hash_grid_cells;
+[[vk::binding(25, 0)]] RWStructuredBuffer<u32> hash_grid_keys;
 
 static const f32 HIT_TEXTURE_LOD = 3.0;
 static const f32 RTGI_ALPHA_LOD = 2.0f;
@@ -95,7 +96,7 @@ func rtgi_bounce_scale(f32 t) -> f32 {
     return select(constants.ao_range <= 0.0, 1.0, relative_t * relative_t);
 }
 
-func shade_ray_hit(in RTGIPayload payload, f32x3 origin, f32x3 direction) -> f32x3 {
+func shade_ray_hit(in RTGIPayload payload, f32x3 origin, f32x3 direction, bool is_touching, u32 seed) -> f32x3 {
     let t = payload.t;
     let is_front_face = payload.is_front_face != 0u;
     let geometry = SceneGeometry(mesh_instances, meshes, transforms, materials);
@@ -157,22 +158,58 @@ func shade_ray_hit(in RTGIPayload payload, f32x3 origin, f32x3 direction) -> f32
         return f32x3(0.0);
     }
 
+    RTGIHashGridParams grid_params;
+    grid_params.level_scale = constants.hash_grid_level_scale;
+    grid_params.min_cell_size = constants.hash_grid_min_cell_size;
+
+    // the screen keys cells by the face normal on the viewer's side
+    let facing_normal = select(dot(hit.face_normal, direction) > 0.0, -hit.face_normal, hit.face_normal);
+
+    var own_cell = RTGI_HASH_GRID_INVALID_CELL;
+    if (is_touching) {
+        let blend = rtgi_hash_grid_surface_blend(hit.position, facing_normal, camera.position.xyz, grid_params);
+        let level = rtgi_hash_grid_lookup_level(blend, seed);
+        let key = rtgi_hash_grid_key_at_level(
+            hit.position,
+            rtgi_hash_grid_normal_bucket(facing_normal),
+            level,
+            grid_params
+        );
+
+        bool is_inserted;
+        let cell = rtgi_hash_grid_find_or_insert(hash_grid_keys, key, is_inserted);
+        if (cell != RTGI_HASH_GRID_INVALID_CELL) {
+            if (is_inserted) {
+                rtgi_hash_grid_init_from_neighbor_levels(hash_grid_keys, hash_grid_cells, cell, key);
+            }
+
+            u32 previous;
+            InterlockedAdd(hash_grid_cells[cell].hit_count, 1u, previous);
+            if (rtgi_hash_grid_is_sample_candidate(previous, cell, constants.frame_index, is_inserted)) {
+                rtgi_hash_grid_try_write_sample(hash_grid_cells, cell, hit.position, facing_normal);
+            }
+
+            own_cell = cell;
+        }
+    }
+
     var is_bounce_resolved = false;
     var resolved_bounce = f32x3(0.0);
     if ((constants.flags & RTGI_TRACE_FLAG_HASH_GRID_BOUNCE) != 0u) {
-        RTGIHashGridParams grid_params;
-        grid_params.level_scale = constants.hash_grid_level_scale;
-        grid_params.min_cell_size = constants.hash_grid_min_cell_size;
-
-        // the screen keys cells by the face normal on the viewer's side
-        let facing_normal = select(dot(hit.face_normal, direction) > 0.0, -hit.face_normal, hit.face_normal);
-        let key = rtgi_hash_grid_make_key(hit.position, facing_normal, camera.position.xyz, grid_params);
-        let cell_index = rtgi_hash_grid_find_nearest_level(hash_grid_cells, hit.position, key, grid_params);
-        let is_cell_valid = cell_index != RTGI_HASH_GRID_INVALID_CELL;
-        let cell = hash_grid_cells[select(is_cell_valid, cell_index, 0u)];
-        is_bounce_resolved = and(is_cell_valid, cell.sample_count > 0.0);
+        let sample = rtgi_hash_grid_lookup_jittered(
+            hash_grid_keys,
+            hash_grid_cells,
+            hit.position,
+            facing_normal,
+            camera.position.xyz,
+            grid_params,
+            seed,
+            1u,
+            own_cell
+        );
+        is_bounce_resolved = sample.cell != RTGI_HASH_GRID_INVALID_CELL;
         resolved_bounce = clamp(
-            com::sanitize(rtgi_sh_resolve_diffuse(cell.sh_y, cell.co_cg, hit.surface.normal) / RTGI_RADIANCE_SCALE),
+            com::sanitize(rtgi_sh_resolve_diffuse(sample.sh_y, sample.co_cg, hit.surface.normal) / RTGI_RADIANCE_SCALE),
             f32x3(0.0),
             f32x3(com::HALF_MAX)
         );

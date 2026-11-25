@@ -31,12 +31,30 @@ that missed the budget stays untraced, that a dropped wake fires again next fram
 budget doubles the stored update interval. Set `OX_DDGI_SELECT_GPU_VALIDATION=1` to enable Vulkan validation and
 synchronization validation. It skips when a suitable Vulkan device is unavailable.
 
-`TestRTGIHashGridGPU` runs the built `rtgi_hash_grid_query`, `_allocate`, `_scatter` and `_blend` pipelines on synthetic
-half resolution inputs: a flat wall and a concave corner of two walls with different normals and SH, seen from an
-identity view. It checks that every cell holds the mean of its pixels, that no cell mixes the two walls, that the stored
-keys match a CPU port of the key math and both normal buckets appear, that a second identical frame reuses every cell,
-and that a cell no pixel sees survives `max_untouched_frames` frames and is cleared on the next. Set
-`OX_RTGI_HASH_GRID_GPU_VALIDATION=1` to enable Vulkan validation and synchronization validation. It skips when a
+`TestRTGIHashGridGPU` runs the built `rtgi_hash_grid_query`, `_allocate`, `_scatter`, `_blend`, `_trace_args` and
+`_integrate` pipelines on synthetic half resolution inputs seen from an identity view, with CPU ports of the key hash,
+normal bucket, footprint distance, cascade blend and exact lookup chain written from the shader. It checks:
+
+- a flat wall, a concave corner and a near wall: every geometry pixel's CPU key at its primary level (and at the
+  other level inside the blend region) is in the read back keys and its pixel cell entry names that slot, pixel
+  indices in each cell run 0 to count - 1, and the two corner walls land in different normal buckets and never
+  share a cell
+- the blend region: a pixel with a second cascade is counted into both cells, and each cell holds the plain mean of
+  exactly the pixels whose entries name it, with a distinct value per pixel
+- a grazing floor: after two frames the CPU exact chain finds a cell with samples for every full resolution floor
+  pixel
+- aging: a cell no pixel or hit touches survives `max_untouched_frames` frames, then its data is zeroed and its key
+  slot is 0
+- candidates: hit-only cells with a sample are the candidate list (as a set), screen cells never are, and every live
+  cell's `hit_count` and `SAMPLE_CLAIMED` are clear afterwards
+- trace args: the traced count follows the budget, and the CPU mapping `(i * stride + rotation) % n` gives distinct
+  candidates, covering all of them when the budget allows
+- integrate on synthetic cells and results: the sample count blend, the cap at the history, the firefly clamp from 4
+  samples on, and non finite radiance leaving the cell finite
+- the sample writer: every cell that got pixels has a sample whose position and oct32 normal belong to the same one
+  of its pixels
+
+Set `OX_RTGI_HASH_GRID_GPU_VALIDATION=1` to enable Vulkan validation and synchronization validation. It skips when a
 suitable Vulkan device is unavailable.
 
 `TestStaticBLASGPU` builds mesh acceleration structures on a headless device through

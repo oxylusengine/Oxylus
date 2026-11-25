@@ -173,6 +173,14 @@ auto RendererCVar::init(this RendererCVar& self) -> void {
     .init(self.system, "rr.rtgi_hash_grid_disocclusion_fill", "fill disoccluded rtgi pixels from the hash grid", 1);
   self.cvar_rtgi_hash_grid_bounce
     .init(self.system, "rr.rtgi_hash_grid_bounce", "rtgi ray hits read the hash grid for their indirect bounce", 1);
+  self.cvar_rtgi_hash_grid_history.init(
+    self.system,
+    "rr.rtgi_hash_grid_history",
+    "sample count the rtgi hash grid cell trace keeps in its running mean",
+    32
+  );
+  self.cvar_rtgi_hash_grid_trace_budget
+    .init(self.system, "rr.rtgi_hash_grid_trace_budget", "rays the rtgi hash grid cell trace shoots per frame", 32768);
 
   self.cvar_ddgi_enable.init(self.system, "rr.ddgi", "enable dynamic diffuse global illumination probe volumes", 1);
   self.cvar_ddgi_rays_per_probe
@@ -367,6 +375,8 @@ auto RendererCVar::to_json(this const RendererCVar& self, JsonWriter& writer) ->
   writer["hash_grid_max_untouched_frames"] = self.cvar_rtgi_hash_grid_max_untouched_frames.get();
   writer["hash_grid_disocclusion_fill"] = self.cvar_rtgi_hash_grid_disocclusion_fill.as_bool();
   writer["hash_grid_bounce"] = self.cvar_rtgi_hash_grid_bounce.as_bool();
+  writer["hash_grid_history"] = self.cvar_rtgi_hash_grid_history.get();
+  writer["hash_grid_trace_budget"] = self.cvar_rtgi_hash_grid_trace_budget.get();
   writer.end_obj();
 
   writer["ddgi"].begin_obj();
@@ -575,6 +585,12 @@ auto RendererCVar::from_json(this const RendererCVar& self, simdjson::ondemand::
     }
     if (auto hash_grid_bounce = rtgi_obj["hash_grid_bounce"]; !hash_grid_bounce.error()) {
       self.cvar_rtgi_hash_grid_bounce.set(hash_grid_bounce.get_bool());
+    }
+    if (auto hash_grid_history = rtgi_obj["hash_grid_history"]; !hash_grid_history.error()) {
+      self.cvar_rtgi_hash_grid_history.set(static_cast<i32>(hash_grid_history.get_int64()));
+    }
+    if (auto trace_budget = rtgi_obj["hash_grid_trace_budget"]; !trace_budget.error()) {
+      self.cvar_rtgi_hash_grid_trace_budget.set(static_cast<i32>(trace_budget.get_int64()));
     }
   }
 

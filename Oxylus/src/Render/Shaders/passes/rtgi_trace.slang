@@ -169,7 +169,13 @@ func rgs_main() -> void {
             constants.ambient_color
         );
     } else {
-        radiance = shade_ray_hit(payload, ray.Origin, direction);
+        radiance = shade_ray_hit(
+            payload,
+            ray.Origin,
+            direction,
+            (constants.flags & RTGI_TRACE_FLAG_HASH_GRID_TOUCH) != 0u,
+            rtgi_hash_grid_seed(ray_index, constants.frame_index)
+        );
     }
 
     RTGIRayResult result;

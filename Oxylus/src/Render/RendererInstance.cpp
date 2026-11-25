@@ -69,7 +69,8 @@ static auto is_rtgi_debug_view(GPU::DebugView debug_view) -> bool {
     case GPU::DebugView::RTGIRayCount        :
     case GPU::DebugView::RTGIFireflyFactor   :
     case GPU::DebugView::RTGIHashGridCells   :
-    case GPU::DebugView::RTGIHashGridRadiance: return true;
+    case GPU::DebugView::RTGIHashGridRadiance:
+    case GPU::DebugView::RTGIHashGridSamples : return true;
     default                                  : return false;
   }
 }
@@ -584,6 +585,7 @@ auto FrameShapeHash::operator()(const FrameShape& shape) const noexcept -> u64 {
   mix(shape.ddgi_rays_per_probe);
   mix(shape.ddgi_update_budget);
   mix(shape.rtgi_pre_blur_iterations);
+  mix(shape.rtgi_hash_grid_trace_budget);
   for (const auto& stage : shape.stages) {
     mix(ankerl::unordered_dense::hash<std::string>{}(stage));
   }
@@ -767,6 +769,7 @@ RendererInstance::~RendererInstance() {
          &ddgi_probe_update_list,
          &ddgi_update_pressure,
          &rtgi_hash_grid,
+         &rtgi_hash_grid_keys,
        }) {
     if (*buffer != BufferID::Invalid) {
       render_context.destroy_buffer(*buffer);
@@ -1214,6 +1217,11 @@ auto RendererInstance::frame_shape(
     .rtgi_pre_blur_iterations = has_rtgi && cvar.cvar_rtgi_pre_blur.as_bool()
                                   ? static_cast<u32>(std::clamp(cvar.cvar_rtgi_pre_blur_iterations.get(), 1, 4))
                                   : 0_u32,
+    .rtgi_hash_grid_trace_budget = has_rtgi && cvar.cvar_rtgi_hash_grid.as_bool()
+                                     ? static_cast<u32>(
+                                         std::clamp(cvar.cvar_rtgi_hash_grid_trace_budget.get(), 1024, 262144)
+                                       )
+                                     : 0_u32,
   };
   for (const auto& callback : self.stage_callbacks) {
     shape.stages.push_back(callback.name);
@@ -3184,7 +3192,7 @@ auto RendererInstance::record_frame(
       .rtgi_post_blur_diffuse2_attachment = rtgi_context.post_blur_diffuse2,
       .rtgi_ray_count_attachment = rtgi_context.ray_count,
       .rtgi_firefly_factor_attachment = rtgi_context.firefly_factor,
-      .rtgi_hash_grid_buffer = rtgi_context.hash_grid_buffer,
+      .rtgi_hash_grid_debug_attachment = rtgi_context.hash_grid_debug,
     };
     dst_attachment = self.apply_debug_view(module, recording, debug_context, dst_attachment);
     sssr_context.radiance = debug_context.sssr_reflection_attachment;
@@ -3198,7 +3206,7 @@ auto RendererInstance::record_frame(
     rtgi_context.post_blur_diffuse2 = debug_context.rtgi_post_blur_diffuse2_attachment;
     rtgi_context.ray_count = debug_context.rtgi_ray_count_attachment;
     rtgi_context.firefly_factor = debug_context.rtgi_firefly_factor_attachment;
-    rtgi_context.hash_grid_buffer = debug_context.rtgi_hash_grid_buffer;
+    rtgi_context.hash_grid_debug = debug_context.rtgi_hash_grid_debug_attachment;
     vsm_virtual_page_table_attachment = debug_context.vsm_page_table_attachment;
     vsm_pointspot_page_table_attachment = debug_context.vsm_pointspot_page_table_attachment;
     if (module.resource_root(dst_attachment) == render_target_root) {
@@ -3310,6 +3318,7 @@ auto RendererInstance::record_frame(
 
     if (shape.has_rtgi_hash_grid) {
       module.export_to(rtgi_context.hash_grid_buffer, RTGIContext::HASH_GRID_REST);
+      module.export_to(rtgi_context.hash_grid_keys_buffer, RTGIContext::HASH_GRID_REST);
     }
   }
 

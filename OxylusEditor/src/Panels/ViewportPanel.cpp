@@ -1166,7 +1166,8 @@ auto ViewportPanel::draw_render_settings(this ViewportPanel& self, SettingsUI& u
         "RTGI Ray Count",
         "RTGI Firefly Factor",
         "RTGI Hash Grid Cells",
-        "RTGI Hash Grid Radiance"
+        "RTGI Hash Grid Radiance",
+        "RTGI Hash Grid Samples"
       };
       ui.combo("Visualization", cvar_sys.cvar_debug_view, debug_views);
     }
@@ -1434,8 +1435,10 @@ auto ViewportPanel::draw_render_settings(this ViewportPanel& self, SettingsUI& u
       ui.checkbox(
         "Hash Grid",
         cvar_sys.cvar_rtgi_hash_grid,
-        "World space cache of the RTGI result. Disocclusion fill, the bounce at RTGI ray hits and the hash grid debug "
-        "views read it"
+        "World space radiance cache. Pixels the screen sees and the hits of RTGI rays create its cells. Cascades blend "
+        "stochastically at the borders between cell sizes and lookups are jittered along the surface across "
+        "neighbouring "
+        "cells. Disocclusion fill, the bounce at RTGI ray hits and the hash grid debug views read it"
       );
       ui.drag(
         "Hash Grid Cell Size",
@@ -1456,20 +1459,37 @@ auto ViewportPanel::draw_render_settings(this ViewportPanel& self, SettingsUI& u
         cvar_sys.cvar_rtgi_hash_grid_max_untouched_frames,
         1,
         1024,
-        "Frames a cell no pixel sees survives before it is freed"
+        "Frames a cell survives without a pixel or an RTGI ray hit touching it before it is freed"
+      );
+      ui.drag(
+        "Hash Grid History",
+        cvar_sys.cvar_rtgi_hash_grid_history,
+        1,
+        1024,
+        "Sample count the cell trace's running mean keeps. Higher values give steadier cells that react slower to "
+        "lighting changes"
+      );
+      ui.drag(
+        "Hash Grid Trace Budget",
+        cvar_sys.cvar_rtgi_hash_grid_trace_budget,
+        1024,
+        262144,
+        "Rays the cell trace shoots per frame, one per cell. Cells that RTGI rays reach but the screen does not see "
+        "take turns when there are more of them than the budget"
       );
       ui.checkbox(
         "Hash Grid Disocclusion Fill",
         cvar_sys.cvar_rtgi_hash_grid_disocclusion_fill,
-        "Pixels that were on screen last frame but are disoccluded now start from their cell's history instead of from "
+        "Pixels that are disoccluded now or enter at the screen edge start from their cell's history instead of from "
         "scratch, and the upscale prefers the cell where the half resolution taps match poorly. Needs Hash Grid"
       );
       ui.checkbox(
         "Hash Grid Bounce",
         cvar_sys.cvar_rtgi_hash_grid_bounce,
         "RTGI ray hits read the cell at the hit for their indirect bounce instead of the DDGI probes, so RTGI bounces "
-        "light without probe volumes. Surfaces the screen has not seen recently have no cell and fall back to DDGI. "
-        "Needs Hash Grid"
+        "light without probe volumes. A cell that the screen does not see is filled by the cell trace, which shoots "
+        "one ray per frame from it, so bounces build up over frames. A new cell needs a frame or two to fill, and "
+        "surfaces only reachable through two or more bounces fall back to DDGI. Needs Hash Grid"
       );
     }
   );

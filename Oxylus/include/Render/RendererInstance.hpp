@@ -351,6 +351,8 @@ struct FrameShape {
   u32 ddgi_update_budget = 0;
   // the pre blur is one pass per iteration, 0 skips it
   u32 rtgi_pre_blur_iterations = 0;
+  // sizes the cell trace results and its dispatch, 0 without the hash grid
+  u32 rtgi_hash_grid_trace_budget = 0;
   std::vector<std::string> stages = {};
 
   auto operator==(const FrameShape&) const -> bool = default;
@@ -805,7 +807,7 @@ struct DebugContext {
   vir::ValueID rtgi_post_blur_diffuse2_attachment = vir::ValueID::Invalid;
   vir::ValueID rtgi_ray_count_attachment = vir::ValueID::Invalid;
   vir::ValueID rtgi_firefly_factor_attachment = vir::ValueID::Invalid;
-  vir::ValueID rtgi_hash_grid_buffer = vir::ValueID::Invalid;
+  vir::ValueID rtgi_hash_grid_debug_attachment = vir::ValueID::Invalid;
 };
 
 // Reactivity is a coverage value in [0, 1], so overlapping alpha blended draws combine as
@@ -924,6 +926,8 @@ struct RTGIContext {
   vir::ValueID post_blur_diffuse2 = vir::ValueID::Invalid;
   vir::ValueID resolved_diffuse = vir::ValueID::Invalid;
   vir::ValueID hash_grid_buffer = vir::ValueID::Invalid;
+  vir::ValueID hash_grid_keys_buffer = vir::ValueID::Invalid;
+  vir::ValueID hash_grid_debug = vir::ValueID::Invalid;
 };
 
 struct PostProcessContext {
@@ -1120,6 +1124,7 @@ struct RTGIVariables {
   vir::ValueID temporal_perceptual_radiance = vir::ValueID::Invalid;
   vir::ValueID previous_temporal_perceptual_radiance = vir::ValueID::Invalid;
   vir::ValueID hash_grid = vir::ValueID::Invalid;
+  vir::ValueID hash_grid_keys = vir::ValueID::Invalid;
   vir::ValueID trace_push = vir::ValueID::Invalid;
   vir::ValueID trace_groups = vir::ValueID::Invalid;
   vir::ValueID settings = vir::ValueID::Invalid;
@@ -1806,6 +1811,7 @@ private:
   std::array<Texture, 2> rtgi_half_res_ao_guide{};
   std::array<Texture, 2> rtgi_temporal_perceptual_radiance{};
   BufferID rtgi_hash_grid = BufferID::Invalid;
+  BufferID rtgi_hash_grid_keys = BufferID::Invalid;
 
   Texture vsm_virtual_page_table = {};
   Texture vsm_pointspot_virtual_page_table = {};
