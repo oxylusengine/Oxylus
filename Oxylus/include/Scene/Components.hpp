@@ -200,6 +200,11 @@ struct LightComponent {
   f32 clipmap_selection_bias = -0.5f;
 };
 
+// enables screen-space contact shadows for the light on this entity
+struct ContactShadowsComponent {
+  f32 strength = 1.0f;
+};
+
 struct ProbeVolumeComponent {
   glm::uvec3 probe_counts = {32, 32, 32};
   glm::vec3 probe_range = {64.0f, 64.0f, 64.0f};
@@ -225,6 +230,49 @@ struct DecalComponent {
   bool affect_normal = true;
   bool affect_metallic_roughness = true;
   bool affect_emissive = false;
+};
+
+// the first enabled one in the scene applies, its densest point is the entity's world height
+struct HeightFogComponent {
+  // extinction per meter at the base height
+  f32 density = 0.02f;
+  // per meter above the base, the fog thins by 1/e every 1 / falloff meters
+  f32 height_falloff = 0.2f;
+  // tints everything the fog scatters
+  glm::vec3 albedo = {0.8f, 0.85f, 0.9f};
+  // radiance the fog scatters toward the eye from the sky, before albedo
+  f32 ambient_intensity = 1.0f;
+  f32 sun_scattering = 1.0f;
+  // Henyey-Greenstein g, positive glows toward the sun
+  f32 anisotropy = 0.6f;
+  f32 start_distance = 0.0f;
+  f32 max_opacity = 1.0f;
+  // the sky is fogged as if it were this far away, 0 leaves it clear
+  f32 sky_distance = 5000.0f;
+  // froxel fog out to volumetric_distance, with shadowed sunlight, point and spot lights and FogVolumeComponents.
+  // the analytic fog takes over past it
+  bool volumetric = false;
+  f32 volumetric_distance = 96.0f;
+  // share of the previous frame kept, higher is smoother and slower to follow changes
+  f32 volumetric_history_weight = 0.9f;
+  f32 local_light_scattering = 1.0f;
+};
+
+// more fog inside the entity's unit box scaled by its transform, drawn only by volumetric HeightFogComponent fog
+struct FogVolumeComponent {
+  // extinction per meter
+  f32 density = 0.1f;
+  glm::vec3 albedo = {1.0f, 1.0f, 1.0f};
+  // light the fog gives off per meter, for glowing smoke or mist
+  glm::vec3 emissive = {0.0f, 0.0f, 0.0f};
+  // fraction of the box faded in from each face
+  f32 edge_fade = 0.2f;
+  // world size of the noise's features, 0 keeps the box uniform
+  f32 noise_scale = 4.0f;
+  // 0 leaves the density whole, 1 carves the box into separate wisps
+  f32 noise_strength = 0.6f;
+  // meters per second the noise drifts through the box
+  glm::vec3 wind = {0.5f, 0.0f, 0.2f};
 };
 
 struct SkyComponent {
@@ -281,20 +329,29 @@ struct TerrainComponent {
   f32 collision_restitution = 0.0f;
 };
 
+struct DensityProfileLayer {
+  f32 width = 0.0f;
+  f32 exp_term = 0.0f;
+  f32 exp_scale = 0.0f;
+  f32 linear_term = 0.0f;
+  f32 constant_term = 0.0f;
+};
+
 struct AtmosphereComponent {
-  glm::vec3 rayleigh_scattering = {5.802f, 13.558f, 33.100f};
-  f32 rayleigh_density = 8.0;
+  glm::vec3 rayleigh_scattering = {6.604931f, 12.344918f, 39.412623f};
   glm::vec3 mie_scattering = {3.996f, 3.996f, 3.996f};
-  f32 mie_density = 1.2f;
   f32 mie_extinction = 4.44f;
   f32 mie_asymmetry = 3.6f;
-  f32 mie_haze_amount = 0.7f;
-  f32 mie_haze_scale_height = 11.0f;
-  glm::vec3 ozone_absorption = {0.650f, 1.881f, 0.085f};
-  f32 ozone_height = 25.0f;
-  f32 ozone_thickness = 15.0f;
-  f32 aerial_perspective_start_km = 0.8f;
+  glm::vec3 ozone_absorption = {1.29072f, 2.54036f, 0.0f};
+  f32 base_altitude_km = 6.0f;
+  f32 aerial_perspective_start_km = 8.0f;
   f32 aerial_perspective_exposure = 1.0f;
+  DensityProfileLayer rayleigh_layer_0 = {23.1f, 2.0f, -0.325f, 0.0f, 0.166f};
+  DensityProfileLayer rayleigh_layer_1 = {100.0f, 0.0f, -0.085f, 0.0f, 0.021f};
+  DensityProfileLayer mie_layer_0 = {11.0f, 1.19f, -0.530f, 0.0f, 0.266f};
+  DensityProfileLayer mie_layer_1 = {74.7f, 0.730f, -0.090f, 0.0f, 0.0f};
+  DensityProfileLayer ozone_layer_0 = {52.9f, 0.00182376393f, 0.122f, 0.0f, 0.0f};
+  DensityProfileLayer ozone_layer_1 = {52.2f, 20.6245170027f, -0.06666666666f, 0.0f, 0.0f};
 };
 
 struct CloudComponent {
