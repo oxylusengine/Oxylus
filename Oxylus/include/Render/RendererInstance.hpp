@@ -323,6 +323,9 @@ struct FrameData {
 // what changes how the frame is put together. A program is compiled per shape and reused for every
 // frame that shares it, so anything that only changes what the passes compute stays out of here
 struct FrameShape {
+  glm::uvec2 output_size = {};
+  glm::vec2 pixel_uv_scale = {1.0f, 1.0f};
+  bool is_pixel_linear = false;
   glm::uvec2 display_size = {};
   glm::uvec2 render_size = {};
   UpscalerBackend upscaler = UpscalerBackend::None;
@@ -1179,6 +1182,7 @@ struct FrameParams {
   bool is_upscaling = false;
   glm::uvec2 render_size = {};
   glm::uvec2 display_size = {};
+  glm::uvec2 output_size = {};
   GPU::CullCamera cull_camera = {};
   f32 bloom_intensity = 0.0f;
 
@@ -1268,6 +1272,7 @@ public:
   // resolution the scene is actually rasterized at; below the display size while an upscaler runs,
   // so anything indexing the visbuffer or g-buffer by pixel has to go through this
   auto get_render_size(this const RendererInstance& self) -> glm::uvec2 { return self.render_size_; }
+  auto get_render_uv_scale(this const RendererInstance& self) -> glm::vec2 { return self.render_uv_scale_; }
 
   // IR of the most recently used frame program, empty before the first frame
   auto dump_program(this const RendererInstance& self) -> std::string;
@@ -1543,7 +1548,11 @@ private:
 
   // settles the scene flags this frame renders with, so it runs once per frame before anything reads them
   auto frame_shape(
-    this RendererInstance& self, glm::uvec2 display_size, vir::Format target_format, const RendererCVar& cvar
+    this RendererInstance& self,
+    glm::uvec2 output_size,
+    const PixelationExtent& pixelation,
+    vir::Format target_format,
+    const RendererCVar& cvar
   ) -> FrameShape;
   auto record_acceleration_structures(this RendererInstance& self, vir::Module& module, FrameRecording& recording)
     -> void;
@@ -1573,6 +1582,7 @@ private:
   glm::uvec2 surface_size_ = {};
   // resolution the scene is rasterized at, below the display size whenever an upscaler is active
   glm::uvec2 render_size_ = {};
+  glm::vec2 render_uv_scale_ = {1.0f, 1.0f};
 
   glm::vec2 current_jitter = {};
   glm::vec2 previous_jitter = {};

@@ -582,6 +582,11 @@ auto FrameShapeHash::operator()(const FrameShape& shape) const noexcept -> u64 {
     hash = ankerl::unordered_dense::detail::wyhash::hash(hash ^ (value + 0x9e3779b97f4a7c15_u64 + (hash << 6)));
   };
 
+  mix(shape.output_size.x);
+  mix(shape.output_size.y);
+  mix(std::bit_cast<u32>(shape.pixel_uv_scale.x));
+  mix(std::bit_cast<u32>(shape.pixel_uv_scale.y));
+  mix(shape.is_pixel_linear);
   mix(shape.display_size.x);
   mix(shape.display_size.y);
   mix(shape.render_size.x);
@@ -916,7 +921,7 @@ auto RendererInstance::execute_stages_before(
         .current_stage = stage,
         .render_context = *self.renderer.render_context,
         .viewport_size = self.viewport_size_,
-        .display_size = self.frame_params.display_size,
+        .display_size = self.frame_params.output_size,
         .variables = prepared.stage_variables[callback.name],
         .buffer_resources = resources.buffer_resources,
         .image_resources = resources.image_resources,
@@ -963,7 +968,7 @@ auto RendererInstance::execute_stages_after(
         .current_stage = stage,
         .render_context = *self.renderer.render_context,
         .viewport_size = self.viewport_size_,
-        .display_size = self.frame_params.display_size,
+        .display_size = self.frame_params.output_size,
         .variables = prepared.stage_variables[callback.name],
         .buffer_resources = resources.buffer_resources,
         .image_resources = resources.image_resources,
@@ -1039,9 +1044,16 @@ auto RendererInstance::render(
 
   // everything from the visbuffer through lighting runs at render resolution; only the upscale
   // output and the post chain behind it are display resolution
-  const auto display_size = glm::uvec2(target.extent.width, target.extent.height);
+  const auto output_size = glm::uvec2(target.extent.width, target.extent.height);
+  const auto pixelation = pixelation_extent(
+    output_size,
+    static_cast<u32>(std::max(cvar.cvar_pixel_height.get(), 0)),
+    cvar.cvar_pixel_integer_scale.as_bool()
+  );
+  const auto display_size = pixelation.size;
   const auto render_size = is_upscaling ? upscaler_render_extent(display_size, upscaler.quality) : display_size;
   self.render_size_ = render_size;
+  self.render_uv_scale_ = pixelation.uv_scale;
 
   if (is_upscaling && !cvar.cvar_upscaler_disable_jitter.as_bool()) {
     const auto phase_count = upscaler_jitter_phase_count(render_size.x, display_size.x);
@@ -1068,7 +1080,7 @@ auto RendererInstance::render(
   self.render_queue_2d.sort();
 
   self.render_target = &target;
-  const auto shape = self.frame_shape(display_size, target.format, cvar);
+  const auto shape = self.frame_shape(output_size, pixelation, target.format, cvar);
   self.prepare_frame_params(shape, cvar);
 
   auto* program = self.program_for(shape);
@@ -1126,7 +1138,11 @@ auto RendererInstance::render(
 }
 
 auto RendererInstance::frame_shape(
-  this RendererInstance& self, glm::uvec2 display_size, vir::Format target_format, const RendererCVar& cvar
+  this RendererInstance& self,
+  glm::uvec2 output_size,
+  const PixelationExtent& pixelation,
+  vir::Format target_format,
+  const RendererCVar& cvar
 ) -> FrameShape {
   ZoneScoped;
 
@@ -1201,7 +1217,10 @@ auto RendererInstance::frame_shape(
 
   const auto has_particles = cvar.cvar_particles_enable.as_bool() && !self.frame_data.particle_emitters.empty();
   auto shape = FrameShape{
-    .display_size = display_size,
+    .output_size = output_size,
+    .pixel_uv_scale = pixelation.uv_scale,
+    .is_pixel_linear = cvar.cvar_pixel_filter.get() == 1,
+    .display_size = pixelation.size,
     .render_size = self.render_size_,
     .upscaler = upscaler,
     .debug_view = is_debugging ? debug_view : GPU::DebugView::None,
@@ -1268,6 +1287,7 @@ auto RendererInstance::prepare_frame_params(
   params.is_upscaling = shape.upscaler != UpscalerBackend::None;
   params.render_size = shape.render_size;
   params.display_size = shape.display_size;
+  params.output_size = shape.output_size;
   params.bloom_intensity = cvar.cvar_bloom_intensity.get();
   params.cull_camera = GPU::CullCamera{
     .projection_view = self.camera_data.projection_view,
@@ -1909,6 +1929,7 @@ auto RendererInstance::record_frame(
   const auto& data = self.frame_data;
   const auto render_extent = vir::Extent3D{shape.render_size.x, shape.render_size.y, 1};
   const auto display_extent = vir::Extent3D{shape.display_size.x, shape.display_size.y, 1};
+  const auto output_extent = vir::Extent3D{shape.output_size.x, shape.output_size.y, 1};
   const auto is_upscaling = shape.upscaler != UpscalerBackend::None;
   const auto is_overdraw = shape.is_debugging && shape.debug_view == GPU::DebugView::Overdraw;
   const auto black = vir::ClearValue::rgba_f32(0.0f, 0.0f, 0.0f, 1.0f);
@@ -3061,9 +3082,18 @@ auto RendererInstance::record_frame(
     .name = "bloom upsampled",
   });
   bloom_upsampled_attachment = module.clear(bloom_upsampled_attachment, black);
+  const auto is_pixelated = shape.display_size != shape.output_size;
+  auto pixel_attachment = prepared.post_process.render_target;
+  if (is_pixelated) {
+    pixel_attachment = module.transient_image(
+      {.extent = display_extent, .format = shape.target_format, .name = "pixel target"}
+    );
+    pixel_attachment = module.clear(pixel_attachment, black);
+  }
+
   auto post_process_context = PostProcessContext{
     .extent = display_extent,
-    .dst_attachment = prepared.post_process.render_target,
+    .dst_attachment = pixel_attachment,
     .final_attachment = final_attachment,
     .bloom_upsampled_attachment = bloom_upsampled_attachment,
     .color_grading_lut_attachment = color_grading_lut_attachment,
@@ -3077,16 +3107,39 @@ auto RendererInstance::record_frame(
     apply_bloom(module, render_context, recording, post_process_context);
   }
 
-  const auto render_target_root = module.resource_root(post_process_context.dst_attachment);
+  const auto render_target_root = module.resource_root(prepared.post_process.render_target);
   auto dst_attachment = apply_tonemap(module, render_context, recording, post_process_context);
   // stages may hand back an image of their own, the frame always ends in the render target
   auto render_target = dst_attachment;
 
+  if (is_pixelated) {
+    dst_attachment = //
+      module
+        .begin_rendering(
+          {{prepared.post_process.render_target, vir::Access::ColorWrite},
+           {dst_attachment, vir::Access::FragmentSampled}}
+        )
+        .with_name("pixel upscale")
+        .bind_graphics_pipeline(render_context.pipeline("pixel_upscale"))
+        .set_viewport(0, vir::Rect2D::framebuffer())
+        .set_scissor(0, vir::Rect2D::framebuffer())
+        .bind_image(0, 0, dst_attachment)
+        .bind_sampler(
+          0,
+          1,
+          render_context.cached_sampler_handle(shape.is_pixel_linear ? LinearSamplerClamped : NearestSamplerClamped)
+        )
+        .push_constants(PushConstants(shape.pixel_uv_scale))
+        .draw(3, 1)
+        .end_rendering()[0];
+    render_target = dst_attachment;
+  }
+
   // overlay passes in the PostProcessing stage bind depth as a real attachment next to the display
   // resolution result, and vulkan needs the extents to match
-  if (is_upscaling) {
+  if (shape.render_size != shape.output_size) {
     auto upscaled_depth = module.transient_image(
-      {.extent = display_extent, .format = vir::Format::D32Sfloat, .name = "depth display"}
+      {.extent = output_extent, .format = vir::Format::D32Sfloat, .name = "depth display"}
     );
     upscaled_depth = module.clear(upscaled_depth, vir::ClearValue::depth(0.0f));
     depth_attachment = //
@@ -3101,6 +3154,7 @@ auto RendererInstance::record_frame(
         .set_scissor(0, vir::Rect2D::framebuffer())
         .bind_image(0, 0, depth_attachment)
         .bind_sampler(0, 1, render_context.cached_sampler_handle(NearestSamplerClamped))
+        .push_constants(PushConstants(shape.pixel_uv_scale))
         .draw(3, 1)
         .end_rendering()[0];
   }

@@ -90,6 +90,10 @@ struct RendererCVar {
 
   AutoCVar_Int cvar_fxaa_enable;
 
+  AutoCVar_Int cvar_pixel_height;
+  AutoCVar_Int cvar_pixel_integer_scale;
+  AutoCVar_Int cvar_pixel_filter;
+
   AutoCVar_Int cvar_upscaler_backend;
   AutoCVar_Int cvar_upscaler_quality;
   AutoCVar_Float cvar_upscaler_sharpness;

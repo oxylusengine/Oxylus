@@ -18,8 +18,8 @@ struct FragmentOutput {
 };
 
 [[shader("fragment")]]
-func fs_main(VertexOutput input) -> FragmentOutput {
+func fs_main(VertexOutput input, uniform f32x2 uv_scale) -> FragmentOutput {
     FragmentOutput output;
-    output.depth = params.src_depth.SampleLevel(params.sampler_nearest_clamp, input.tex_coord, 0.0);
+    output.depth = params.src_depth.SampleLevel(params.sampler_nearest_clamp, input.tex_coord * uv_scale, 0.0);
     return output;
 }

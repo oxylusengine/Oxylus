@@ -144,9 +144,7 @@ auto RuntimeConsole::render(this RuntimeConsole& self, CVarSystem* scene_cvars) 
                                               ImGuiWindowFlags_MenuBar | ImGuiWindowFlags_NoDocking |
                                               ImGuiWindowFlags_NoSavedSettings;
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
-    // ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.000f, 0.000f, 0.000f, 1.000f));
     ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.000f, 0.000f, 0.000f, 0.784f));
-    // ImGui::PushStyleColor(ImGuiCol_MenuBarBg, ImVec4(0.100f, 0.100f, 0.100f, 1.000f));
 
     if (ImGui::Begin(self.id.c_str(), nullptr, window_flags)) {
       if (ImGui::BeginMenuBar()) {
@@ -184,14 +182,12 @@ auto RuntimeConsole::render(this RuntimeConsole& self, CVarSystem* scene_cvars) 
       float width = 0;
       if (ImGui::BeginChild("TextTable", ImVec2(0.0f, -UI::scale(35.0f)))) {
         width = ImGui::GetWindowSize().x;
-        // ImGui::PushFont(ImGuiLayer::bold_font);
         for (int32_t i = 0; i < (int32_t)self.text_buffer.size(); i++) {
           if (self.text_filter != loguru::Verbosity_OFF && self.text_filter != self.text_buffer[i].verbosity)
             continue;
           self.render_console_text(self.text_buffer[i].text, i, self.text_buffer[i].verbosity);
         }
 
-        // ImGui::PopFont();
         if (self.request_scroll_to_bottom || (self.auto_scroll && ImGui::GetScrollY() >= ImGui::GetScrollMaxY())) {
           ImGui::SetScrollHereY(1.0f);
           self.request_scroll_to_bottom = false;
@@ -205,7 +201,6 @@ auto RuntimeConsole::render(this RuntimeConsole& self, CVarSystem* scene_cvars) 
                                                   ImGuiInputTextFlags_CallbackHistory |
                                                   ImGuiInputTextFlags_CallbackCompletion |
                                                   ImGuiInputTextFlags_EscapeClearsAll;
-      // ImGui::PushFont(ImGuiLayer::bold_font);
 
       auto callback = [](ImGuiInputTextCallbackData* data) {
         const auto panel = (RuntimeConsole*)data->UserData;
@@ -226,7 +221,6 @@ auto RuntimeConsole::render(this RuntimeConsole& self, CVarSystem* scene_cvars) 
         self.request_keyboard_focus = true;
       }
 
-      // ImGui::PopFont();
       ImGui::PopItemWidth();
     }
     ImGui::End();

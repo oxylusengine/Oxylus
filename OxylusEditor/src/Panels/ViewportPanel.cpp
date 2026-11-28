@@ -648,7 +648,7 @@ auto ViewportPanel::on_render(this ViewportPanel& self, const SwapchainInfo& swa
       renderer_instance->camera_override = is_editor_camera_usable ? self.editor_camera.id() : 0;
 
       constexpr auto get_mouse_texel_coords =
-        [](glm::uvec2 render_s, ImVec2 window_pos, ImVec2 content_min, ImVec2 content_max, ImVec2 mouse_pos)
+        [](glm::vec2 render_s, ImVec2 window_pos, ImVec2 content_min, ImVec2 content_max, ImVec2 mouse_pos)
         -> glm::uvec2 {
         ImVec2 rendered_min = {window_pos.x + content_min.x, window_pos.y + content_min.y};
         ImVec2 rendered_max = {window_pos.x + content_max.x, window_pos.y + content_max.y};
@@ -664,8 +664,8 @@ auto ViewportPanel::on_render(this ViewportPanel& self, const SwapchainInfo& swa
         glm::vec2 mouse_rel = {mouse_pos.x - rendered_min.x, mouse_pos.y - rendered_min.y};
 
         return glm::uvec2{
-          static_cast<u32>((mouse_rel.x / rendered_size.x) * render_s.x),
-          static_cast<u32>((mouse_rel.y / rendered_size.y) * render_s.y)
+          static_cast<u32>(std::min((mouse_rel.x / rendered_size.x) * render_s.x, std::nextafter(render_s.x, 0.0f))),
+          static_cast<u32>(std::min((mouse_rel.y / rendered_size.y) * render_s.y, std::nextafter(render_s.y, 0.0f)))
         };
       };
 
@@ -687,8 +687,10 @@ auto ViewportPanel::on_render(this ViewportPanel& self, const SwapchainInfo& swa
                                          ? picking_render_size
                                          : glm::uvec2(self.scaled_render_size.x, self.scaled_render_size.y);
 
+      const auto picking_uv_scale = renderer_instance->get_render_uv_scale();
       glm::uvec2 picking_texel = get_mouse_texel_coords(
-        {static_cast<f32>(picking_target_size.x), static_cast<f32>(picking_target_size.y)},
+        {static_cast<f32>(picking_target_size.x) * picking_uv_scale.x,
+         static_cast<f32>(picking_target_size.y) * picking_uv_scale.y},
         self.viewport_position,
         corrected_min_region,
         corrected_max_region,
@@ -1316,6 +1318,38 @@ auto ViewportPanel::draw_render_settings(this ViewportPanel& self, SettingsUI& u
     ui.end_advanced();
   });
 
+  const auto viewport_size = glm::uvec2(
+    static_cast<u32>(std::max(self.scaled_render_size.x, 0.0f)),
+    static_cast<u32>(std::max(self.scaled_render_size.y, 0.0f))
+  );
+  const auto pixelation = pixelation_extent(
+    viewport_size,
+    static_cast<u32>(std::max(cvar_sys.cvar_pixel_height.get(), 0)),
+    cvar_sys.cvar_pixel_integer_scale.as_bool()
+  );
+
+  ui.section({.name = "Pixelation"}, [&] {
+    ui.drag(
+      "Height",
+      cvar_sys.cvar_pixel_height,
+      0,
+      1080,
+      "Rows the scene is rendered at before it is stretched to the screen, 0 disables"
+    );
+    ui.checkbox(
+      "Integer Scale",
+      cvar_sys.cvar_pixel_integer_scale,
+      "Stretch by a whole number so every pixel is the same size, Height becomes a minimum"
+    );
+    const c8* filters[] = {"Nearest", "Linear"};
+    ui.combo("Filter", cvar_sys.cvar_pixel_filter, filters);
+    ui.info(
+      "Resolution",
+      stack.format_char("{}x{} -> {}x{}", pixelation.size.x, pixelation.size.y, viewport_size.x, viewport_size.y),
+      "Pixelated scene resolution and the output resolution it is stretched to"
+    );
+  });
+
   ui.section({.name = "Upscaling & AA"}, [&] {
     const c8* backends[] = {"None", "FSR 3.1.5"};
     ui.combo("Upscaler", cvar_sys.cvar_upscaler_backend, backends);
@@ -1330,10 +1364,7 @@ auto ViewportPanel::draw_render_settings(this ViewportPanel& self, SettingsUI& u
     };
     ui.combo("Quality", cvar_sys.cvar_upscaler_quality, quality_modes);
 
-    const auto display_size = glm::uvec2(
-      static_cast<u32>(std::max(self.scaled_render_size.x, 0.0f)),
-      static_cast<u32>(std::max(self.scaled_render_size.y, 0.0f))
-    );
+    const auto display_size = pixelation.size;
     const auto quality = static_cast<UpscalerQuality>(
       std::clamp(cvar_sys.cvar_upscaler_quality.get(), 0, static_cast<i32>(UpscalerQuality::Count) - 1)
     );

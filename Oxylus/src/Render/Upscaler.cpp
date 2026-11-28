@@ -18,6 +18,30 @@ static auto halton(u32 index, u32 base) -> f32 {
   return result;
 }
 
+auto pixelation_extent(const glm::uvec2 output_size, const u32 min_height, const bool is_integer_scale)
+  -> PixelationExtent {
+  if (min_height == 0 || output_size.y <= min_height) {
+    return {.size = output_size};
+  }
+
+  if (is_integer_scale) {
+    const auto n = output_size.y / min_height;
+    if (n <= 1) {
+      return {.size = output_size};
+    }
+
+    const auto size = glm::uvec2(std::max((output_size.x + n - 1) / n, 1u), std::max((output_size.y + n - 1) / n, 1u));
+
+    return {.size = size, .uv_scale = glm::vec2(output_size) / glm::vec2(size * n)};
+  }
+
+  const auto width = static_cast<u32>(
+    std::lround(static_cast<f64>(output_size.x) * static_cast<f64>(min_height) / static_cast<f64>(output_size.y))
+  );
+
+  return {.size = {std::max(width, 1u), min_height}};
+}
+
 auto upscaler_ratio(const UpscalerQuality quality) -> f32 {
   switch (quality) {
     case UpscalerQuality::NativeAA        : return 1.0f;

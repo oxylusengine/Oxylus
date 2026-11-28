@@ -172,6 +172,20 @@ auto RendererCVar::init(this RendererCVar& self) -> void {
 
   self.cvar_fxaa_enable.init(self.system, "pp.fxaa", "use fxaa", 0);
 
+  self.cvar_pixel_height.init(
+    self.system,
+    "pp.pixel_height",
+    "render the scene at this many rows and stretch it to the screen, 0 disables",
+    0
+  );
+  self.cvar_pixel_integer_scale.init(
+    self.system,
+    "pp.pixel_integer_scale",
+    "stretch by a whole number so every pixel is the same size; pixel_height becomes a minimum",
+    1
+  );
+  self.cvar_pixel_filter.init(self.system, "pp.pixel_filter", "0: Nearest, 1: Linear", 0);
+
   self.cvar_upscaler_backend.init(self.system, "pp.upscaler_backend", "0: None, 1: FSR3", 1);
   self.cvar_upscaler_quality.init(
     self.system,
@@ -290,6 +304,12 @@ auto RendererCVar::to_json(this const RendererCVar& self, JsonWriter& writer) ->
   writer["backend"] = self.cvar_upscaler_backend.get();
   writer["quality"] = self.cvar_upscaler_quality.get();
   writer["sharpness"] = self.cvar_upscaler_sharpness.get();
+  writer.end_obj();
+
+  writer["pixelation"].begin_obj();
+  writer["height"] = self.cvar_pixel_height.get();
+  writer["integer_scale"] = self.cvar_pixel_integer_scale.as_bool();
+  writer["filter"] = self.cvar_pixel_filter.get();
   writer.end_obj();
 
   writer["contact_shadows"].begin_obj();
@@ -420,6 +440,13 @@ auto RendererCVar::from_json(this const RendererCVar& self, simdjson::ondemand::
     self.cvar_upscaler_backend.set(static_cast<i32>(upscaler_obj["backend"].get_int64()));
     self.cvar_upscaler_quality.set(static_cast<i32>(upscaler_obj["quality"].get_int64()));
     self.cvar_upscaler_sharpness.set(static_cast<f32>(upscaler_obj["sharpness"].get_double()));
+  }
+
+  auto pixelation_obj = json["pixelation"];
+  if (!pixelation_obj.error()) {
+    self.cvar_pixel_height.set(static_cast<i32>(pixelation_obj["height"].get_int64()));
+    self.cvar_pixel_integer_scale.set(pixelation_obj["integer_scale"].get_bool());
+    self.cvar_pixel_filter.set(static_cast<i32>(pixelation_obj["filter"].get_int64()));
   }
 
   auto cs_obj = json["contact_shadows"];

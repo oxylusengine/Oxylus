@@ -31,6 +31,14 @@ struct UpscalerSettings {
   f32 sharpness = 0.0f;
 };
 
+struct PixelationExtent {
+  glm::uvec2 size = {};
+  // output uv -> source uv; below 1 when an integer scale crops the right and bottom edge
+  glm::vec2 uv_scale = {1.0f, 1.0f};
+};
+
+auto pixelation_extent(glm::uvec2 output_size, u32 min_height, bool is_integer_scale) -> PixelationExtent;
+
 // Per-dimension scaling factor display/render.
 auto upscaler_ratio(UpscalerQuality quality) -> f32;
 
