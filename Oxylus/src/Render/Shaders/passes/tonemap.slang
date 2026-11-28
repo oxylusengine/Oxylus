@@ -48,6 +48,18 @@ func dither_to_8bit(f32x3 color, f32x2 pixel) -> f32x3 {
     return com::srgb_to_linear(max(encoded, 0.0));
 }
 
+static const f32 BAYER_4X4[16] = { 0.0, 8.0, 2.0, 10.0, 12.0, 4.0, 14.0, 6.0, 3.0, 11.0, 1.0, 9.0, 15.0, 7.0, 13.0, 5.0 };
+
+// rounds in the encoded space too, so the shades come out evenly spaced to the eye
+func dither_to_levels(f32x3 color, f32x2 pixel, u32 levels, f32 strength) -> f32x3 {
+    let steps = f32(max(levels, 2u) - 1u);
+    let cell = u32x2(pixel) & 3u;
+    let threshold = (BAYER_4X4[cell.y * 4u + cell.x] + 0.5) / 16.0 - 0.5;
+    let encoded = saturate(com::linear_to_srgb(max(color, 0.0)));
+    let quantized = floor(encoded * steps + 0.5 + threshold * strength) / steps;
+    return com::srgb_to_linear(saturate(quantized));
+}
+
 [[shader("fragment")]]
 f32x4 fs_main(VertexOutput input) {
     let source = input_image.SampleLevel(sampler, input.tex_coord, 0.0);
@@ -109,7 +121,11 @@ f32x4 fs_main(VertexOutput input) {
         color = lerp(color, C.post_process_settings.fade_color, saturate(C.post_process_settings.fade_amount));
     }
 
-    color = dither_to_8bit(color, input.position.xy);
+    if ((scene_flags & SceneFlags::HasDither) != 0) {
+        color = dither_to_levels(color, input.position.xy, C.post_process_settings.dither_levels, C.post_process_settings.dither_strength);
+    } else {
+        color = dither_to_8bit(color, input.position.xy);
+    }
 
     let alpha = ((scene_flags & SceneFlags::TransparentBackground) != 0) ? source.a : 1.0;
     return f32x4(color, alpha);

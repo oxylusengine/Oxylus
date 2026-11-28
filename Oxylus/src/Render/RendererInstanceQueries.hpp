@@ -22,6 +22,7 @@ struct RendererInstanceQueries {
   flecs::query<const TransformComponent, const VignetteComponent> vignettes;
   flecs::query<const TransformComponent, const ChromaticAberrationComponent> chromatic_aberrations;
   flecs::query<const TransformComponent, const FilmGrainComponent> film_grains;
+  flecs::query<const DitherComponent> dithers;
   flecs::query<const TransformComponent, const LetterboxComponent> letterboxes;
   flecs::query<const TransformComponent, const ScreenFadeComponent> screen_fades;
   flecs::query<const TonemappingComponent> tonemappings;
@@ -48,6 +49,7 @@ struct RendererInstanceQueries {
                                        .cached()
                                        .build();
     queries->film_grains = world.query_builder<const TransformComponent, const FilmGrainComponent>().cached().build();
+    queries->dithers = world.query_builder<const DitherComponent>().cached().build();
     queries->letterboxes = world.query_builder<const TransformComponent, const LetterboxComponent>().cached().build();
     queries->screen_fades = world.query_builder<const TransformComponent, const ScreenFadeComponent>().cached().build();
     queries->tonemappings = world.query_builder<const TonemappingComponent>().cached().build();

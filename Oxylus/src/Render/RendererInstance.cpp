@@ -3879,6 +3879,13 @@ auto RendererInstance::update(this RendererInstance& self, RendererInstanceUpdat
     self.gpu_scene_flags |= GPU::SceneFlags::HasFilmGrain;
   });
 
+  self.queries->dithers.each([&](const DitherComponent& c) {
+    self.post_proces_settings.dither_levels = std::clamp(c.levels, 2u, 256u);
+    self.post_proces_settings.dither_strength = std::clamp(c.strength, 0.0f, 1.0f);
+
+    self.gpu_scene_flags |= GPU::SceneFlags::HasDither;
+  });
+
   self.queries->letterboxes.each([&](flecs::entity e, const TransformComponent& tc, const LetterboxComponent& c) {
     self.post_proces_settings.letterbox_amount = c.amount;
     self.post_proces_settings.letterbox_aspect = c.target_aspect;

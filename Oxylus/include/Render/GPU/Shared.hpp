@@ -581,6 +581,7 @@ enum class SceneFlags : u32 {
   HasSSSR = 1 << 18,
   HasColorGrading = 1 << 19,
   HasLocalContactShadows = 1 << 20,
+  HasDither = 1 << 21,
 };
 OX_BITMASK(SceneFlags)
 
@@ -646,6 +647,8 @@ struct PostProcessSettings {
   f32 fade_amount = 0.0f;
   f32x3 fade_color = {};
   FilmicSettings filmic = {};
+  u32 dither_levels = 32;
+  f32 dither_strength = 1.0f;
 };
 
 // a 32 grid bent smooth gradients by more than one 8-bit step between nodes

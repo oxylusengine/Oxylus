@@ -99,6 +99,7 @@ static constexpr auto COMPONENT_CATEGORY_ENTRIES = std::to_array<ComponentCatego
   {"VignetteComponent", ComponentCategory::PostProcessing},
   {"ChromaticAberrationComponent", ComponentCategory::PostProcessing},
   {"FilmGrainComponent", ComponentCategory::PostProcessing},
+  {"DitherComponent", ComponentCategory::PostProcessing},
   {"LetterboxComponent", ComponentCategory::PostProcessing},
   {"ScreenFadeComponent", ComponentCategory::PostProcessing},
   {"AnimatorComponent", ComponentCategory::Animation},

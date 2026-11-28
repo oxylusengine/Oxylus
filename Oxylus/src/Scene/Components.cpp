@@ -292,6 +292,11 @@ CoreComponentsModule::CoreComponentsModule(flecs::world& world) {
   }
 
   {
+    using C = DitherComponent;
+    registry.bind<&C::levels, &C::strength>();
+  }
+
+  {
     using C = LetterboxComponent;
     registry.bind<&C::amount, &C::target_aspect, &C::color>();
   }

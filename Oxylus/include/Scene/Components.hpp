@@ -388,6 +388,12 @@ struct FilmGrainComponent {
   f32 scale = 0.7f;
 };
 
+struct DitherComponent {
+  // shades per colour channel
+  u32 levels = 32;
+  f32 strength = 1.0f;
+};
+
 struct LetterboxComponent {
   // fraction of screen height covered by each bar, and the scale applied to the aspect-derived size
   f32 amount = 1.0f;
