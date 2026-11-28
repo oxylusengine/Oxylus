@@ -783,7 +783,8 @@ auto AssetManager::load_asset_impl(
     asset.reset();
 
     if (texture_info) {
-      auto texture = self.get_texture(loaded_texture_id);
+      // owning, since a worker can stall here past the commit that destroys the payload
+      auto texture = self.texture_storage.share(loaded_texture_id);
       if (texture && texture->is_srgb() != texture_info->is_srgb) {
         // A compiled texture's colour space is settled at import, so no slot ever wins the race --
         // the pack does, and the fix is to re-import rather than to split the asset.

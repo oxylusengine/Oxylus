@@ -1024,6 +1024,18 @@ auto Scene::init(this Scene& self, const std::string& name) -> void {
       }
     });
 
+  // a new parent changes the world matrix of the whole subtree, even under an entity with no
+  // transform of its own, which `set_dirty` can't queue
+  self.world.observer()
+    .with(flecs::ChildOf, flecs::Wildcard)
+    .event(flecs::OnAdd)
+    .event(flecs::OnRemove)
+    .each([&self](flecs::entity entity) {
+      if (!self.tearing_down) {
+        self.pending_transform_entities.push_back(entity.id());
+      }
+    });
+
   self.world.observer<AnimatorComponent>()
     .event(flecs::OnSet)
     .each([&self](flecs::iter& it, usize i, AnimatorComponent&) { self.attach_animator(it.entity(i)); });
