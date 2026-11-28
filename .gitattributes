@@ -1,0 +1,16 @@
+# assets are hashed byte for byte by the cook, so checkouts must not convert line endings
+* text=auto eol=lf
+
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.ktx2 binary
+*.dds binary
+*.ttf binary
+*.otf binary
+*.wav binary
+*.ogg binary
+*.mp3 binary
+*.glb binary
+*.bin binary
+*.oxpack binary
