@@ -147,3 +147,63 @@ TEST_F(RmlRenderPlanTest, OnlyTheStructureChangesTheSignature) {
   builder.begin({800, 600});
   EXPECT_NE(resized, signature());
 }
+
+TEST(RmlRangeAllocatorTest, FillsTheFirstGapThatFitsAndMergesWhatComesBack) {
+  auto ranges = RmlRangeAllocator{};
+  ranges.reset(100);
+  EXPECT_TRUE(ranges.is_empty());
+  EXPECT_FALSE(ranges.allocate(0).has_value());
+  EXPECT_FALSE(ranges.allocate(101).has_value());
+
+  EXPECT_EQ(ranges.allocate(10).value_or(~0_u64), 0_u64);
+  EXPECT_EQ(ranges.allocate(20).value_or(~0_u64), 10_u64);
+  EXPECT_EQ(ranges.allocate(30).value_or(~0_u64), 30_u64);
+  EXPECT_FALSE(ranges.is_empty());
+
+  ranges.release({.offset = 10, .size = 20});
+  EXPECT_EQ(ranges.allocate(15).value_or(~0_u64), 10_u64);
+  // the 5 left at 25 is too small
+  EXPECT_EQ(ranges.allocate(10).value_or(~0_u64), 60_u64);
+  EXPECT_EQ(ranges.allocate(30).value_or(~0_u64), 70_u64);
+  EXPECT_EQ(ranges.allocate(1).value_or(~0_u64), 25_u64);
+  EXPECT_FALSE(ranges.allocate(5).has_value());
+
+  // given back out of order, joining the 4 still free at 26 to both sides
+  for (const auto range : {RmlRange{0, 10}, RmlRange{30, 30}, RmlRange{10, 15}, RmlRange{70, 30}, RmlRange{25, 1}}) {
+    ranges.release(range);
+  }
+
+  ASSERT_EQ(ranges.free.size(), 2u);
+  EXPECT_EQ(ranges.free[0].offset, 0u);
+  EXPECT_EQ(ranges.free[0].size, 60u);
+  EXPECT_EQ(ranges.free[1].offset, 70u);
+  EXPECT_FALSE(ranges.is_empty());
+  ranges.release({.offset = 60, .size = 10});
+  EXPECT_TRUE(ranges.is_empty());
+  EXPECT_EQ(ranges.free.size(), 1u);
+}
+
+TEST_F(RmlRenderPlanTest, TheSameDrawsMakeTheSamePlan) {
+  auto other = RmlPlanBuilder{};
+  other.begin({800, 600});
+  for (auto* plan_builder : {&builder, &other}) {
+    plan_builder->draw({.geometry = 1, .vertices = 64, .index_count = 6});
+    plan_builder->draw({.geometry = 2, .vertices = 128, .index_count = 6, .gradient = 0});
+  }
+
+  EXPECT_TRUE(builder.plan == other.plan);
+
+  other.plan.draws[1].gradient = 1;
+  EXPECT_FALSE(builder.plan == other.plan);
+  other.plan.draws[1].gradient = nullopt;
+  EXPECT_FALSE(builder.plan == other.plan);
+  other.plan.draws[1].gradient = 0;
+  ASSERT_TRUE(builder.plan == other.plan);
+
+  // released geometry's range can come back holding other geometry
+  other.plan.draws[0].geometry = 3;
+  EXPECT_FALSE(builder.plan == other.plan);
+  other.plan.draws[0].geometry = 1;
+  other.plan.draws[0].translation.x = 1.0f;
+  EXPECT_FALSE(builder.plan == other.plan);
+}

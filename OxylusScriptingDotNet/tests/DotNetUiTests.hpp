@@ -8,6 +8,7 @@
 #include <flecs.h>
 #include <fstream>
 #include <gtest/gtest.h>
+#include <string>
 
 #include "Core/App.hpp"
 #include "Core/VFS.hpp"
@@ -59,6 +60,7 @@ protected:
   <span id="score">{{score}}</span>
   <span id="label">{{label}}</span>
   <button id="button" data-event-click="add(5)">add</button>
+  <input id="number" type="text" data-value="score"/>
   <div id="outer">
     <div id="keyed"></div>
     <input id="field" type="text"/>
@@ -195,6 +197,22 @@ TEST_F(DotNetUiTest, BindsADataModel) {
   EXPECT_EQ(element("score")->GetInnerRML(), "5");
   EXPECT_EQ(element("label")->GetInnerRML(), "score is 5");
   EXPECT_EQ(count_logs(ox::OxLogLevel::Info, "ui add 5 from click"), 1) << logs_text();
+}
+
+// a text field's value arrives as text, the int it is bound to still gets the number
+TEST_F(DotNetUiTest, WritesATextFieldIntoANumber) {
+  frame();
+  ASSERT_NE(element("number"), nullptr) << logs_text();
+  // typed, which is when a text field tells its data binding
+  ASSERT_TRUE(element("number")->Focus());
+  context->ProcessTextInput("42");
+  frame();
+  // typed into the 0 already there, wherever the caret was
+  const auto text = element("number")->GetAttribute<Rml::String>("value", "");
+  ASSERT_NE(text.find("42"), Rml::String::npos) << text;
+  const auto& seen = frame();
+  EXPECT_EQ(seen.score, std::stoi(text)) << logs_text();
+  EXPECT_GT(seen.score, 0);
 }
 
 TEST_F(DotNetUiTest, ListensToElementEvents) {

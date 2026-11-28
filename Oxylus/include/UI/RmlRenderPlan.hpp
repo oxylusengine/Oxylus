@@ -21,6 +21,8 @@ enum class RmlClipWrite : u8 { Replace, Increment };
 enum class RmlFilterKind : u8 { Opacity, Blur, DropShadow, ColorMatrix, MaskImage };
 
 struct RmlDrawCmd {
+  // an address alone can come back holding other geometry once this one is released
+  Rml::CompiledGeometryHandle geometry = 0;
   // device addresses of the compiled geometry, which stays on the GPU until RmlUi releases it
   u64 vertices = 0;
   u64 indices = 0;
@@ -32,6 +34,9 @@ struct RmlDrawCmd {
   Rml::Matrix4f transform = Rml::Matrix4f::Identity();
   // x, y, w, h, already clamped to the context
   glm::ivec4 scissor = {};
+
+  // `option` has no == of its own
+  friend auto operator==(const RmlDrawCmd& lhs, const RmlDrawCmd& rhs) -> bool;
 };
 
 struct RmlFilter {
@@ -46,6 +51,8 @@ struct RmlFilter {
 
   // a drop shadow under half a pixel of sigma skips its blur
   auto is_blurred(this const RmlFilter& self) -> bool;
+
+  friend auto operator==(const RmlFilter&, const RmlFilter&) -> bool = default;
 };
 
 struct RmlPass {
@@ -69,6 +76,8 @@ struct RmlPass {
   u32 read_count = 0;
   // Composite, SaveTexture: x, y, w, h
   glm::ivec4 scissor = {};
+
+  friend auto operator==(const RmlPass&, const RmlPass&) -> bool = default;
 };
 
 // what RmlUi asked for in one frame. its structure, everything `signature` writes, picks the program that draws
@@ -86,6 +95,25 @@ struct RmlRenderPlan {
   bool uses_stencil = false;
 
   auto signature(this const RmlRenderPlan& self, std::vector<u32>& out) -> void;
+
+  // the same frame drawn again, structure and everything the program reads
+  friend auto operator==(const RmlRenderPlan&, const RmlRenderPlan&) -> bool = default;
+};
+
+struct RmlRange {
+  u64 offset = 0;
+  u64 size = 0;
+};
+
+// first fit over the free ranges in offset order, a range given back merges with the free ones beside it
+struct RmlRangeAllocator {
+  u64 capacity = 0;
+  std::vector<RmlRange> free = {};
+
+  auto reset(this RmlRangeAllocator& self, u64 capacity) -> void;
+  auto allocate(this RmlRangeAllocator& self, u64 size) -> option<u64>;
+  auto release(this RmlRangeAllocator& self, RmlRange range) -> void;
+  auto is_empty(this const RmlRangeAllocator& self) -> bool;
 };
 
 class RmlPlanBuilder {

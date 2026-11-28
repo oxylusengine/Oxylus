@@ -8,6 +8,57 @@ static auto pack_pass(const RmlPass& pass) -> u32 {
          (static_cast<u32>(pass.clip_write) << 6) | (static_cast<u32>(pass.stencil) << 8);
 }
 
+auto operator==(const RmlDrawCmd& lhs, const RmlDrawCmd& rhs) -> bool {
+  const auto is_same_gradient = lhs.gradient.has_value() == rhs.gradient.has_value() &&
+                                (!lhs.gradient.has_value() || *lhs.gradient == *rhs.gradient);
+  return is_same_gradient && lhs.geometry == rhs.geometry && lhs.vertices == rhs.vertices &&
+         lhs.indices == rhs.indices && lhs.index_count == rhs.index_count && lhs.texture == rhs.texture &&
+         lhs.translation == rhs.translation && lhs.transform == rhs.transform && lhs.scissor == rhs.scissor;
+}
+
+auto RmlRangeAllocator::reset(this RmlRangeAllocator& self, u64 capacity) -> void {
+  self.capacity = capacity;
+  self.free.clear();
+  self.free.push_back({.offset = 0, .size = capacity});
+}
+
+auto RmlRangeAllocator::allocate(this RmlRangeAllocator& self, u64 size) -> option<u64> {
+  const auto it = std::ranges::find_if(self.free, [size](const RmlRange& range) { return range.size >= size; });
+  if (size == 0 || it == self.free.end()) {
+    return nullopt;
+  }
+
+  const auto offset = it->offset;
+  it->offset += size;
+  it->size -= size;
+  if (it->size == 0) {
+    self.free.erase(it);
+  }
+
+  return offset;
+}
+
+auto RmlRangeAllocator::release(this RmlRangeAllocator& self, RmlRange range) -> void {
+  auto it = std::ranges::lower_bound(self.free, range.offset, {}, &RmlRange::offset);
+  it = self.free.insert(it, range);
+  if (const auto next = it + 1; next != self.free.end() && it->offset + it->size == next->offset) {
+    it->size += next->size;
+    self.free.erase(next);
+  }
+
+  if (it != self.free.begin()) {
+    const auto previous = it - 1;
+    if (previous->offset + previous->size == it->offset) {
+      previous->size += it->size;
+      self.free.erase(it);
+    }
+  }
+}
+
+auto RmlRangeAllocator::is_empty(this const RmlRangeAllocator& self) -> bool {
+  return self.free.size() == 1 && self.free.front().size == self.capacity;
+}
+
 auto RmlFilter::is_blurred(this const RmlFilter& self) -> bool {
   return self.kind == RmlFilterKind::Blur || (self.kind == RmlFilterKind::DropShadow && self.value >= 0.5f);
 }

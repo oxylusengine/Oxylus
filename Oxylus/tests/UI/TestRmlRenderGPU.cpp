@@ -1,14 +1,20 @@
 #include <RmlUi/Core.h>
-#include <SDL3/SDL_keycode.h>
 #include <SDL3/SDL_filesystem.h>
+#include <SDL3/SDL_keycode.h>
 #include <VkBootstrap.h>
+#include <array>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fmt/format.h>
+#include <functional>
 #include <gtest/gtest.h>
 #include <memory>
+#include <span>
+#include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 #include <vir/Context.hpp>
 #include <vir/Program.hpp>
@@ -261,13 +267,18 @@ protected:
   }
 
   // one RmlUi frame, composited over opaque black
-  auto render_frame(this RmlRenderGPU& self) -> std::vector<Pixel> {
+  // `draw` adds to what RmlUi renders, straight through the render interface
+  auto render_frame(this RmlRenderGPU& self, const std::function<void()>& draw = {}) -> std::vector<Pixel> {
     auto& render_context = App::get_rendercontext();
     self.renderer->begin_frame({static_cast<i32>(SIZE), static_cast<i32>(SIZE)});
     self.context->Update();
     self.context->Render();
+    if (draw) {
+      draw();
+    }
+
     std::ignore = render_context.new_frame();
-    self.renderer->render(render_context);
+    self.is_drawn = self.renderer->render(render_context);
 
     const auto readback = render_context.persistent->allocate_buffer(
       {.size = SIZE * SIZE * 4, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT, .location = vir::MemoryLocation::GpuToCpu}
@@ -326,6 +337,8 @@ protected:
   std::unique_ptr<App> app = {};
   std::unique_ptr<RmlRenderer> renderer = {};
   Rml::Context* context = nullptr;
+  // whether the last `render_frame` ran the UI program
+  bool is_drawn = false;
 };
 
 TEST_F(RmlRenderGPU, DrawsPlainBoxesThroughTheComposite) {
@@ -485,6 +498,188 @@ TEST_F(RmlRenderGPU, MasksWithAnImage) {
   EXPECT_NEAR(at(pixels, 32, 8).r, 128, 20);
 }
 
+TEST_F(RmlRenderGPU, LeavesAnUnchangedFrameAsItIs) {
+  auto* document = load(
+    R"(<div id="box" style="left: 0px; top: 0px; width: 32px; height: 32px; background-color: #ff0000;"></div>)"
+  );
+  ASSERT_NE(document, nullptr);
+  auto* box = document->GetElementById("box");
+
+  auto pixels = render_frame();
+  EXPECT_TRUE(is_drawn);
+  for (u32 i = 0; i < 3; i++) {
+    pixels = render_frame();
+    EXPECT_FALSE(is_drawn);
+    ASSERT_FALSE(pixels.empty());
+    EXPECT_EQ(at(pixels, 16, 16).r, 255);
+  }
+
+  box->SetProperty("left", "32px");
+  pixels = render_frame();
+  EXPECT_TRUE(is_drawn);
+  EXPECT_EQ(at(pixels, 48, 16).r, 255);
+  EXPECT_EQ(at(pixels, 16, 16).r, 0);
+  std::ignore = render_frame();
+  EXPECT_FALSE(is_drawn);
+
+  // the same place and size, other geometry
+  box->SetProperty("background-color", "#00ff00");
+  pixels = render_frame();
+  EXPECT_TRUE(is_drawn);
+  EXPECT_EQ(at(pixels, 48, 16).g, 255);
+  EXPECT_EQ(at(pixels, 48, 16).r, 0);
+
+  box->SetProperty("transform", "rotate(90deg)");
+  std::ignore = render_frame();
+  EXPECT_TRUE(is_drawn);
+
+  document->Hide();
+  pixels = render_frame();
+  EXPECT_FALSE(is_drawn);
+  EXPECT_EQ(at(pixels, 48, 16).g, 0);
+  std::ignore = render_frame();
+  EXPECT_FALSE(is_drawn);
+
+  document->Show();
+  pixels = render_frame();
+  EXPECT_TRUE(is_drawn);
+  EXPECT_EQ(at(pixels, 48, 16).g, 255);
+}
+
+TEST_F(RmlRenderGPU, RedrawsWhatAGradientChanges) {
+  auto* document = load(
+    R"(<div id="box" style="left: 0px; top: 0px; width: 64px; height: 16px; decorator: linear-gradient(to right, #ff0000, #0000ff);"></div>)"
+  );
+  ASSERT_NE(document, nullptr);
+  std::ignore = render_settled();
+  EXPECT_FALSE(is_drawn);
+
+  document->GetElementById("box")->SetProperty("decorator", "linear-gradient(to right, #00ff00, #0000ff)");
+  const auto pixels = render_frame();
+  EXPECT_TRUE(is_drawn);
+  EXPECT_GT(at(pixels, 1, 8).g, 200);
+}
+
+TEST_F(RmlRenderGPU, ReusesReleasedGeometryForWhatComesNext) {
+  auto* document = load(R"(<div id="list" style="left: 0px; top: 0px; width: 64px; height: 64px;"></div>)");
+  ASSERT_NE(document, nullptr);
+  for (const auto* color : {"#ff0000", "#00ff00", "#0000ff", "#ffff00", "#ff00ff", "#00ffff"}) {
+    auto rml = std::string{};
+    for (u32 i = 0; i < 64; i++) {
+      rml += fmt::format(
+        R"(<div style="left: {}px; top: {}px; width: 8px; height: 8px; background-color: {};"></div>)",
+        (i % 8) * 8,
+        (i / 8) * 8,
+        color
+      );
+    }
+
+    document->GetElementById("list")->SetInnerRML(rml);
+    const auto pixels = render_settled();
+    ASSERT_FALSE(pixels.empty());
+    const auto expected = Rml::Colourb(
+      static_cast<u8>(color[1] == 'f' ? 255 : 0),
+      static_cast<u8>(color[3] == 'f' ? 255 : 0),
+      static_cast<u8>(color[5] == 'f' ? 255 : 0)
+    );
+    for (const auto [x, y] : {std::pair{4u, 4u}, std::pair{60u, 60u}, std::pair{36u, 12u}}) {
+      EXPECT_EQ(at(pixels, x, y).r, expected.red) << color;
+      EXPECT_EQ(at(pixels, x, y).g, expected.green) << color;
+      EXPECT_EQ(at(pixels, x, y).b, expected.blue) << color;
+    }
+  }
+}
+
+// the same geometry under another gradient is the same plan, only the gradient's data differs
+TEST_F(RmlRenderGPU, RedrawsTheSameGeometryUnderAnotherGradient) {
+  const auto solid = [this](Rml::Colourb color) {
+    auto stops = Rml::ColorStopList{};
+    stops.push_back({.color = color.ToPremultiplied(), .position = Rml::NumericValue(0.0f, Rml::Unit::NUMBER)});
+    stops.push_back({.color = color.ToPremultiplied(), .position = Rml::NumericValue(1.0f, Rml::Unit::NUMBER)});
+    auto parameters = Rml::Dictionary{};
+    parameters["p0"] = Rml::Variant(Rml::Vector2f(0.0f, 0.0f));
+    parameters["p1"] = Rml::Variant(Rml::Vector2f(32.0f, 0.0f));
+    parameters["color_stop_list"] = Rml::Variant(std::move(stops));
+    return renderer->CompileShader("linear-gradient", parameters);
+  };
+
+  const auto red = solid(Rml::Colourb(255, 0, 0, 255));
+  const auto green = solid(Rml::Colourb(0, 255, 0, 255));
+  ASSERT_NE(red, 0u);
+  ASSERT_NE(green, 0u);
+
+  const auto white = Rml::ColourbPremultiplied(255, 255, 255, 255);
+  const auto vertices = std::array{
+    Rml::Vertex{.position = {0.0f, 0.0f}, .colour = white, .tex_coord = {0.0f, 0.0f}},
+    Rml::Vertex{.position = {32.0f, 0.0f}, .colour = white, .tex_coord = {32.0f, 0.0f}},
+    Rml::Vertex{.position = {32.0f, 32.0f}, .colour = white, .tex_coord = {32.0f, 32.0f}},
+    Rml::Vertex{.position = {0.0f, 32.0f}, .colour = white, .tex_coord = {0.0f, 32.0f}},
+  };
+  const auto indices = std::array{0, 1, 2, 0, 2, 3};
+  const auto quad = renderer->CompileGeometry(
+    Rml::Span<const Rml::Vertex>(vertices.data(), vertices.size()),
+    Rml::Span<const int>(indices.data(), indices.size())
+  );
+  ASSERT_NE(quad, 0u);
+
+  auto pixels = render_frame([&] { renderer->RenderShader(red, quad, {0.0f, 0.0f}, 0); });
+  EXPECT_TRUE(is_drawn);
+  EXPECT_EQ(at(pixels, 16, 16).r, 255);
+  std::ignore = render_frame([&] { renderer->RenderShader(red, quad, {0.0f, 0.0f}, 0); });
+  EXPECT_FALSE(is_drawn);
+
+  pixels = render_frame([&] { renderer->RenderShader(green, quad, {0.0f, 0.0f}, 0); });
+  EXPECT_TRUE(is_drawn);
+  EXPECT_EQ(at(pixels, 16, 16).g, 255);
+  EXPECT_EQ(at(pixels, 16, 16).r, 0);
+
+  renderer->ReleaseGeometry(quad);
+  renderer->ReleaseShader(red);
+  renderer->ReleaseShader(green);
+}
+
+// past a page, so it gets one of its own
+TEST_F(RmlRenderGPU, DrawsGeometryBiggerThanAPage) {
+  constexpr static auto QUADS = 16000_u32;
+  auto vertices = std::vector<Rml::Vertex>{};
+  auto indices = std::vector<int>{};
+  for (u32 i = 0; i < QUADS; i++) {
+    const auto first = static_cast<int>(vertices.size());
+    const auto color = Rml::ColourbPremultiplied(0, 255, 0, 255);
+    vertices.push_back({.position = {0.0f, 0.0f}, .colour = color});
+    vertices.push_back({.position = {32.0f, 0.0f}, .colour = color});
+    vertices.push_back({.position = {32.0f, 32.0f}, .colour = color});
+    vertices.push_back({.position = {0.0f, 32.0f}, .colour = color});
+    for (const auto offset : {0, 1, 2, 0, 2, 3}) {
+      indices.push_back(first + offset);
+    }
+  }
+
+  ASSERT_GT(vertices.size() * sizeof(Rml::Vertex), 1_sz << 20);
+  const auto geometry = renderer->CompileGeometry(vertices, indices);
+  ASSERT_NE(geometry, 0u);
+  const auto small = renderer->CompileGeometry(
+    Rml::Span<const Rml::Vertex>(vertices.data(), 4),
+    Rml::Span<const int>(indices.data(), 6)
+  );
+  ASSERT_NE(small, 0u);
+
+  const auto pixels = render_frame([&] {
+    renderer->RenderGeometry(geometry, {0.0f, 0.0f}, 0);
+    renderer->RenderGeometry(small, {32.0f, 32.0f}, 0);
+  });
+  ASSERT_FALSE(pixels.empty());
+  EXPECT_TRUE(is_drawn);
+  EXPECT_EQ(at(pixels, 16, 16).g, 255);
+  EXPECT_EQ(at(pixels, 48, 48).g, 255);
+  EXPECT_EQ(at(pixels, 48, 16).g, 0);
+
+  renderer->ReleaseGeometry(geometry);
+  renderer->ReleaseGeometry(small);
+  std::ignore = render_frame();
+  std::ignore = render_frame();
+}
+
 // RmlUI's routing needs views, and a view needs a renderer
 class RmlInputRouting : public RmlRenderGPU {
 protected:
@@ -549,8 +744,8 @@ protected:
     const auto rml = std::string(R"(<rml><head><style>
       body { width: 64px; height: 64px; margin: 0; }
       button { display: block; width: 32px; height: 16px; tab-index: auto; nav: auto; }
-    )") + std::string(head) + "</style></head><body>" +
-                     std::string(body) + "</body></rml>";
+    )") + std::string(head) +
+                     "</style></head><body>" + std::string(body) + "</body></rml>";
     auto* document = self.front->context()->LoadDocumentFromMemory(rml);
     EXPECT_NE(document, nullptr);
     document->Show();

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -672,9 +673,25 @@ internal static unsafe class UiValues
         }
     }
 
-    public static long Integer(in Value value) => value.Kind is ValueKind.F64 or ValueKind.F32 ? (long)value.Number : value.Integer;
+    public static long Integer(in Value value) => value.Kind switch
+    {
+        ValueKind.F64 or ValueKind.F32 => (long)value.Number,
+        ValueKind.String => (long)Parse(value),
+        _ => value.Integer,
+    };
 
-    public static double Number(in Value value) => value.Kind is ValueKind.F64 or ValueKind.F32 ? value.Number : value.Integer;
+    public static double Number(in Value value) => value.Kind switch
+    {
+        ValueKind.F64 or ValueKind.F32 => value.Number,
+        ValueKind.String => Parse(value),
+        _ => value.Integer,
+    };
+
+    // a text field hands over what was typed as text, "42" for a variable that holds a number
+    static double Parse(in Value value) =>
+        double.TryParse(new ReadOnlySpan<byte>(value.Text.Data, (int)value.Text.Length), NumberStyles.Float, CultureInfo.InvariantCulture, out var number)
+            ? number
+            : 0.0;
 
     public static string Text(in Value value) => value.Kind switch
     {
@@ -766,7 +783,6 @@ internal sealed unsafe class UiBinding<T>(Func<T> get, Action<T>? set) : UiBindi
             return;
         }
 
-        var isNumber = value->Kind is ValueKind.F64 or ValueKind.F32;
         object converted;
         if (typeof(T) == typeof(bool))
         {
@@ -774,19 +790,19 @@ internal sealed unsafe class UiBinding<T>(Func<T> get, Action<T>? set) : UiBindi
         }
         else if (typeof(T) == typeof(int))
         {
-            converted = isNumber ? (int)value->Number : (int)value->Integer;
+            converted = (int)UiValues.Integer(*value);
         }
         else if (typeof(T) == typeof(long))
         {
-            converted = isNumber ? (long)value->Number : value->Integer;
+            converted = UiValues.Integer(*value);
         }
         else if (typeof(T) == typeof(float))
         {
-            converted = isNumber ? (float)value->Number : value->Integer;
+            converted = (float)UiValues.Number(*value);
         }
         else if (typeof(T) == typeof(double))
         {
-            converted = isNumber ? value->Number : value->Integer;
+            converted = UiValues.Number(*value);
         }
         else
         {

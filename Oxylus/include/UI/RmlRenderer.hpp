@@ -19,9 +19,17 @@ namespace ox {
 // RmlUi's pixel space to Vulkan clip space, applied after the element's own transform so a perspective one divides
 auto rml_projection(f32 width, f32 height) -> Rml::Matrix4f;
 
-// the vertices, then the indices, in one host visible buffer written once
-struct RmlCompiledGeometry {
+// host visible, written once per geometry, each geometry a range of it
+struct RmlGeometryPage {
   BufferID buffer = BufferID::Invalid;
+  u64 address = 0;
+  RmlRangeAllocator ranges = {};
+};
+
+// the vertices, then the indices, in a range of one page
+struct RmlCompiledGeometry {
+  RmlGeometryPage* page = nullptr;
+  RmlRange range = {};
   u64 vertices = 0;
   u64 indices = 0;
   u32 index_count = 0;
@@ -57,7 +65,8 @@ public:
   auto begin_frame(this RmlRenderer& self, glm::ivec2 extent) -> void;
   // runs the program for what was collected since `begin_frame`, after RenderContext::new_frame and before the
   // scene's program, which reads `output`
-  auto render(this RmlRenderer& self, RenderContext& context) -> void;
+  // false when the frame is the one `output` already holds, which is left as it is
+  auto render(this RmlRenderer& self, RenderContext& context) -> bool;
   // composites `output` over `target` whenever the last `render` drew something. Recorded once into the scene's program
   static auto record_composite(
     vir::Module& module,
@@ -119,12 +128,27 @@ private:
   auto program_for(this RmlRenderer& self, RenderContext& context) -> RmlProgram*;
   auto record_program(this RmlRenderer& self, vir::Module& module, RenderContext& context, RmlProgram& program) -> void;
   auto draw_callback(this RmlRenderer& self, u32 pass_index, u32 sampler_index) -> std::function<void(vir::Recorder&)>;
+  auto geometry_page(this RmlRenderer& self, RenderContext& context, u64 size) -> RmlGeometryPage*;
+  auto collect_geometry(this RmlRenderer& self, RenderContext& context) -> void;
 
   RmlPlanBuilder builder = {};
   // what the last `render` ran, read by the program's callbacks while it executes
   RmlRenderPlan uploaded = {};
   std::vector<GPU::RmlGradient> frame_gradients = {};
+  std::vector<GPU::RmlGradient> uploaded_gradients = {};
   vir::Buffer gradient_buffer = {};
+
+  // boxed, so compiled geometry keeps pointing at its page
+  std::vector<std::unique_ptr<RmlGeometryPage>> geometry_pages = {};
+  // a range RmlUi released while a program that may read it is in flight, given back once that program is done
+  struct RetiredRange {
+    RmlGeometryPage* page = nullptr;
+    RmlRange range = {};
+    option<vir::SubmitTicket> ticket = nullopt;
+    bool is_sealed = false;
+  };
+  std::vector<RetiredRange> retired_ranges = {};
+  option<vir::SubmitTicket> last_ticket = nullopt;
 
   SlotMap<RmlCompiledGeometry, RmlGeometryID> compiled_geometries = {};
   SlotMap<RmlTexture, RmlTextureID> loaded_textures = {};
@@ -134,6 +158,8 @@ private:
   // premultiplied and gamma encoded, the size of the context
   Texture output = {};
   bool is_visible = false;
+  // `output` holds `uploaded`, so a frame equal to it needs no drawing
+  bool is_output_current = false;
 
   ankerl::unordered_dense::map<std::vector<u32>, std::unique_ptr<RmlProgram>, RmlSignatureHash> programs = {};
   // least recently run first

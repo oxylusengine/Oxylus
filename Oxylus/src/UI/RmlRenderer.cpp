@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstring>
 #include <fmt/format.h>
+#include <span>
 #include <vir/Program.hpp>
 #include <vir/RenderGraph.hpp>
 #include <vir/Types.hpp>
@@ -12,6 +13,7 @@
 #include "Asset/AssetFile.hpp"
 #include "Asset/AssetManager.hpp"
 #include "Core/App.hpp"
+#include "Core/Base.hpp"
 #include "Memory/SlotMap.hpp"
 #include "Memory/Stack.hpp"
 #include "Render/RenderContext.hpp"
@@ -22,6 +24,9 @@
 
 namespace ox {
 constexpr static auto MAX_RML_PROGRAMS = 8_sz;
+// geometry is a text run or a box, a few hundred bytes, so one page holds a whole UI's worth
+constexpr static auto RML_GEOMETRY_PAGE_SIZE = 1_u64 << 20;
+constexpr static auto RML_GEOMETRY_ALIGNMENT = 16_u64;
 constexpr static auto RML_LAYER_SAMPLES = vir::Samples::e4;
 // blur taps either side of the centre, a wider blur spaces them out instead
 constexpr static auto RML_MAX_BLUR_TAPS = 32.0f;
@@ -162,6 +167,10 @@ auto rml_projection(const f32 width, const f32 height) -> Rml::Matrix4f {
   return correction * Rml::Matrix4f::ProjectOrtho(0.0f, width, height, 0.0f, -10000.0f, 10000.0f);
 }
 
+static auto is_same_gradients(std::span<const GPU::RmlGradient> lhs, std::span<const GPU::RmlGradient> rhs) -> bool {
+  return lhs.size() == rhs.size() && std::memcmp(lhs.data(), rhs.data(), lhs.size_bytes()) == 0;
+}
+
 auto RmlSignatureHash::operator()(const std::vector<u32>& signature) const noexcept -> u64 {
   return ankerl::unordered_dense::detail::wyhash::hash(signature.data(), signature.size() * sizeof(u32));
 }
@@ -182,11 +191,11 @@ RmlRenderer::RmlRenderer() {
 }
 
 RmlRenderer::~RmlRenderer() {
-  // RmlUi releases everything it compiled through `Rml::ReleaseRenderManagers`, this is only what it didn't
+  // retired, so a program still in flight keeps reading them
   auto& context = App::get_rendercontext();
-  this->compiled_geometries.for_each_active_id([&context](RmlGeometryID, RmlCompiledGeometry& geometry) {
-    context.destroy_buffer(geometry.buffer);
-  });
+  for (const auto& page : this->geometry_pages) {
+    context.destroy_buffer(page->buffer);
+  }
 }
 
 auto RmlRenderer::begin_frame(this RmlRenderer& self, glm::ivec2 extent) -> void {
@@ -195,6 +204,7 @@ auto RmlRenderer::begin_frame(this RmlRenderer& self, glm::ivec2 extent) -> void
   self.builder.begin(extent);
   self.frame_gradients.clear();
   self.current_transform = Rml::Matrix4f::Identity();
+  self.collect_geometry(App::get_rendercontext());
 
   const auto output_extent = vir::Extent3D{static_cast<u32>(extent.x), static_cast<u32>(extent.y), 1};
   if (self.output && self.output.get_extent() == output_extent) {
@@ -212,26 +222,47 @@ auto RmlRenderer::begin_frame(this RmlRenderer& self, glm::ivec2 extent) -> void
   }
 }
 
-auto RmlRenderer::render(this RmlRenderer& self, RenderContext& context) -> void {
+auto RmlRenderer::render(this RmlRenderer& self, RenderContext& context) -> bool {
   ZoneScoped;
 
-  self.uploaded = std::move(self.builder.plan);
-  self.builder.plan = {};
-  self.is_visible = false;
+  // a range released since the last program ran may still be read by it, and by nothing after
+  OX_DEFER(&) {
+    for (auto& retired : self.retired_ranges) {
+      if (!retired.is_sealed) {
+        retired.ticket = self.last_ticket;
+        retired.is_sealed = true;
+      }
+    }
+  };
 
-  const auto& plan = self.uploaded;
-  if (plan.passes.empty() || plan.extent.x <= 0 || plan.extent.y <= 0) {
-    return;
+  auto plan = std::move(self.builder.plan);
+  self.builder.plan = {};
+  const auto is_unchanged = self.is_output_current && plan == self.uploaded &&
+                            is_same_gradients(self.frame_gradients, self.uploaded_gradients);
+  if (is_unchanged) {
+    return false;
   }
 
-  if (!self.frame_gradients.empty()) {
+  self.uploaded = std::move(plan);
+  std::swap(self.uploaded_gradients, self.frame_gradients);
+  self.is_visible = false;
+  self.is_output_current = false;
+
+  const auto& uploaded = self.uploaded;
+  if (uploaded.passes.empty() || uploaded.extent.x <= 0 || uploaded.extent.y <= 0) {
+    // nothing is composited, so there is nothing to keep
+    self.is_output_current = true;
+    return false;
+  }
+
+  if (!self.uploaded_gradients.empty()) {
     auto gradients = context.upload_frame_buffer(
-      std::span(reinterpret_cast<const u8*>(self.frame_gradients.data()), ox::size_bytes(self.frame_gradients)),
+      std::span(reinterpret_cast<const u8*>(self.uploaded_gradients.data()), ox::size_bytes(self.uploaded_gradients)),
       "rmlui gradients"
     );
     if (!gradients) {
       OX_LOG_ERROR("failed to stage the rmlui gradients");
-      return;
+      return false;
     }
 
     self.gradient_buffer = *gradients;
@@ -239,15 +270,15 @@ auto RmlRenderer::render(this RmlRenderer& self, RenderContext& context) -> void
 
   auto* program = self.program_for(context);
   if (!program) {
-    return;
+    return false;
   }
 
   program->program.set(program->output, self.output.attachment_info());
   for (usize i = 0; i < program->saved_textures.size(); i++) {
-    const auto* texture = self.loaded_textures.slot(static_cast<RmlTextureID>(plan.saved_textures[i]));
+    const auto* texture = self.loaded_textures.slot(static_cast<RmlTextureID>(uploaded.saved_textures[i]));
     if (!texture) {
       OX_LOG_ERROR("rmlui saved a layer into a texture it already released");
-      return;
+      return false;
     }
 
     program->program.set(program->saved_textures[i], texture->texture.attachment_info());
@@ -256,10 +287,70 @@ auto RmlRenderer::render(this RmlRenderer& self, RenderContext& context) -> void
   const auto ticket = context.execute(program->program);
   if (!ticket) {
     OX_LOG_ERROR("failed to render rmlui ({})", std::to_underlying(ticket.error()));
-    return;
+    return false;
   }
 
+  self.last_ticket = *ticket;
   self.is_visible = true;
+  self.is_output_current = true;
+  return true;
+}
+
+auto RmlRenderer::geometry_page(this RmlRenderer& self, RenderContext& context, u64 size) -> RmlGeometryPage* {
+  for (const auto& page : self.geometry_pages) {
+    if (std::ranges::any_of(page->ranges.free, [size](const RmlRange& range) { return range.size >= size; })) {
+      return page.get();
+    }
+  }
+
+  // geometry bigger than a page gets one of its own
+  const auto capacity = std::max(size, RML_GEOMETRY_PAGE_SIZE);
+  const auto buffer_id = context.allocate_buffer({
+    .size = capacity,
+    .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+    .location = vir::MemoryLocation::CpuToGpu,
+    .alignment = RML_GEOMETRY_ALIGNMENT,
+    .name = "rmlui geometry",
+  });
+  if (!buffer_id) {
+    OX_LOG_ERROR("failed to allocate rmlui geometry ({})", std::to_underlying(buffer_id.error()));
+    return nullptr;
+  }
+
+  auto page = std::make_unique<RmlGeometryPage>();
+  page->buffer = *buffer_id;
+  page->address = context.buffer(*buffer_id).device_address;
+  page->ranges.reset(capacity);
+  return self.geometry_pages.emplace_back(std::move(page)).get();
+}
+
+auto RmlRenderer::collect_geometry(this RmlRenderer& self, RenderContext& context) -> void {
+  ZoneScoped;
+
+  std::erase_if(self.retired_ranges, [&context](const RetiredRange& retired) {
+    if (!retired.is_sealed || (retired.ticket && !context.is_retired(*retired.ticket))) {
+      return false;
+    }
+
+    retired.page->ranges.release(retired.range);
+    return true;
+  });
+
+  // one empty page stays for what comes next, the rest go back
+  auto is_spare_kept = false;
+  std::erase_if(self.geometry_pages, [&context, &is_spare_kept](const std::unique_ptr<RmlGeometryPage>& page) {
+    if (!page->ranges.is_empty()) {
+      return false;
+    }
+
+    if (!is_spare_kept && page->ranges.capacity == RML_GEOMETRY_PAGE_SIZE) {
+      is_spare_kept = true;
+      return false;
+    }
+
+    context.destroy_buffer(page->buffer);
+    return true;
+  });
 }
 
 auto RmlRenderer::program_for(this RmlRenderer& self, RenderContext& context) -> RmlProgram* {
@@ -793,6 +884,7 @@ auto RmlRenderer::stage_geometry(
   }
 
   return RmlDrawCmd{
+    .geometry = geometry,
     .vertices = compiled->vertices,
     .indices = compiled->indices,
     .index_count = compiled->index_count,
@@ -814,33 +906,29 @@ auto RmlRenderer::CompileGeometry(Rml::Span<const Rml::Vertex> vertices, Rml::Sp
   auto& context = App::get_rendercontext();
   const auto vertex_bytes = vertices.size() * sizeof(Rml::Vertex);
   const auto index_bytes = indices.size() * sizeof(i32);
-  const auto buffer_id = context.allocate_buffer({
-    .size = vertex_bytes + index_bytes,
-    .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-    .location = vir::MemoryLocation::CpuToGpu,
-    .alignment = 16,
-    .name = "rmlui geometry",
-  });
-  if (!buffer_id) {
-    OX_LOG_ERROR("failed to allocate rmlui geometry ({})", std::to_underlying(buffer_id.error()));
+  const auto size = (vertex_bytes + index_bytes + RML_GEOMETRY_ALIGNMENT - 1) & ~(RML_GEOMETRY_ALIGNMENT - 1);
+  auto* page = this->geometry_page(context, size);
+  const auto offset = page ? page->ranges.allocate(size) : nullopt;
+  if (!offset) {
     return 0;
   }
 
-  const auto buffer = context.buffer(*buffer_id);
+  const auto buffer = context.buffer(page->buffer);
   const auto is_written =
-    buffer.write_bytes(0, std::span(reinterpret_cast<const u8*>(vertices.data()), vertex_bytes)) &&
-    buffer.write_bytes(vertex_bytes, std::span(reinterpret_cast<const u8*>(indices.data()), index_bytes)) &&
+    buffer.write_bytes(*offset, std::span(reinterpret_cast<const u8*>(vertices.data()), vertex_bytes)) &&
+    buffer.write_bytes(*offset + vertex_bytes, std::span(reinterpret_cast<const u8*>(indices.data()), index_bytes)) &&
     context.persistent->flush_buffer(buffer);
   if (!is_written) {
     OX_LOG_ERROR("failed to write rmlui geometry");
-    context.destroy_buffer(*buffer_id);
+    page->ranges.release({.offset = *offset, .size = size});
     return 0;
   }
 
   const auto id = this->compiled_geometries.create_slot({
-    .buffer = *buffer_id,
-    .vertices = buffer.device_address,
-    .indices = buffer.device_address + vertex_bytes,
+    .page = page,
+    .range = {.offset = *offset, .size = size},
+    .vertices = page->address + *offset,
+    .indices = page->address + *offset + vertex_bytes,
     .index_count = static_cast<u32>(indices.size()),
   });
   return static_cast<Rml::CompiledGeometryHandle>(id);
@@ -861,8 +949,7 @@ auto RmlRenderer::ReleaseGeometry(Rml::CompiledGeometryHandle geometry) -> void 
 
   const auto id = static_cast<RmlGeometryID>(geometry);
   if (const auto* compiled = this->compiled_geometries.slot(id)) {
-    // retired, so a draw still in flight keeps reading it
-    App::get_rendercontext().destroy_buffer(compiled->buffer);
+    this->retired_ranges.push_back({.page = compiled->page, .range = compiled->range});
     this->compiled_geometries.destroy_slot(id);
   }
 }
