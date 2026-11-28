@@ -4,7 +4,6 @@ import scene;
 import hit;
 import pbr;
 import sky;
-import ddgi;
 import rmvsm;
 import embedded.possion;
 import rtgi_common;
@@ -171,7 +170,6 @@ func rgs_main() -> void {
     } else {
         radiance = shade_ray_hit(
             payload,
-            ray.Origin,
             direction,
             (constants.flags & RTGI_TRACE_FLAG_HASH_GRID_TOUCH) != 0u,
             rtgi_hash_grid_seed(ray_index, constants.frame_index)

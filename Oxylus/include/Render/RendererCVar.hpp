@@ -76,8 +76,7 @@ struct RendererCVar {
   AutoCVar_Int cvar_rtgi_pre_blur_iterations;
   AutoCVar_Float cvar_rtgi_pre_blur_width;
   AutoCVar_Int cvar_rtgi_pioneer_guiding;
-  AutoCVar_Int cvar_rtgi_ddgi_bounce;
-  AutoCVar_Float cvar_rtgi_bounce_range;
+  AutoCVar_Float cvar_rtgi_shadow_ray_offset;
   AutoCVar_Float cvar_rtgi_guide_concentration;
   AutoCVar_Int cvar_rtgi_hash_grid;
   AutoCVar_Float cvar_rtgi_hash_grid_cell_size_px;

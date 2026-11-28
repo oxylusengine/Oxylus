@@ -11,27 +11,8 @@
 
 namespace ox {
 using RTGIGBufferPush = PushConstants<glm::uvec2>;
-using RTGITracePush = PushConstants<
-  u32,
-  u32,
-  u32,
-  u32,
-  u32,
-  u32,
-  u32,
-  u32,
-  f32,
-  f32,
-  f32,
-  f32,
-  f32,
-  f32,
-  f32,
-  glm::vec3,
-  glm::vec3,
-  glm::vec3,
-  f32,
-  f32>;
+using RTGIApplyPush = PushConstants<f32, glm::vec3>;
+using RTGITracePush = PushConstants<u32, u32, u32, u32, f32, f32, f32, f32, glm::vec3, glm::vec3, glm::vec3, f32, f32>;
 // the three device addresses ahead of the push bytes take 24, 128 is the guaranteed push range
 static_assert(24 + RTGITracePush::TOTAL_SIZE <= 128);
 
@@ -90,20 +71,13 @@ auto RendererInstance::bind_rtgi_variables(
   program.set_bytes(
     variables.trace_push,
     RTGITracePush(
-      static_cast<u32>(self.probe_volumes.size()),
       static_cast<u32>(self.scene.lights.size()),
-      static_cast<u32>(params.ddgi_history_valid && cvar.cvar_rtgi_ddgi_bounce.as_bool()),
-      GPU::ddgi_radiance_atlas_y_offset(params.ddgi_total_probe_count),
-      static_cast<u32>(params.ddgi_distance_culling_enabled),
       params.frame_index & 0xFFF_u32,
       ray_list_limit,
       trace_flags,
       cvar.cvar_rtgi_max_distance.get(),
-      cvar.cvar_ddgi_shadow_ray_offset.get(),
-      cvar.cvar_ddgi_normal_bias.get(),
-      cvar.cvar_ddgi_view_bias.get(),
+      cvar.cvar_rtgi_shadow_ray_offset.get(),
       self.directional_light.intensity,
-      std::clamp(cvar.cvar_rtgi_bounce_range.get(), 0.0f, 16.0f),
       std::clamp(cvar.cvar_rtgi_guide_concentration.get(), 0.0f, 0.999f),
       self.directional_light.direction,
       self.sky_data.ambient_color,
@@ -146,6 +120,10 @@ auto RendererInstance::bind_rtgi_variables(
       .hash_grid_history_samples = static_cast<f32>(std::clamp(cvar.cvar_rtgi_hash_grid_history.get(), 1, 1024)),
     }
   );
+
+  if (program.has_variable(variables.apply_push)) {
+    program.set_bytes(variables.apply_push, RTGIApplyPush(cvar.cvar_gi_intensity.get(), self.sky_data.ambient_color));
+  }
 
   if (program.has_variable(variables.hash_grid)) {
     program.set(variables.hash_grid, self.renderer.render_context->buffer(self.rtgi_hash_grid));
@@ -749,7 +727,6 @@ auto RendererInstance::record_rtgi(
       module
         .begin_compute(
           {{context.tlas_buffer, vir::Access::RayTracingRead},
-           {context.probe_volumes_buffer, vir::Access::RayTracingRead},
            {values.mesh_instances, vir::Access::RayTracingRead},
            {values.meshes, vir::Access::RayTracingRead},
            {values.transforms_world, vir::Access::RayTracingRead},
@@ -757,9 +734,6 @@ auto RendererInstance::record_rtgi(
            {values.lights, vir::Access::RayTracingRead},
            {context.sky_view_lut_attachment, vir::Access::RayTracingSampled},
            {context.sky_transmittance_lut_attachment, vir::Access::RayTracingSampled},
-           {context.irradiance_attachment, vir::Access::RayTracingSampled},
-           {context.distance_attachment, vir::Access::RayTracingSampled},
-           {context.probe_states_buffer, vir::Access::RayTracingRead},
            {context.pointspot_page_table_attachment, vir::Access::RayTracingSampled},
            {context.vsm_physical_pages_attachment, vir::Access::RayTracingSampled},
            {values.camera, vir::Access::RayTracingUniformRead},
@@ -769,7 +743,6 @@ auto RendererInstance::record_rtgi(
            {values.atmosphere, vir::Access::RayTracingRead},
            {context.light_grid_buffer, vir::Access::RayTracingRead},
            {context.pointspot_views_buffer, vir::Access::RayTracingRead},
-           {context.probe_requests_buffer, vir::Access::RayTracingRW},
            {grid_cells, vir::Access::RayTracingRW},
            {grid_keys, vir::Access::RayTracingRW}}
         )
@@ -777,7 +750,6 @@ auto RendererInstance::record_rtgi(
         .bind_ray_tracing_pipeline(render_context.pipeline("rtgi_pioneer"));
     std::tie(
       context.tlas_buffer,
-      context.probe_volumes_buffer,
       values.mesh_instances,
       values.meshes,
       values.transforms_world,
@@ -785,9 +757,6 @@ auto RendererInstance::record_rtgi(
       values.lights,
       context.sky_view_lut_attachment,
       context.sky_transmittance_lut_attachment,
-      context.irradiance_attachment,
-      context.distance_attachment,
-      context.probe_states_buffer,
       context.pointspot_page_table_attachment,
       context.vsm_physical_pages_attachment,
       values.camera,
@@ -797,13 +766,11 @@ auto RendererInstance::record_rtgi(
       values.atmosphere,
       context.light_grid_buffer,
       context.pointspot_views_buffer,
-      context.probe_requests_buffer,
       grid_cells,
       grid_keys
     ) = std::tuple_cat( //
       bind_vsm_pointspot_spec_constants(pioneer_pass)
         .bind_acceleration_structure(0, 0, context.tlas_buffer, self.tlas_handle())
-        .bind_buffer(0, 1, context.probe_volumes_buffer)
         .bind_buffer(0, 2, values.mesh_instances)
         .bind_buffer(0, 3, values.meshes)
         .bind_buffer(0, 4, values.transforms_world)
@@ -812,16 +779,12 @@ auto RendererInstance::record_rtgi(
         .bind_image(0, 7, context.sky_view_lut_attachment)
         .bind_image(0, 8, context.sky_transmittance_lut_attachment)
         .bind_sampler(0, 9, render_context.cached_sampler_handle(LinearSamplerClamped))
-        .bind_image(0, 10, context.irradiance_attachment)
-        .bind_image(0, 11, context.distance_attachment)
-        .bind_buffer(0, 12, context.probe_states_buffer)
         .bind_image(0, 13, context.pointspot_page_table_attachment)
         .bind_image(0, 14, context.vsm_physical_pages_attachment)
         .bind_buffer(0, 15, values.camera)
         .bind_image(0, 16, context.half_res_depth)
         .bind_image(0, 17, context.half_res_face_normal)
         .bind_image(0, 18, pioneer_hit_y)
-        .bind_buffer(0, 23, context.probe_requests_buffer)
         .bind_buffer(0, 24, grid_cells)
         .bind_buffer(0, 25, grid_keys)
         .specialize_constant(0, std::to_underlying(shape.scene_flags))
@@ -900,7 +863,6 @@ auto RendererInstance::record_rtgi(
     module
       .begin_compute(
         {{context.tlas_buffer, vir::Access::RayTracingRead},
-         {context.probe_volumes_buffer, vir::Access::RayTracingRead},
          {values.mesh_instances, vir::Access::RayTracingRead},
          {values.meshes, vir::Access::RayTracingRead},
          {values.transforms_world, vir::Access::RayTracingRead},
@@ -908,9 +870,6 @@ auto RendererInstance::record_rtgi(
          {values.lights, vir::Access::RayTracingRead},
          {context.sky_view_lut_attachment, vir::Access::RayTracingSampled},
          {context.sky_transmittance_lut_attachment, vir::Access::RayTracingSampled},
-         {context.irradiance_attachment, vir::Access::RayTracingSampled},
-         {context.distance_attachment, vir::Access::RayTracingSampled},
-         {context.probe_states_buffer, vir::Access::RayTracingRead},
          {context.pointspot_page_table_attachment, vir::Access::RayTracingSampled},
          {context.vsm_physical_pages_attachment, vir::Access::RayTracingSampled},
          {values.camera, vir::Access::RayTracingUniformRead},
@@ -924,7 +883,6 @@ auto RendererInstance::record_rtgi(
          {values.atmosphere, vir::Access::RayTracingRead},
          {context.light_grid_buffer, vir::Access::RayTracingRead},
          {context.pointspot_views_buffer, vir::Access::RayTracingRead},
-         {context.probe_requests_buffer, vir::Access::RayTracingRW},
          {grid_cells, vir::Access::RayTracingRW},
          {grid_keys, vir::Access::RayTracingRW}}
       )
@@ -932,7 +890,6 @@ auto RendererInstance::record_rtgi(
       .bind_ray_tracing_pipeline(render_context.pipeline("rtgi_trace"));
   std::tie(
     context.tlas_buffer,
-    context.probe_volumes_buffer,
     values.mesh_instances,
     values.meshes,
     values.transforms_world,
@@ -940,9 +897,6 @@ auto RendererInstance::record_rtgi(
     values.lights,
     context.sky_view_lut_attachment,
     context.sky_transmittance_lut_attachment,
-    context.irradiance_attachment,
-    context.distance_attachment,
-    context.probe_states_buffer,
     context.pointspot_page_table_attachment,
     context.vsm_physical_pages_attachment,
     values.camera,
@@ -956,13 +910,11 @@ auto RendererInstance::record_rtgi(
     values.atmosphere,
     context.light_grid_buffer,
     context.pointspot_views_buffer,
-    context.probe_requests_buffer,
     grid_cells,
     grid_keys
   ) = std::tuple_cat( //
     bind_vsm_pointspot_spec_constants(trace_pass)
       .bind_acceleration_structure(0, 0, context.tlas_buffer, self.tlas_handle())
-      .bind_buffer(0, 1, context.probe_volumes_buffer)
       .bind_buffer(0, 2, values.mesh_instances)
       .bind_buffer(0, 3, values.meshes)
       .bind_buffer(0, 4, values.transforms_world)
@@ -971,9 +923,6 @@ auto RendererInstance::record_rtgi(
       .bind_image(0, 7, context.sky_view_lut_attachment)
       .bind_image(0, 8, context.sky_transmittance_lut_attachment)
       .bind_sampler(0, 9, render_context.cached_sampler_handle(LinearSamplerClamped))
-      .bind_image(0, 10, context.irradiance_attachment)
-      .bind_image(0, 11, context.distance_attachment)
-      .bind_buffer(0, 12, context.probe_states_buffer)
       .bind_image(0, 13, context.pointspot_page_table_attachment)
       .bind_image(0, 14, context.vsm_physical_pages_attachment)
       .bind_buffer(0, 15, values.camera)
@@ -984,7 +933,6 @@ auto RendererInstance::record_rtgi(
       .bind_buffer(0, 20, ray_result)
       .bind_image(0, 21, context.half_res_sample_count)
       .bind_image(0, 22, pioneer_guide_hit_y)
-      .bind_buffer(0, 23, context.probe_requests_buffer)
       .bind_buffer(0, 24, grid_cells)
       .bind_buffer(0, 25, grid_keys)
       .specialize_constant(0, std::to_underlying(shape.scene_flags))
@@ -1386,7 +1334,6 @@ auto RendererInstance::record_rtgi(
       module
         .begin_compute(
           {{context.tlas_buffer, vir::Access::RayTracingRead},
-           {context.probe_volumes_buffer, vir::Access::RayTracingRead},
            {values.mesh_instances, vir::Access::RayTracingRead},
            {values.meshes, vir::Access::RayTracingRead},
            {values.transforms_world, vir::Access::RayTracingRead},
@@ -1394,9 +1341,6 @@ auto RendererInstance::record_rtgi(
            {values.lights, vir::Access::RayTracingRead},
            {context.sky_view_lut_attachment, vir::Access::RayTracingSampled},
            {context.sky_transmittance_lut_attachment, vir::Access::RayTracingSampled},
-           {context.irradiance_attachment, vir::Access::RayTracingSampled},
-           {context.distance_attachment, vir::Access::RayTracingSampled},
-           {context.probe_states_buffer, vir::Access::RayTracingRead},
            {context.pointspot_page_table_attachment, vir::Access::RayTracingSampled},
            {context.vsm_physical_pages_attachment, vir::Access::RayTracingSampled},
            {values.camera, vir::Access::RayTracingUniformRead},
@@ -1408,7 +1352,6 @@ auto RendererInstance::record_rtgi(
            {values.atmosphere, vir::Access::RayTracingRead},
            {context.light_grid_buffer, vir::Access::RayTracingRead},
            {context.pointspot_views_buffer, vir::Access::RayTracingRead},
-           {context.probe_requests_buffer, vir::Access::RayTracingRW},
            {grid_cells, vir::Access::RayTracingRead},
            {grid_keys, vir::Access::RayTracingRead}}
         )
@@ -1416,7 +1359,6 @@ auto RendererInstance::record_rtgi(
         .bind_ray_tracing_pipeline(render_context.pipeline("rtgi_hash_grid_trace"));
     std::tie(
       context.tlas_buffer,
-      context.probe_volumes_buffer,
       values.mesh_instances,
       values.meshes,
       values.transforms_world,
@@ -1424,9 +1366,6 @@ auto RendererInstance::record_rtgi(
       values.lights,
       context.sky_view_lut_attachment,
       context.sky_transmittance_lut_attachment,
-      context.irradiance_attachment,
-      context.distance_attachment,
-      context.probe_states_buffer,
       context.pointspot_page_table_attachment,
       context.vsm_physical_pages_attachment,
       values.camera,
@@ -1438,13 +1377,11 @@ auto RendererInstance::record_rtgi(
       values.atmosphere,
       context.light_grid_buffer,
       context.pointspot_views_buffer,
-      context.probe_requests_buffer,
       grid_cells,
       grid_keys
     ) = std::tuple_cat( //
       bind_vsm_pointspot_spec_constants(cell_trace_pass)
         .bind_acceleration_structure(0, 0, context.tlas_buffer, self.tlas_handle())
-        .bind_buffer(0, 1, context.probe_volumes_buffer)
         .bind_buffer(0, 2, values.mesh_instances)
         .bind_buffer(0, 3, values.meshes)
         .bind_buffer(0, 4, values.transforms_world)
@@ -1453,9 +1390,6 @@ auto RendererInstance::record_rtgi(
         .bind_image(0, 7, context.sky_view_lut_attachment)
         .bind_image(0, 8, context.sky_transmittance_lut_attachment)
         .bind_sampler(0, 9, render_context.cached_sampler_handle(LinearSamplerClamped))
-        .bind_image(0, 10, context.irradiance_attachment)
-        .bind_image(0, 11, context.distance_attachment)
-        .bind_buffer(0, 12, context.probe_states_buffer)
         .bind_image(0, 13, context.pointspot_page_table_attachment)
         .bind_image(0, 14, context.vsm_physical_pages_attachment)
         .bind_buffer(0, 15, values.camera)
@@ -1464,7 +1398,6 @@ auto RendererInstance::record_rtgi(
         .bind_buffer(0, 18, hash_grid_counters)
         .bind_buffer(0, 19, candidate_cells)
         .bind_buffer(0, 20, trace_results)
-        .bind_buffer(0, 23, context.probe_requests_buffer)
         .bind_buffer(0, 24, grid_cells)
         .bind_buffer(0, 25, grid_keys)
         .specialize_constant(0, std::to_underlying(shape.scene_flags))
@@ -1699,5 +1632,73 @@ auto RendererInstance::record_rtgi(
     context.hash_grid_buffer = grid_cells;
     context.hash_grid_keys_buffer = grid_keys;
   }
+}
+
+auto RendererInstance::apply_rtgi(
+  this RendererInstance& self,
+  vir::Module& module,
+  FrameRecording& recording,
+  RTGIApplyContext& context,
+  vir::ValueID dst
+) -> vir::ValueID {
+  ZoneScoped;
+  auto& prepared = recording.prepared;
+  auto& values = recording.values;
+
+  auto& render_context = *self.renderer.render_context;
+  auto& variables = prepared.rtgi;
+  variables.apply_push = module.declare_bytes_var("rtgi apply push", sizeof(RTGIApplyPush));
+
+  static constexpr auto additive_blend = vir::ColorBlendAttachmentState{
+    .is_blend_enabled = true,
+    .src_color_blend_factor = VK_BLEND_FACTOR_ONE,
+    .dst_color_blend_factor = VK_BLEND_FACTOR_ONE,
+    .color_blend_op = VK_BLEND_OP_ADD,
+    .src_alpha_blend_factor = VK_BLEND_FACTOR_ZERO,
+    .dst_alpha_blend_factor = VK_BLEND_FACTOR_ONE,
+    .alpha_blend_op = VK_BLEND_OP_ADD,
+  };
+
+  std::tie(
+    dst,
+    context.depth_attachment,
+    context.albedo_attachment,
+    context.normal_attachment,
+    context.metallic_roughness_occlusion_attachment,
+    context.ambient_occlusion_attachment,
+    context.rtgi_resolved_diffuse_attachment,
+    values.camera
+  ) = std::tuple_cat( //
+    module
+      .begin_rendering(
+        {{dst, vir::Access::ColorRW},
+         {context.depth_attachment, vir::Access::FragmentSampled},
+         {context.albedo_attachment, vir::Access::FragmentSampled},
+         {context.normal_attachment, vir::Access::FragmentSampled},
+         {context.metallic_roughness_occlusion_attachment, vir::Access::FragmentSampled},
+         {context.ambient_occlusion_attachment, vir::Access::FragmentSampled},
+         {context.rtgi_resolved_diffuse_attachment, vir::Access::FragmentSampled},
+         {values.camera, vir::Access::FragmentUniformRead}}
+      )
+      .with_name("rtgi apply")
+      .bind_graphics_pipeline(render_context.pipeline("rtgi_apply"))
+      .set_color_blend(0, additive_blend)
+      .set_viewport(0, vir::Rect2D::framebuffer())
+      .set_scissor(0, vir::Rect2D::framebuffer())
+      .bind_sampler(0, 0, render_context.cached_sampler_handle(LinearSamplerClamped))
+      .bind_buffer(0, 1, values.camera)
+      .bind_image(0, 2, context.depth_attachment)
+      .bind_image(0, 3, context.albedo_attachment)
+      .bind_image(0, 4, context.normal_attachment)
+      .bind_image(0, 5, context.metallic_roughness_occlusion_attachment)
+      .bind_image(0, 6, context.ambient_occlusion_attachment)
+      .bind_image(0, 7, context.rtgi_resolved_diffuse_attachment)
+      .specialize_constant(0, std::to_underlying(recording.shape.scene_flags))
+      .push_constants_from(variables.apply_push)
+      .draw(3, 1)
+      .end_rendering()
+  );
+
+  return dst;
 }
 } // namespace ox

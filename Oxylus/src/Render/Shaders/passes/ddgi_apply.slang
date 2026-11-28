@@ -3,7 +3,6 @@ import gpu;
 import pbr;
 import scene;
 import ddgi;
-import rtgi_common;
 
 #include <fullscreen.slang>
 
@@ -20,8 +19,7 @@ import rtgi_common;
 [[vk::binding(8, 0)]] Texture2D<f32x4> irradiance_atlas;
 [[vk::binding(9, 0)]] Texture2D<f32x2> distance_atlas;
 [[vk::binding(10, 0)]] StructuredBuffer<ProbeState> probe_states;
-[[vk::binding(11, 0)]] Texture2D<f32x4> rtgi_resolved_diffuse;
-[[vk::binding(12, 0)]] RWStructuredBuffer<u32> probe_requests;
+[[vk::binding(11, 0)]] RWStructuredBuffer<u32> probe_requests;
 
 [[shader("fragment")]]
 func fs_main(
@@ -62,46 +60,31 @@ func fs_main(
 
     let is_sssr = (scene_flags & SceneFlags::HasSSSR) != 0;
 
-    // without RTGI the binding is a 1x1 dummy
-    var rtgi = f32x4(0.0);
-    if ((scene_flags & SceneFlags::HasRTGI) != 0) {
-        rtgi = rtgi_resolved_diffuse.Load(pixel_pos);
-    }
+    ProbeSampleParams params;
+    params.world_position = world_position;
+    params.normal = N;
+    params.geometric_normal = geometric_N;
+    params.view_direction = V;
+    params.view_distance = view_distance;
+    params.specular_direction = reflection_direction;
+    params.want_specular = !is_sssr;
+    params.normal_bias = normal_bias;
+    params.view_bias = view_bias;
 
-    let is_rtgi_resolved = rtgi.a > 0.0;
+    let sample = sample_ddgi_irradiance(
+        probe_volumes,
+        probe_states,
+        volume_count,
+        irradiance_atlas,
+        distance_atlas,
+        linear_clamp_sampler,
+        params,
+        probe_requests,
+        PROBE_REQUEST_DIRECT
+    );
 
-    var ddgi_diffuse = f32x3(0.0);
-    var ddgi_specular = f32x3(0.0);
-    if (!is_rtgi_resolved) {
-        ProbeSampleParams params;
-        params.world_position = world_position;
-        params.normal = N;
-        params.geometric_normal = geometric_N;
-        params.view_direction = V;
-        params.view_distance = view_distance;
-        params.specular_direction = reflection_direction;
-        params.want_specular = !is_sssr;
-        params.normal_bias = normal_bias;
-        params.view_bias = view_bias;
-
-        let sample = sample_ddgi_irradiance(
-            probe_volumes,
-            probe_states,
-            volume_count,
-            irradiance_atlas,
-            distance_atlas,
-            linear_clamp_sampler,
-            params,
-            probe_requests,
-            PROBE_REQUEST_DIRECT
-        );
-
-        ddgi_diffuse = lerp(ambient_color * ambient_fill, sample.irradiance * intensity, sample.coverage);
-        ddgi_specular = lerp(ambient_color * ambient_fill, sample.specular * intensity, sample.coverage);
-    }
-
-    let diffuse = select(is_rtgi_resolved, rtgi.rgb / RTGI_RADIANCE_SCALE * intensity, ddgi_diffuse);
-    let specular = select(is_rtgi_resolved, diffuse, ddgi_specular);
+    let diffuse = lerp(ambient_color * ambient_fill, sample.irradiance * intensity, sample.coverage);
+    let specular = lerp(ambient_color * ambient_fill, sample.specular * intensity, sample.coverage);
 
     let NoV = abs(dot(N, V)) + 1e-5;
     let F0 = lerp(f32x3(0.04), albedo_color, metallic);

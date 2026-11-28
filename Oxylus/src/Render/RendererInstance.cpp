@@ -1176,8 +1176,8 @@ auto RendererInstance::frame_shape(
                         self.scene_tlas.structure != AccelerationStructureID::Invalid;
   const auto has_rtao = cvar.cvar_rtao_enable.as_bool() && has_tlas;
   const auto is_tracing = has_tlas && render_context.use_ray_tracing_pipeline();
-  const auto has_ddgi = !self.probe_volumes.empty() && is_tracing;
   const auto has_rtgi = cvar.cvar_rtgi_enable.as_bool() && is_tracing;
+  const auto has_ddgi = !self.probe_volumes.empty() && is_tracing && !has_rtgi;
 
   if (cvar.cvar_bloom_enable.as_bool()) {
     self.gpu_scene_flags |= GPU::SceneFlags::HasBloom;
@@ -2641,12 +2641,10 @@ auto RendererInstance::record_frame(
     }
   }
 
-  // rtgi, sssr, transparency and volumetric fog bind the probe resources under a spec constant, a scene without probe
-  // volumes shares one set of stand-ins they never sample
+  // transparency and volumetric fog bind the probe resources under a spec constant, a scene without probe volumes
+  // shares one set of stand-ins they never sample
   const auto has_transparency = shape.has_blend_meshes || shape.has_refractors;
-  if (
-    shape.probe_volume_count == 0 && (shape.has_rtgi || shape.has_sssr || has_transparency || shape.has_volumetric_fog)
-  ) {
+  if (shape.probe_volume_count == 0 && (has_transparency || shape.has_volumetric_fog)) {
     probe_volumes_buffer = module.transient_buffer({
       .size = sizeof(u32),
       .usage = TRANSIENT_BUFFER_USAGE,
@@ -2681,34 +2679,24 @@ auto RendererInstance::record_frame(
     rtgi_context.normal_attachment = normal_attachment;
     rtgi_context.metallic_roughness_occlusion_attachment = metallic_roughness_occlusion_attachment;
     rtgi_context.tlas_buffer = values.tlas;
-    rtgi_context.probe_volumes_buffer = probe_volumes_buffer;
-    rtgi_context.probe_states_buffer = probe_states_buffer;
-    rtgi_context.probe_requests_buffer = probe_requests_buffer;
     rtgi_context.light_grid_buffer = light_grid_buffer;
     rtgi_context.pointspot_views_buffer = pointspot_views_buffer;
     rtgi_context.sky_view_lut_attachment = sky_view_lut_attachment;
     rtgi_context.sky_transmittance_lut_attachment = sky_transmittance_lut_attachment;
     rtgi_context.pointspot_page_table_attachment = vsm_pointspot_page_table_attachment;
     rtgi_context.vsm_physical_pages_attachment = vsm_physical_pages_attachment;
-    rtgi_context.irradiance_attachment = ddgi_irradiance_attachment;
-    rtgi_context.distance_attachment = ddgi_distance_attachment;
     self.record_rtgi(module, render_context, recording, rtgi_context);
     depth_attachment = rtgi_context.depth_attachment;
     albedo_attachment = rtgi_context.albedo_attachment;
     normal_attachment = rtgi_context.normal_attachment;
     metallic_roughness_occlusion_attachment = rtgi_context.metallic_roughness_occlusion_attachment;
     values.tlas = rtgi_context.tlas_buffer;
-    probe_volumes_buffer = rtgi_context.probe_volumes_buffer;
-    probe_states_buffer = rtgi_context.probe_states_buffer;
-    probe_requests_buffer = rtgi_context.probe_requests_buffer;
     light_grid_buffer = rtgi_context.light_grid_buffer;
     pointspot_views_buffer = rtgi_context.pointspot_views_buffer;
     sky_view_lut_attachment = rtgi_context.sky_view_lut_attachment;
     sky_transmittance_lut_attachment = rtgi_context.sky_transmittance_lut_attachment;
     vsm_pointspot_page_table_attachment = rtgi_context.pointspot_page_table_attachment;
     vsm_physical_pages_attachment = rtgi_context.vsm_physical_pages_attachment;
-    ddgi_irradiance_attachment = rtgi_context.irradiance_attachment;
-    ddgi_distance_attachment = rtgi_context.distance_attachment;
   }
 
   // --- lighting ---
@@ -2746,7 +2734,7 @@ auto RendererInstance::record_frame(
   vsm_virtual_page_table_attachment = pbr_context.vsm_page_table_attachment;
   vsm_directional_clipmaps_buffer = pbr_context.directional_clipmaps_buffer;
 
-  if (shape.has_ddgi || shape.has_rtgi) {
+  if (shape.has_ddgi) {
     auto ddgi_apply_context = DDGIApplyContext{
       .probe_volumes_buffer = probe_volumes_buffer,
       .probe_states_buffer = probe_states_buffer,
@@ -2758,7 +2746,6 @@ auto RendererInstance::record_frame(
       .ambient_occlusion_attachment = ambient_occlusion_attachment,
       .irradiance_attachment = ddgi_irradiance_attachment,
       .distance_attachment = ddgi_distance_attachment,
-      .rtgi_resolved_diffuse_attachment = rtgi_context.resolved_diffuse,
     };
     final_attachment = self.apply_ddgi(module, recording, ddgi_apply_context, final_attachment);
     probe_volumes_buffer = ddgi_apply_context.probe_volumes_buffer;
@@ -2771,9 +2758,24 @@ auto RendererInstance::record_frame(
     ambient_occlusion_attachment = ddgi_apply_context.ambient_occlusion_attachment;
     ddgi_irradiance_attachment = ddgi_apply_context.irradiance_attachment;
     ddgi_distance_attachment = ddgi_apply_context.distance_attachment;
-    if (shape.has_rtgi) {
-      rtgi_context.resolved_diffuse = ddgi_apply_context.rtgi_resolved_diffuse_attachment;
-    }
+  }
+
+  if (shape.has_rtgi) {
+    auto rtgi_apply_context = RTGIApplyContext{
+      .depth_attachment = depth_attachment,
+      .albedo_attachment = albedo_attachment,
+      .normal_attachment = normal_attachment,
+      .metallic_roughness_occlusion_attachment = metallic_roughness_occlusion_attachment,
+      .ambient_occlusion_attachment = ambient_occlusion_attachment,
+      .rtgi_resolved_diffuse_attachment = rtgi_context.resolved_diffuse,
+    };
+    final_attachment = self.apply_rtgi(module, recording, rtgi_apply_context, final_attachment);
+    depth_attachment = rtgi_apply_context.depth_attachment;
+    albedo_attachment = rtgi_apply_context.albedo_attachment;
+    normal_attachment = rtgi_apply_context.normal_attachment;
+    metallic_roughness_occlusion_attachment = rtgi_apply_context.metallic_roughness_occlusion_attachment;
+    ambient_occlusion_attachment = rtgi_apply_context.ambient_occlusion_attachment;
+    rtgi_context.resolved_diffuse = rtgi_apply_context.rtgi_resolved_diffuse_attachment;
   }
 
   // --- SSSR ---
@@ -3786,7 +3788,9 @@ auto RendererInstance::update(this RendererInstance& self, RendererInstanceUpdat
 
   self.probe_volumes.clear();
   self.probe_volume_keys.clear();
-  if (cvar.cvar_ddgi_enable.as_bool()) {
+  const auto is_rtgi_active = cvar.cvar_rtgi_enable.as_bool() &&
+                              self.renderer.render_context->use_ray_tracing_pipeline();
+  if (cvar.cvar_ddgi_enable.as_bool() && !is_rtgi_active) {
     const auto draw_volume_bounds = static_cast<GPU::DebugView>(cvar.cvar_debug_view.get()) ==
                                       GPU::DebugView::DDGIProbes &&
                                     cvar.cvar_enable_debug_renderer.as_bool();

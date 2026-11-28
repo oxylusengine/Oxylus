@@ -781,7 +781,14 @@ struct DDGIApplyContext {
   vir::ValueID ambient_occlusion_attachment = vir::ValueID::Invalid;
   vir::ValueID irradiance_attachment = vir::ValueID::Invalid;
   vir::ValueID distance_attachment = vir::ValueID::Invalid;
+};
 
+struct RTGIApplyContext {
+  vir::ValueID depth_attachment = vir::ValueID::Invalid;
+  vir::ValueID albedo_attachment = vir::ValueID::Invalid;
+  vir::ValueID normal_attachment = vir::ValueID::Invalid;
+  vir::ValueID metallic_roughness_occlusion_attachment = vir::ValueID::Invalid;
+  vir::ValueID ambient_occlusion_attachment = vir::ValueID::Invalid;
   vir::ValueID rtgi_resolved_diffuse_attachment = vir::ValueID::Invalid;
 };
 
@@ -928,17 +935,12 @@ struct RTGIContext {
   vir::ValueID previous_temporal_perceptual_radiance = vir::ValueID::Invalid;
 
   vir::ValueID tlas_buffer = vir::ValueID::Invalid;
-  vir::ValueID probe_volumes_buffer = vir::ValueID::Invalid;
-  vir::ValueID probe_states_buffer = vir::ValueID::Invalid;
-  vir::ValueID probe_requests_buffer = vir::ValueID::Invalid;
   vir::ValueID light_grid_buffer = vir::ValueID::Invalid;
   vir::ValueID pointspot_views_buffer = vir::ValueID::Invalid;
   vir::ValueID sky_view_lut_attachment = vir::ValueID::Invalid;
   vir::ValueID sky_transmittance_lut_attachment = vir::ValueID::Invalid;
   vir::ValueID pointspot_page_table_attachment = vir::ValueID::Invalid;
   vir::ValueID vsm_physical_pages_attachment = vir::ValueID::Invalid;
-  vir::ValueID irradiance_attachment = vir::ValueID::Invalid;
-  vir::ValueID distance_attachment = vir::ValueID::Invalid;
 
   vir::ValueID radiance = vir::ValueID::Invalid;
   vir::ValueID ray_count = vir::ValueID::Invalid;
@@ -1149,6 +1151,7 @@ struct RTGIVariables {
   vir::ValueID trace_push = vir::ValueID::Invalid;
   vir::ValueID trace_groups = vir::ValueID::Invalid;
   vir::ValueID settings = vir::ValueID::Invalid;
+  vir::ValueID apply_push = vir::ValueID::Invalid;
 };
 
 struct PostProcessVariables {
@@ -1613,6 +1616,13 @@ public:
     FrameRecording& recording,
     RTGIContext& context
   ) -> void;
+  auto apply_rtgi(
+    this RendererInstance& self,
+    vir::Module& module,
+    FrameRecording& recording,
+    RTGIApplyContext& context,
+    vir::ValueID dst
+  ) -> vir::ValueID;
 
   auto allocate_fsr3_resources(this RendererInstance& self, glm::uvec2 render_size, glm::uvec2 display_size) -> void;
   auto apply_fsr3(this RendererInstance& self, vir::Module& module, FrameRecording& recording, FSR3Context& context)

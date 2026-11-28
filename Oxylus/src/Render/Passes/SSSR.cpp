@@ -411,9 +411,10 @@ auto RendererInstance::record_sssr(
   const auto& shape = recording.shape;
   const auto render_extent = vir::Extent3D{shape.render_size.x, shape.render_size.y, 1};
   const auto tile_extent = (shape.render_size + 7_u32) / 8_u32;
-  const auto is_ddgi = shape.has_ddgi || shape.has_rtgi;
+  const auto is_rtgi = shape.has_rtgi;
+  const auto is_ddgi = shape.has_ddgi;
   const auto is_sky = static_cast<bool>(shape.scene_flags & GPU::SceneFlags::HasAtmosphere);
-  const auto is_ambient = !is_ddgi && !is_sky;
+  const auto is_ambient = !is_rtgi && !is_ddgi && !is_sky;
   const auto scene_flags = std::to_underlying(shape.scene_flags);
   const auto linear_sampler = render_context.cached_sampler_handle(LinearSamplerClamped);
 
@@ -458,62 +459,49 @@ auto RendererInstance::record_sssr(
     {.extent = render_extent, .format = vir::Format::R8Unorm, .name = "sssr specular occlusion"}
   );
 
-  auto probe_volumes_buffer = context.probe_volumes_buffer;
-  auto probe_states_buffer = context.probe_states_buffer;
-  auto probe_requests_buffer = context.probe_requests_buffer;
-  auto irradiance_attachment = context.irradiance_attachment;
-  auto distance_attachment = context.distance_attachment;
-  auto rtgi_resolved_diffuse = context.rtgi_resolved_diffuse_attachment;
-  auto atmosphere = values.atmosphere;
-  if (!shape.has_rtgi) {
-    rtgi_resolved_diffuse = module.clear(
-      module.transient_image(
-        {.extent = {1, 1, 1}, .format = vir::Format::RGBA16Sfloat, .name = "sssr unused rtgi resolved diffuse"}
-      ),
-      vir::ClearValue::rgba_f32(0.0f, 0.0f, 0.0f, 0.0f)
-    );
-  }
-  if (!is_sky) {
-    atmosphere = module.transient_buffer({
-      .size = sizeof(u32),
-      .usage = TRANSIENT_BUFFER_USAGE,
-      .location = vir::MemoryLocation::GpuOnly,
-      .name = "sssr unused atmosphere",
-    });
-  }
+  using ResourceUse = std::pair<vir::ValueID*, vir::Access>;
 
   {
-    auto pass = module
-                  .begin_compute({
-                    {values.camera, vir::Access::ComputeUniformRead},
-                    {context.depth_attachment, vir::Access::ComputeSampled},
-                    {context.normal_attachment, vir::Access::ComputeSampled},
-                    {context.metallic_roughness_occlusion_attachment, vir::Access::ComputeSampled},
-                    {context.albedo_attachment, vir::Access::ComputeSampled},
-                    {context.ambient_occlusion_attachment, vir::Access::ComputeSampled},
-                    {context.ray_counter_buffer, vir::Access::ComputeRW},
-                    {context.ray_list_buffer, vir::Access::ComputeRW},
-                    {context.tile_list_buffer, vir::Access::ComputeRW},
-                    {context.intersection_radiance, vir::Access::ComputeRW},
-                    {context.confidence, vir::Access::ComputeRW},
-                    {context.roughness, vir::Access::ComputeRW},
-                    {context.previous_variance, vir::Access::ComputeSampled},
-                    {context.normal, vir::Access::ComputeRW},
-                    {context.radiance, vir::Access::ComputeRW},
-                    {context.variance, vir::Access::ComputeRW},
-                    {context.sample_count, vir::Access::ComputeRW},
-                    {context.specular_occlusion, vir::Access::ComputeRW},
-                    {values.exposure, vir::Access::ComputeUniformRead},
-                    {probe_volumes_buffer, vir::Access::ComputeRead},
-                    {probe_states_buffer, vir::Access::ComputeRead},
-                    {irradiance_attachment, vir::Access::ComputeSampled},
-                    {distance_attachment, vir::Access::ComputeSampled},
-                    {context.sky_cubemap_attachment, vir::Access::ComputeSampled},
-                    {probe_requests_buffer, vir::Access::ComputeRW},
-                    {rtgi_resolved_diffuse, vir::Access::ComputeSampled},
-                  })
-                  .with_name("sssr classify");
-    const auto* environment = is_ddgi ? "ddgi" : (is_sky ? "sky" : "ambient");
+    auto uses = ankerl::svector<ResourceUse, 32>{
+      {&values.camera, vir::Access::ComputeUniformRead},
+      {&context.depth_attachment, vir::Access::ComputeSampled},
+      {&context.normal_attachment, vir::Access::ComputeSampled},
+      {&context.metallic_roughness_occlusion_attachment, vir::Access::ComputeSampled},
+      {&context.albedo_attachment, vir::Access::ComputeSampled},
+      {&context.ambient_occlusion_attachment, vir::Access::ComputeSampled},
+      {&context.ray_counter_buffer, vir::Access::ComputeRW},
+      {&context.ray_list_buffer, vir::Access::ComputeRW},
+      {&context.tile_list_buffer, vir::Access::ComputeRW},
+      {&context.intersection_radiance, vir::Access::ComputeRW},
+      {&context.confidence, vir::Access::ComputeRW},
+      {&context.roughness, vir::Access::ComputeRW},
+      {&context.previous_variance, vir::Access::ComputeSampled},
+      {&context.normal, vir::Access::ComputeRW},
+      {&context.radiance, vir::Access::ComputeRW},
+      {&context.variance, vir::Access::ComputeRW},
+      {&context.sample_count, vir::Access::ComputeRW},
+      {&context.specular_occlusion, vir::Access::ComputeRW},
+      {&values.exposure, vir::Access::ComputeUniformRead},
+    };
+    if (is_rtgi) {
+      uses.emplace_back(&context.rtgi_resolved_diffuse_attachment, vir::Access::ComputeSampled);
+    } else if (is_ddgi) {
+      uses.emplace_back(&context.probe_volumes_buffer, vir::Access::ComputeRead);
+      uses.emplace_back(&context.probe_states_buffer, vir::Access::ComputeRead);
+      uses.emplace_back(&context.irradiance_attachment, vir::Access::ComputeSampled);
+      uses.emplace_back(&context.distance_attachment, vir::Access::ComputeSampled);
+      uses.emplace_back(&context.probe_requests_buffer, vir::Access::ComputeRW);
+    } else if (is_sky) {
+      uses.emplace_back(&context.sky_cubemap_attachment, vir::Access::ComputeSampled);
+    }
+
+    auto accesses = ankerl::svector<vir::ResourceAccess, 32>{};
+    for (const auto& [resource, access] : uses) {
+      accesses.push_back({*resource, access});
+    }
+
+    module.begin_compute(std::span<const vir::ResourceAccess>(accesses)).with_name("sssr classify");
+    const auto* environment = is_rtgi ? "rtgi" : (is_ddgi ? "ddgi" : (is_sky ? "sky" : "ambient"));
     module.bind_compute_pipeline(render_context.pipeline(stack.format("sssr_classify_{}", environment)));
     if (is_ambient) {
       module.specialize_constant(0, scene_flags);
@@ -538,47 +526,24 @@ auto RendererInstance::record_sssr(
       .bind_image(0, 16, context.sample_count)
       .bind_image(0, 17, context.specular_occlusion)
       .bind_buffer(0, 18, values.exposure);
-    if (is_ddgi) {
+    if (is_rtgi) {
+      module.bind_image(0, 27, context.rtgi_resolved_diffuse_attachment);
+    } else if (is_ddgi) {
       module.bind_sampler(0, 20, linear_sampler)
-        .bind_buffer(0, 21, probe_volumes_buffer)
-        .bind_buffer(0, 22, probe_states_buffer)
-        .bind_image(0, 23, irradiance_attachment)
-        .bind_image(0, 24, distance_attachment)
-        .bind_buffer(0, 26, probe_requests_buffer)
-        .bind_image(0, 27, rtgi_resolved_diffuse);
+        .bind_buffer(0, 21, context.probe_volumes_buffer)
+        .bind_buffer(0, 22, context.probe_states_buffer)
+        .bind_image(0, 23, context.irradiance_attachment)
+        .bind_image(0, 24, context.distance_attachment)
+        .bind_buffer(0, 26, context.probe_requests_buffer);
     } else if (is_sky) {
       module.bind_sampler(0, 20, linear_sampler).bind_image(0, 21, context.sky_cubemap_attachment);
     }
 
     module.push_constants_from(variables.settings).dispatch(tile_extent.x, tile_extent.y, 1);
-    std::tie(
-      values.camera,
-      context.depth_attachment,
-      context.normal_attachment,
-      context.metallic_roughness_occlusion_attachment,
-      context.albedo_attachment,
-      context.ambient_occlusion_attachment,
-      context.ray_counter_buffer,
-      context.ray_list_buffer,
-      context.tile_list_buffer,
-      context.intersection_radiance,
-      context.confidence,
-      context.roughness,
-      context.previous_variance,
-      context.normal,
-      context.radiance,
-      context.variance,
-      context.sample_count,
-      context.specular_occlusion,
-      values.exposure,
-      probe_volumes_buffer,
-      probe_states_buffer,
-      irradiance_attachment,
-      distance_attachment,
-      context.sky_cubemap_attachment,
-      probe_requests_buffer,
-      rtgi_resolved_diffuse
-    ) = std::tuple_cat(pass.end_compute());
+    const auto outputs = module.end_compute_values();
+    for (usize i = 0; i < uses.size(); i++) {
+      *uses[i].first = outputs[i];
+    }
   }
 
   std::tie(context.ray_counter_buffer, context.indirect_args_buffer) = std::tuple_cat( //
@@ -595,33 +560,45 @@ auto RendererInstance::record_sssr(
   );
 
   {
-    auto pass = //
-      module
-        .begin_compute({
-          {values.camera, vir::Access::ComputeUniformRead},
-          {context.final_attachment, vir::Access::ComputeSampled},
-          {context.depth_hierarchy, vir::Access::ComputeSampled},
-          {context.normal_attachment, vir::Access::ComputeSampled},
-          {context.roughness, vir::Access::ComputeSampled},
-          {context.blue_noise, vir::Access::ComputeSampled},
-          {context.ray_list_buffer, vir::Access::ComputeRead},
-          {context.ray_counter_buffer, vir::Access::ComputeRead},
-          {context.intersection_radiance, vir::Access::ComputeRW},
-          {context.confidence, vir::Access::ComputeRW},
-          {context.specular_occlusion, vir::Access::ComputeSampled},
-          {context.indirect_args_buffer, vir::Access::IndirectRead},
-          {values.exposure, vir::Access::ComputeUniformRead},
-          {probe_volumes_buffer, vir::Access::ComputeRead},
-          {probe_states_buffer, vir::Access::ComputeRead},
-          {irradiance_attachment, vir::Access::ComputeSampled},
-          {distance_attachment, vir::Access::ComputeSampled},
-          {atmosphere, vir::Access::ComputeRead},
-          {context.sky_view_lut_attachment, vir::Access::ComputeSampled},
-          {probe_requests_buffer, vir::Access::ComputeRW},
-          {rtgi_resolved_diffuse, vir::Access::ComputeSampled},
-        })
-        .with_name("sssr intersect");
-    const auto* environment = is_ddgi ? (is_sky ? "ddgi_sky" : "ddgi") : (is_sky ? "sky" : "ambient");
+    auto uses = ankerl::svector<ResourceUse, 32>{
+      {&values.camera, vir::Access::ComputeUniformRead},
+      {&context.final_attachment, vir::Access::ComputeSampled},
+      {&context.depth_hierarchy, vir::Access::ComputeSampled},
+      {&context.normal_attachment, vir::Access::ComputeSampled},
+      {&context.roughness, vir::Access::ComputeSampled},
+      {&context.blue_noise, vir::Access::ComputeSampled},
+      {&context.ray_list_buffer, vir::Access::ComputeRead},
+      {&context.ray_counter_buffer, vir::Access::ComputeRead},
+      {&context.intersection_radiance, vir::Access::ComputeRW},
+      {&context.confidence, vir::Access::ComputeRW},
+      {&context.specular_occlusion, vir::Access::ComputeSampled},
+      {&context.indirect_args_buffer, vir::Access::IndirectRead},
+      {&values.exposure, vir::Access::ComputeUniformRead},
+    };
+    if (is_rtgi) {
+      uses.emplace_back(&context.rtgi_resolved_diffuse_attachment, vir::Access::ComputeSampled);
+    } else if (is_ddgi) {
+      uses.emplace_back(&context.probe_volumes_buffer, vir::Access::ComputeRead);
+      uses.emplace_back(&context.probe_states_buffer, vir::Access::ComputeRead);
+      uses.emplace_back(&context.irradiance_attachment, vir::Access::ComputeSampled);
+      uses.emplace_back(&context.distance_attachment, vir::Access::ComputeSampled);
+      uses.emplace_back(&context.probe_requests_buffer, vir::Access::ComputeRW);
+    }
+
+    if (is_sky) {
+      uses.emplace_back(&values.atmosphere, vir::Access::ComputeRead);
+      uses.emplace_back(&context.sky_view_lut_attachment, vir::Access::ComputeSampled);
+    }
+
+    auto accesses = ankerl::svector<vir::ResourceAccess, 32>{};
+    for (const auto& [resource, access] : uses) {
+      accesses.push_back({*resource, access});
+    }
+
+    module.begin_compute(std::span<const vir::ResourceAccess>(accesses)).with_name("sssr intersect");
+    const auto* environment = is_rtgi   ? (is_sky ? "rtgi_sky" : "rtgi")
+                              : is_ddgi ? (is_sky ? "ddgi_sky" : "ddgi")
+                                        : (is_sky ? "sky" : "ambient");
     module.bind_compute_pipeline(render_context.pipeline(stack.format("sssr_intersect_{}", environment)));
     if (is_ambient) {
       module.specialize_constant(0, scene_flags);
@@ -644,61 +621,29 @@ auto RendererInstance::record_sssr(
       module.bind_sampler(0, 20, linear_sampler);
     }
 
-    if (is_ddgi) {
-      module.bind_buffer(0, 21, probe_volumes_buffer)
-        .bind_buffer(0, 22, probe_states_buffer)
-        .bind_image(0, 23, irradiance_attachment)
-        .bind_image(0, 24, distance_attachment)
-        .bind_buffer(0, 26, probe_requests_buffer)
-        .bind_image(0, 27, rtgi_resolved_diffuse);
+    if (is_rtgi) {
+      module.bind_image(0, 27, context.rtgi_resolved_diffuse_attachment);
+    } else if (is_ddgi) {
+      module.bind_buffer(0, 21, context.probe_volumes_buffer)
+        .bind_buffer(0, 22, context.probe_states_buffer)
+        .bind_image(0, 23, context.irradiance_attachment)
+        .bind_image(0, 24, context.distance_attachment)
+        .bind_buffer(0, 26, context.probe_requests_buffer);
     }
 
     if (is_sky) {
       module.bind_image(0, 25, context.sky_view_lut_attachment)
-        .push_constant_address(0, atmosphere)
+        .push_constant_address(0, values.atmosphere)
         .push_constants_from_at(8, variables.settings);
     } else {
       module.push_constants_from(variables.settings);
     }
 
     module.dispatch_indirect(context.indirect_args_buffer);
-    std::tie(
-      values.camera,
-      context.final_attachment,
-      context.depth_hierarchy,
-      context.normal_attachment,
-      context.roughness,
-      context.blue_noise,
-      context.ray_list_buffer,
-      context.ray_counter_buffer,
-      context.intersection_radiance,
-      context.confidence,
-      context.specular_occlusion,
-      context.indirect_args_buffer,
-      values.exposure,
-      probe_volumes_buffer,
-      probe_states_buffer,
-      irradiance_attachment,
-      distance_attachment,
-      atmosphere,
-      context.sky_view_lut_attachment,
-      probe_requests_buffer,
-      rtgi_resolved_diffuse
-    ) = std::tuple_cat(pass.end_compute());
-  }
-
-  if (shape.has_rtgi) {
-    context.rtgi_resolved_diffuse_attachment = rtgi_resolved_diffuse;
-  }
-
-  context.probe_volumes_buffer = probe_volumes_buffer;
-  context.probe_states_buffer = probe_states_buffer;
-  context.probe_requests_buffer = probe_requests_buffer;
-  context.irradiance_attachment = irradiance_attachment;
-  context.distance_attachment = distance_attachment;
-
-  if (is_sky) {
-    values.atmosphere = atmosphere;
+    const auto outputs = module.end_compute_values();
+    for (usize i = 0; i < uses.size(); i++) {
+      *uses[i].first = outputs[i];
+    }
   }
 
   const auto tile_dispatch_offset = 12_u64;

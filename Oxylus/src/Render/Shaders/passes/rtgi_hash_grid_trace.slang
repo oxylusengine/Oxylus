@@ -4,7 +4,6 @@ import scene;
 import hit;
 import pbr;
 import sky;
-import ddgi;
 import rmvsm;
 import rtgi_common;
 
@@ -15,6 +14,7 @@ import rtgi_common;
 [[vk::binding(20, 0)]] RWStructuredBuffer<RTGIHashGridTraceResult> trace_results;
 
 static const f32 RTGI_HASH_GRID_TRACE_T_MIN_RATIO = 0.25;
+static const f32 RTGI_HASH_GRID_TRACE_MIN_PUSH_OFF = 0.25;
 static const u32 RTGI_HASH_GRID_TRACE_HIT_SALT = 0x7F4A7C15u;
 
 [[shader("raygeneration")]]
@@ -34,7 +34,7 @@ func rgs_main() -> void {
     let pixel_width_per_distance = 2.0 / max(abs(camera.projection[1][1]) * f32(half_height), 1.0e-6);
     let push_off = max(
         distance(sample_position, camera.position.xyz) * pixel_width_per_distance,
-        constants.normal_bias
+        RTGI_HASH_GRID_TRACE_MIN_PUSH_OFF
     );
 
     let cell_seed = rtgi_hash_grid_seed(cell, constants.frame_index);
@@ -64,7 +64,6 @@ func rgs_main() -> void {
     } else {
         radiance = shade_ray_hit(
             payload,
-            ray.Origin,
             direction,
             false,
             com::lowbias32(cell_seed ^ RTGI_HASH_GRID_TRACE_HIT_SALT)

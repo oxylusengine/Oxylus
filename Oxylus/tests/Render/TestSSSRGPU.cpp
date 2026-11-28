@@ -400,7 +400,7 @@ static auto encode_oct(glm::vec3 v) -> glm::vec2 {
 using RoughnessOverride = std::function<f32(u32 x, u32 y, f32 scene_roughness)>;
 using LitFunction = std::function<glm::vec3(const SceneHit& hit)>;
 
-enum class TestEnvironment { Ambient, Sky, DDGI, DDGISky };
+enum class TestEnvironment { Ambient, Sky, DDGI, DDGISky, RTGI, RTGISky };
 
 constexpr static auto SKY_VIEW_COLOR = glm::vec3(0.2f, 0.4f, 0.9f);
 constexpr static auto SKY_CUBEMAP_COLOR = glm::vec3(0.1f, 0.7f, 0.3f);
@@ -657,14 +657,16 @@ auto SSSRSession::step(this SSSRSession& self, const CaseConfig& config) -> Case
   CaseAllocations allocations(render);
   auto module = vir::Module{};
   auto prepared = PreparedFrame{};
-  const auto is_sky = config.environment == TestEnvironment::Sky || config.environment == TestEnvironment::DDGISky;
+  const auto is_sky = config.environment == TestEnvironment::Sky || config.environment == TestEnvironment::DDGISky ||
+                      config.environment == TestEnvironment::RTGISky;
   const auto is_ddgi = config.environment == TestEnvironment::DDGI || config.environment == TestEnvironment::DDGISky;
+  const auto is_rtgi = config.environment == TestEnvironment::RTGI || config.environment == TestEnvironment::RTGISky;
   const auto shape = FrameShape{
     .render_size = {TEST_SIZE, TEST_SIZE},
     .scene_flags = is_sky ? GPU::SceneFlags::HasAtmosphere : GPU::SceneFlags::None,
     .has_ddgi = is_ddgi,
     .has_sssr = true,
-    .has_rtgi = config.is_rtgi_resolved,
+    .has_rtgi = is_rtgi,
   };
   auto recording = FrameRecording{.shape = shape, .prepared = prepared};
 
@@ -805,34 +807,20 @@ auto SSSRSession::step(this SSSRSession& self, const CaseConfig& config) -> Case
     context.probe_requests_buffer = module.import_buffer(*requests, vir::Access::HostWrite);
     context.irradiance_attachment = *irradiance;
     context.distance_attachment = *distance;
-  } else {
-    // the renderer hands sssr shared stand-ins when the scene has no probe volumes
-    const auto stand_in_buffer = [&](std::string_view name) {
-      return module.transient_buffer({
-        .size = sizeof(u32),
-        .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-        .location = vir::MemoryLocation::GpuOnly,
-        .name = std::string(name),
-      });
-    };
-    context.probe_volumes_buffer = stand_in_buffer("unused probe volumes");
-    context.probe_states_buffer = stand_in_buffer("unused probe states");
-    context.probe_requests_buffer = stand_in_buffer("unused probe requests");
-    context.irradiance_attachment = module.transient_image(
-      {.extent = {1, 1, 1}, .format = vir::Format::RGBA16Sfloat, .name = "unused ddgi irradiance"}
-    );
-    context.distance_attachment = module.transient_image(
-      {.extent = {1, 1, 1}, .format = vir::Format::RG16Sfloat, .name = "unused ddgi distance"}
-    );
   }
 
-  if (config.is_rtgi_resolved) {
+  if (is_rtgi) {
     const auto resolved_color = RTGI_RESOLVED_COLOR * config.radiance_scale;
     context.rtgi_resolved_diffuse_attachment = module.clear(
       module.transient_image(
         {.extent = {TEST_SIZE, TEST_SIZE, 1}, .format = vir::Format::RGBA16Sfloat, .name = "rtgi resolved diffuse"}
       ),
-      vir::ClearValue::rgba_f32(resolved_color.r, resolved_color.g, resolved_color.b, 1.0f)
+      vir::ClearValue::rgba_f32(
+        resolved_color.r,
+        resolved_color.g,
+        resolved_color.b,
+        config.is_rtgi_resolved ? 1.0f : 0.0f
+      )
     );
   }
 
@@ -1186,11 +1174,14 @@ TEST_F(SSSRGPU, EveryProgramIsInThePack) {
   for (const auto* name :
        {"sssr_blue_noise",
         "sssr_classify_ddgi",
+        "sssr_classify_rtgi",
         "sssr_classify_sky",
         "sssr_classify_ambient",
         "sssr_indirect_args",
         "sssr_intersect_ddgi",
         "sssr_intersect_ddgi_sky",
+        "sssr_intersect_rtgi",
+        "sssr_intersect_rtgi_sky",
         "sssr_intersect_sky",
         "sssr_intersect_ambient",
         "sssr_reproject",
@@ -1215,11 +1206,32 @@ TEST_F(SSSRGPU, EachEnvironmentVariantFallsBackToItsOwnEnvironment) {
     Variant{"ddgi", TestEnvironment::DDGI, false, DDGI_AMBIENT_COLOR, {DDGI_AMBIENT_COLOR, DDGI_AMBIENT_COLOR}},
     Variant{"ddgi and sky", TestEnvironment::DDGISky, false, DDGI_AMBIENT_COLOR, {SKY_VIEW_COLOR, DDGI_AMBIENT_COLOR}},
     Variant{
-      "ddgi and rtgi",
-      TestEnvironment::DDGI,
+      "rtgi resolved",
+      TestEnvironment::RTGI,
       true,
       RTGI_RESOLVED_COLOR,
       {RTGI_RESOLVED_COLOR, RTGI_RESOLVED_COLOR}
+    },
+    Variant{
+      "rtgi unresolved",
+      TestEnvironment::RTGI,
+      false,
+      DDGI_AMBIENT_COLOR,
+      {DDGI_AMBIENT_COLOR, DDGI_AMBIENT_COLOR}
+    },
+    Variant{
+      "rtgi resolved and sky",
+      TestEnvironment::RTGISky,
+      true,
+      RTGI_RESOLVED_COLOR,
+      {SKY_VIEW_COLOR, RTGI_RESOLVED_COLOR}
+    },
+    Variant{
+      "rtgi unresolved and sky",
+      TestEnvironment::RTGISky,
+      false,
+      DDGI_AMBIENT_COLOR,
+      {SKY_VIEW_COLOR, DDGI_AMBIENT_COLOR}
     },
   };
   const auto scene = mirror_scene();

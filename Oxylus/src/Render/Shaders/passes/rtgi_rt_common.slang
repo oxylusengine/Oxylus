@@ -4,7 +4,6 @@
 [[vk::constant_id(0)]] const u32 scene_flags = 0;
 
 [[vk::binding(0, 0)]] RaytracingAccelerationStructure scene_tlas;
-[[vk::binding(1, 0)]] StructuredBuffer<ProbeVolume> probe_volumes;
 [[vk::binding(2, 0)]] StructuredBuffer<MeshInstance> mesh_instances;
 [[vk::binding(3, 0)]] StructuredBuffer<Mesh> meshes;
 [[vk::binding(4, 0)]] StructuredBuffer<TransformWorld> transforms;
@@ -13,15 +12,11 @@
 [[vk::binding(7, 0)]] Texture2D<f32x4> sky_view_lut;
 [[vk::binding(8, 0)]] Texture2D<f32x4> sky_transmittance_lut;
 [[vk::binding(9, 0)]] Sampler linear_clamp_sampler;
-[[vk::binding(10, 0)]] Texture2D<f32x4> irradiance_atlas;
-[[vk::binding(11, 0)]] Texture2D<f32x2> distance_atlas;
-[[vk::binding(12, 0)]] StructuredBuffer<ProbeState> probe_states;
 [[vk::binding(13, 0)]] Texture2DArray<u32> pointspot_page_table;
 [[vk::binding(14, 0)]] Texture2D<f32> vsm_physical_pages;
 [[vk::binding(15, 0)]] ConstantBuffer<Camera> camera;
 [[vk::binding(16, 0)]] Texture2D<f32> half_res_depth;
 [[vk::binding(17, 0)]] Texture2D<u32> half_res_face_normal;
-[[vk::binding(23, 0)]] RWStructuredBuffer<u32> probe_requests;
 [[vk::binding(24, 0)]] RWStructuredBuffer<RTGIHashGridCell> hash_grid_cells;
 [[vk::binding(25, 0)]] RWStructuredBuffer<u32> hash_grid_keys;
 
@@ -33,20 +28,13 @@ struct TraceConstants {
     Atmosphere *atmosphere;
     LightGridCell *light_grid;
     VSMPointSpotView *pointspot_views;
-    u32 volume_count;
     u32 light_count;
-    u32 bounce_valid;
-    u32 radiance_atlas_y_offset;
-    u32 distance_culling_enabled;
     u32 frame_index;
     u32 ray_list_limit;
     u32 flags;
     f32 max_distance;
     f32 shadow_ray_offset;
-    f32 normal_bias;
-    f32 view_bias;
     f32 sun_intensity;
-    f32 ao_range;
     f32 guide_concentration;
     f32x3 sun_direction;
     f32x3 ambient_color;
@@ -91,13 +79,7 @@ func trace_occluded(f32x3 origin, f32x3 direction, f32 t_min, f32 t_max) -> bool
 
 #include <rt_lighting.slang>
 
-func rtgi_bounce_scale(f32 t) -> f32 {
-    let relative_t = min(constants.ao_range, t) / max(constants.ao_range, 1.0e-6);
-    return select(constants.ao_range <= 0.0, 1.0, relative_t * relative_t);
-}
-
-func shade_ray_hit(in RTGIPayload payload, f32x3 origin, f32x3 direction, bool is_touching, u32 seed) -> f32x3 {
-    let t = payload.t;
+func shade_ray_hit(in RTGIPayload payload, f32x3 direction, bool is_touching, u32 seed) -> f32x3 {
     let is_front_face = payload.is_front_face != 0u;
     let geometry = SceneGeometry(mesh_instances, meshes, transforms, materials);
 
@@ -106,44 +88,6 @@ func shade_ray_hit(in RTGIPayload payload, f32x3 origin, f32x3 direction, bool i
         if (!is_two_sided) {
             return f32x3(0.0);
         }
-    }
-
-    let is_coarse = constants.distance_culling_enabled != 0 &&
-                    constants.bounce_valid != 0 &&
-                    t >= probe_volumes[0].max_probe_distance;
-    if (is_coarse) {
-        let triangle = resolve_ray_triangle(geometry, payload.instance_id, payload.primitive_index);
-        if (!triangle.valid) {
-            return f32x3(0.0);
-        }
-
-        let face_normal = select(is_front_face, 1.0, -1.0) * triangle.face_normal();
-
-        ProbeSampleParams params;
-        params.world_position = origin + direction * t;
-        params.normal = face_normal;
-        params.geometric_normal = face_normal;
-        params.view_direction = -direction;
-        params.view_distance = t;
-        params.specular_direction = face_normal;
-        params.want_specular = false;
-        params.normal_bias = constants.normal_bias;
-        params.view_bias = constants.view_bias;
-
-        let sample = sample_ddgi_radiance(
-            probe_volumes,
-            probe_states,
-            constants.volume_count,
-            irradiance_atlas,
-            distance_atlas,
-            linear_clamp_sampler,
-            constants.radiance_atlas_y_offset,
-            params,
-            probe_requests,
-            PROBE_REQUEST_INDIRECT
-        );
-
-        return sample.radiance * sample.coverage * rtgi_bounce_scale(t);
     }
 
     let hit = resolve_ray_hit(
@@ -193,8 +137,7 @@ func shade_ray_hit(in RTGIPayload payload, f32x3 origin, f32x3 direction, bool i
         }
     }
 
-    var is_bounce_resolved = false;
-    var resolved_bounce = f32x3(0.0);
+    var bounce_irradiance = f32x3(0.0);
     if ((constants.flags & RTGI_TRACE_FLAG_HASH_GRID_BOUNCE) != 0u) {
         let sample = rtgi_hash_grid_lookup_jittered(
             hash_grid_keys,
@@ -207,31 +150,23 @@ func shade_ray_hit(in RTGIPayload payload, f32x3 origin, f32x3 direction, bool i
             1u,
             own_cell
         );
-        is_bounce_resolved = sample.cell != RTGI_HASH_GRID_INVALID_CELL;
-        resolved_bounce = clamp(
+        let is_bounce_resolved = sample.cell != RTGI_HASH_GRID_INVALID_CELL;
+        let resolved_bounce = clamp(
             com::sanitize(rtgi_sh_resolve_diffuse(sample.sh_y, sample.co_cg, hit.surface.normal) / RTGI_RADIANCE_SCALE),
             f32x3(0.0),
             f32x3(com::HALF_MAX)
         );
+        bounce_irradiance = select(is_bounce_resolved, resolved_bounce, f32x3(0.0));
     }
 
     return shade_hit(
         hit,
-        constants.volume_count,
-        -direction,
-        t,
         constants.sun_direction,
         constants.sun_intensity,
         constants.shadow_ray_offset,
-        constants.normal_bias,
-        constants.view_bias,
         constants.light_count,
-        constants.bounce_valid,
-        is_bounce_resolved,
-        resolved_bounce,
-        constants.atmosphere,
-        PROBE_REQUEST_INDIRECT,
-        rtgi_bounce_scale(t)
+        bounce_irradiance,
+        constants.atmosphere
     );
 }
 

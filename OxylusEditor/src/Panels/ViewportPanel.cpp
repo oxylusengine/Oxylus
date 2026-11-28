@@ -399,17 +399,20 @@ struct ViewportPanel::SettingsUI {
       return;
 
     ImGui::TreePush(desc.name);
-    if (desc.unsupported) {
+    if (desc.locked_reason) {
       ImGui::PushTextWrapPos(0.0f);
       ImGui::TextDisabled("%s", desc.locked_reason);
       ImGui::PopTextWrapPos();
-    } else if (UI::begin_properties(UI::default_properties_flags, true, WIDGET_WIDTH)) {
+    }
+
+    if (!desc.unsupported && UI::begin_properties(UI::default_properties_flags, true, WIDGET_WIDTH)) {
       self.pass = Pass::Draw;
       ImGui::BeginDisabled(desc.locked_reason || (desc.toggle && !desc.toggle->as_bool()));
       body();
       ImGui::EndDisabled();
       UI::end_properties();
     }
+
     ImGui::TreePop();
   }
 };
@@ -1134,6 +1137,11 @@ auto ViewportPanel::draw_render_settings(this ViewportPanel& self, SettingsUI& u
   if (!ddgi_reason && !render_context.use_ray_tracing_pipeline())
     ddgi_reason = "This device does not support ray tracing pipelines";
 
+  const auto is_ddgi_supported = ddgi_reason == nullptr;
+  const auto is_rtgi_active = render_context.use_ray_tracing_pipeline() && cvar_sys.cvar_rtgi_enable.as_bool();
+  if (is_ddgi_supported && is_rtgi_active)
+    ddgi_reason = "DDGI is off while RTGI is on, RTGI replaces it";
+
   ui.section(
     {.name = "Debug",
      .toggle = &cvar_sys.cvar_enable_debug_renderer,
@@ -1436,8 +1444,13 @@ auto ViewportPanel::draw_render_settings(this ViewportPanel& self, SettingsUI& u
       ui.checkbox("Pre Blur", cvar_sys.cvar_rtgi_pre_blur);
       ui.drag("Pre Blur Iterations", cvar_sys.cvar_rtgi_pre_blur_iterations, 1, 4);
       ui.drag("Pre Blur Width", cvar_sys.cvar_rtgi_pre_blur_width, 1.0f, 64.0f);
-      ui.drag("Bounce Range", cvar_sys.cvar_rtgi_bounce_range, 0.0f, 16.0f);
-      ui.checkbox("DDGI Bounce", cvar_sys.cvar_rtgi_ddgi_bounce);
+      ui.drag(
+        "Shadow Bias",
+        cvar_sys.cvar_rtgi_shadow_ray_offset,
+        0.0f,
+        1.0f,
+        "Offsets a ray hit for ray-traced and virtual-shadow-map visibility tests, in world units"
+      );
       ui.checkbox("Pioneer Guiding", cvar_sys.cvar_rtgi_pioneer_guiding);
       ui.drag("Guide Concentration", cvar_sys.cvar_rtgi_guide_concentration, 0.0f, 0.99f);
       ui.checkbox(
@@ -1494,10 +1507,10 @@ auto ViewportPanel::draw_render_settings(this ViewportPanel& self, SettingsUI& u
       ui.checkbox(
         "Hash Grid Bounce",
         cvar_sys.cvar_rtgi_hash_grid_bounce,
-        "RTGI ray hits read the cell at the hit for their indirect bounce instead of the DDGI probes, so RTGI bounces "
-        "light without probe volumes. A cell that the screen does not see is filled by the cell trace, which shoots "
-        "one ray per frame from it, so bounces build up over frames. A new cell needs a frame or two to fill, and "
-        "surfaces only reachable through two or more bounces fall back to DDGI. Needs Hash Grid"
+        "RTGI ray hits read the cell at the hit for their indirect bounce. A cell that the screen does not see is "
+        "filled by the cell trace, which shoots one ray per frame from it, so bounces build up over frames. A new cell "
+        "needs a frame or two to fill, and a hit with no cell gets no bounce. Without it RTGI is single bounce. Needs "
+        "Hash Grid"
       );
     }
   );
@@ -1538,7 +1551,7 @@ auto ViewportPanel::draw_render_settings(this ViewportPanel& self, SettingsUI& u
      .toggle = &cvar_sys.cvar_ddgi_enable,
      .toggle_tooltip = "Light probe volumes gather indirect diffuse by tracing the scene TLAS",
      .locked_reason = ddgi_reason,
-     .unsupported = ddgi_reason != nullptr},
+     .unsupported = !is_ddgi_supported},
     [&] {
       ui.drag(
         "Rays Per Probe",

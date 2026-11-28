@@ -1,5 +1,5 @@
-// includer provides imports common, gpu, scene, hit, pbr, sky, ddgi, rmvsm
-// globals scene_tlas, lights, sky_view_lut, sky_transmittance_lut, linear_clamp_sampler, pointspot_page_table, vsm_physical_pages, probe_volumes, probe_states, probe_requests, irradiance_atlas, distance_atlas
+// includer provides imports common, gpu, scene, hit, pbr, sky, rmvsm
+// globals scene_tlas, lights, sky_view_lut, sky_transmittance_lut, linear_clamp_sampler, pointspot_page_table, vsm_physical_pages
 // spec constant scene_flags, constants with pointspot_views, light_grid, light_grid_origin, and trace_occluded
 
 func sun_illuminance(Atmosphere *atmosphere, f32x3 world_position, f32x3 sun_direction, f32 sun_intensity) -> f32x3 {
@@ -124,21 +124,12 @@ func punctual_diffuse(
 
 func shade_hit(
     in RayHit hit,
-    u32 volume_count,
-    f32x3 view_direction,
-    f32 view_distance,
     f32x3 sun_direction,
     f32 sun_intensity,
     f32 shadow_ray_offset,
-    f32 normal_bias,
-    f32 view_bias,
     u32 light_count,
-    u32 bounce_valid,
-    bool is_bounce_resolved,
-    f32x3 resolved_bounce,
-    Atmosphere *atmosphere,
-    u32 request_mode,
-    f32 bounce_scale = 1.0
+    f32x3 bounce_irradiance,
+    Atmosphere *atmosphere
 ) -> f32x3 {
     let N = hit.surface.normal;
     let diffuse_albedo = hit.surface.albedo.rgb * (1.0 - hit.surface.metallic);
@@ -179,33 +170,7 @@ func shade_hit(
         }
     }
 
-    radiance += diffuse_albedo * resolved_bounce * f32(is_bounce_resolved);
-
-    if (and(bounce_valid != 0, !is_bounce_resolved)) {
-        ProbeSampleParams params;
-        params.world_position = hit.position;
-        params.normal = N;
-        params.geometric_normal = hit.face_normal;
-        params.view_direction = view_direction;
-        params.view_distance = view_distance;
-        params.specular_direction = N;
-        params.want_specular = false;
-        params.normal_bias = normal_bias;
-        params.view_bias = view_bias;
-
-        let bounce = sample_ddgi_irradiance(
-            probe_volumes,
-            probe_states,
-            volume_count,
-            irradiance_atlas,
-            distance_atlas,
-            linear_clamp_sampler,
-            params,
-            probe_requests,
-            request_mode
-        );
-        radiance += diffuse_albedo * bounce.irradiance * bounce.coverage * bounce_scale;
-    }
+    radiance += diffuse_albedo * bounce_irradiance;
 
     return radiance;
 }

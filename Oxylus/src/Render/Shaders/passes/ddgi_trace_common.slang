@@ -99,21 +99,40 @@ func shade_probe_hit(
         return;
     }
 
+    var bounce_irradiance = f32x3(0.0);
+    if (constants.bounce_valid != 0) {
+        ProbeSampleParams params;
+        params.world_position = hit.position;
+        params.normal = hit.surface.normal;
+        params.geometric_normal = hit.face_normal;
+        params.view_direction = -direction;
+        params.view_distance = hit_distance;
+        params.specular_direction = hit.surface.normal;
+        params.want_specular = false;
+        params.normal_bias = constants.normal_bias;
+        params.view_bias = constants.view_bias;
+
+        let bounce = sample_ddgi_irradiance(
+            probe_volumes,
+            probe_states,
+            constants.volume_count,
+            irradiance_atlas,
+            distance_atlas,
+            linear_clamp_sampler,
+            params,
+            probe_requests,
+            request_mode
+        );
+        bounce_irradiance = bounce.irradiance * bounce.coverage;
+    }
+
     payload.radiance = shade_hit(
         hit,
-        constants.volume_count,
-        -direction,
-        hit_distance,
         constants.sun_direction,
         constants.sun_intensity,
         constants.shadow_ray_offset,
-        constants.normal_bias,
-        constants.view_bias,
         constants.light_count,
-        constants.bounce_valid,
-        false,
-        f32x3(0.0),
-        constants.atmosphere,
-        request_mode
+        bounce_irradiance,
+        constants.atmosphere
     );
 }

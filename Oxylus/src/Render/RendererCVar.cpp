@@ -134,14 +134,8 @@ auto RendererCVar::init(this RendererCVar& self) -> void {
     .init(self.system, "rr.rtgi_pre_blur_iterations", "rtgi pre blur iterations, 1 to 4", 1);
   self.cvar_rtgi_pre_blur_width
     .init(self.system, "rr.rtgi_pre_blur_width", "rtgi pre blur radius in half res pixels", 20.0f);
-  self.cvar_rtgi_bounce_range.init(
-    self.system,
-    "rr.rtgi_bounce_range",
-    "hit distance below which the ddgi bounce at an rtgi hit fades out, 0 disables the fade",
-    1.0f
-  );
-  self.cvar_rtgi_ddgi_bounce
-    .init(self.system, "rr.rtgi_ddgi_bounce", "rtgi hits sample DDGI for their indirect bounce", 1);
+  self.cvar_rtgi_shadow_ray_offset
+    .init(self.system, "rr.rtgi_shadow_ray_offset", "surface bias used for RTGI hit shadow visibility", 0.05f);
   self.cvar_rtgi_pioneer_guiding.init(
     self.system,
     "rr.rtgi_pioneer_guiding",
@@ -365,8 +359,7 @@ auto RendererCVar::to_json(this const RendererCVar& self, JsonWriter& writer) ->
   writer["pre_blur"] = self.cvar_rtgi_pre_blur.as_bool();
   writer["pre_blur_iterations"] = self.cvar_rtgi_pre_blur_iterations.get();
   writer["pre_blur_width"] = self.cvar_rtgi_pre_blur_width.get();
-  writer["bounce_range"] = self.cvar_rtgi_bounce_range.get();
-  writer["ddgi_bounce"] = self.cvar_rtgi_ddgi_bounce.as_bool();
+  writer["shadow_ray_offset"] = self.cvar_rtgi_shadow_ray_offset.get();
   writer["pioneer_guiding"] = self.cvar_rtgi_pioneer_guiding.as_bool();
   writer["guide_concentration"] = self.cvar_rtgi_guide_concentration.get();
   writer["hash_grid"] = self.cvar_rtgi_hash_grid.as_bool();
@@ -556,11 +549,8 @@ auto RendererCVar::from_json(this const RendererCVar& self, simdjson::ondemand::
     if (auto width = rtgi_obj["pre_blur_width"]; !width.error()) {
       self.cvar_rtgi_pre_blur_width.set(static_cast<f32>(width.get_double()));
     }
-    if (auto range = rtgi_obj["bounce_range"]; !range.error()) {
-      self.cvar_rtgi_bounce_range.set(static_cast<f32>(range.get_double()));
-    }
-    if (auto bounce = rtgi_obj["ddgi_bounce"]; !bounce.error()) {
-      self.cvar_rtgi_ddgi_bounce.set(bounce.get_bool());
+    if (auto offset = rtgi_obj["shadow_ray_offset"]; !offset.error()) {
+      self.cvar_rtgi_shadow_ray_offset.set(static_cast<f32>(offset.get_double()));
     }
     if (auto guiding = rtgi_obj["pioneer_guiding"]; !guiding.error()) {
       self.cvar_rtgi_pioneer_guiding.set(guiding.get_bool());
