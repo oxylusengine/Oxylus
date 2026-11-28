@@ -13,6 +13,8 @@
 
 namespace ox {
 constexpr auto START_SCENE = "Scenes/Main.oxscene";
+// `--ui-showcase` starts here instead, a page for trying everything the engine's RmlUi does
+constexpr auto UI_SHOWCASE_SCENE = "Scenes/UiShowcase.oxscene";
 constexpr auto SMOKE_TEST_FRAMES = 120;
 
 // the whole game: open the cooked start scene, then run and draw it every frame
@@ -23,6 +25,7 @@ struct SmokeGame {
 
   // `--smoke-test` stops after a fixed number of frames and fails unless the C# scripts ran each one
   bool is_smoke_test = false;
+  bool is_ui_showcase = false;
   i32 frame = 0;
   std::unique_ptr<Scene> scene = nullptr;
   // what a script asked to load with Scene.Load, swapped in before the next frame runs
@@ -32,7 +35,9 @@ struct SmokeGame {
   // stays a failure when init doesn't get far enough for deinit to run
   static inline auto exit_code = 1;
 
-  explicit SmokeGame(bool is_smoke_test_) : is_smoke_test(is_smoke_test_) {}
+  SmokeGame(bool is_smoke_test_, bool is_ui_showcase_)
+      : is_smoke_test(is_smoke_test_),
+        is_ui_showcase(is_ui_showcase_) {}
 
   auto init(this SmokeGame& self) -> std::expected<void, std::string> {
     ZoneScoped;
@@ -41,15 +46,16 @@ struct SmokeGame {
       return std::unexpected(std::string("The game's C# scripts didn't load"));
     }
 
-    const auto scene_path = App::get_vfs().resolve_physical_dir(VFS::ASSETS_DIR, START_SCENE);
+    const auto* start_scene = self.is_ui_showcase ? UI_SHOWCASE_SCENE : START_SCENE;
+    const auto scene_path = App::get_vfs().resolve_physical_dir(VFS::ASSETS_DIR, start_scene);
     const auto scene_uuid = App::mod<AssetManager>().find_asset(scene_path);
     if (!scene_uuid) {
-      return std::unexpected(fmt::format("{} isn't among the cooked assets", START_SCENE));
+      return std::unexpected(fmt::format("{} isn't among the cooked assets", start_scene));
     }
 
     self.scene = std::make_unique<Scene>("Main");
     if (!self.scene->load_from_asset(scene_uuid)) {
-      return std::unexpected(fmt::format("Couldn't load {}", START_SCENE));
+      return std::unexpected(fmt::format("Couldn't load {}", start_scene));
     }
 
     self.scene->runtime_start();
@@ -147,7 +153,8 @@ auto main(int argc, char** argv) -> int {
     .with(ox::DefaultModules{});
 
   const auto is_smoke_test = app.get_command_line_args().contains("--smoke-test");
-  app.with<ox::SmokeGame>(is_smoke_test).run();
+  const auto is_ui_showcase = app.get_command_line_args().contains("--ui-showcase");
+  app.with<ox::SmokeGame>(is_smoke_test, is_ui_showcase).run();
 
   return ox::SmokeGame::exit_code;
 }

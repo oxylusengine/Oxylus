@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <filesystem>
 #include <icons/IconsMaterialDesignIcons.h>
+#include <imgui.h>
 #include <imgui_internal.h>
 #include <implot.h>
 #include <vir/Program.hpp>
@@ -33,6 +34,7 @@
 #include "Render/RenderContext.hpp"
 #include "Render/Window.hpp"
 #include "UI/ImGuiRenderer.hpp"
+#include "UI/RmlUI.hpp"
 #include "UI/UI.hpp"
 #include "Utils/Command.hpp"
 
@@ -202,6 +204,7 @@ auto Editor::deinit(this Editor& self) -> std::expected<void, std::string> {
   self.editor_context.reset();
   self.scene_manager.reset();
 
+  self.rml_live_reload.close();
 #ifdef OX_DOTNET
   self.csharp_scripts.close();
 #endif
@@ -239,6 +242,9 @@ auto Editor::update(this Editor& self, const Timestep& timestep) -> void {
   }
 
   self.editor_panel_registry.update_all();
+
+  // before the scenes tick, which lays the reloaded documents out this frame
+  self.rml_live_reload.update();
 
   auto& shp = self.editor_panel_registry.get<SceneHierarchyPanel>();
   self.main_viewport_panel.update(timestep, &shp);
@@ -489,14 +495,14 @@ auto Editor::sync_terrain_edits_asset(Scene& scene, const std::filesystem::path&
     auto edits_path = scene_path;
     edits_path.replace_extension(".oxterrain");
 
-    c.terrain_edits = asset_man.create_asset(AssetType::Terrain, edits_path);
-    // Takes the scene's one ref and loads the (still empty) payload the readback fills in.
-    scene.set_terrain_edits_ref(c.terrain_edits);
+    // loads the still empty payload the readback fills in, and the component holds its reference
+    c.terrain_edits = AssetHandle<TerrainEdits>::acquire(asset_man.create_asset(AssetType::Terrain, edits_path));
+    scene.terrain_edits_ref = c.terrain_edits.uuid();
   }
 
   scene.sync_terrain_edits();
 
-  auto asset = asset_man.get_asset(c.terrain_edits);
+  auto asset = asset_man.get_asset(c.terrain_edits.uuid());
 
   return asset ? App::get_vfs().to_physical(asset->path) : std::filesystem::path{};
 }
@@ -716,6 +722,23 @@ void Editor::draw_menubar(this Editor& self) {
       ImGui::MenuItem("Text Editor", nullptr, &self.editor_panel_registry.get<TextEditorPanel>().visible);
       ImGui::MenuItem("Particle Editor", nullptr, &self.editor_panel_registry.get<ParticleEditorPanel>().visible);
       ImGui::MenuItem("Cinematic Editor", nullptr, &self.editor_panel_registry.get<CinematicEditorPanel>().visible);
+      if (App::has_mod<RmlUI>()) {
+        auto& rml_ui = App::mod<RmlUI>();
+        auto* scene = self.get_selected_scene();
+        auto* rml_context = scene ? scene->get_rml_context() : nullptr;
+        auto is_debugger_visible = rml_ui.is_debugger_visible(rml_context);
+        ImGui::BeginDisabled(!rml_context);
+        if (ImGui::MenuItem("UI Debugger", "F8", &is_debugger_visible)) {
+          if (is_debugger_visible) {
+            rml_ui.show_debugger(rml_context);
+          } else {
+            rml_ui.hide_debugger();
+          }
+        }
+
+        ImGui::EndDisabled();
+      }
+
       if (ImGui::BeginMenu("Layout")) {
         if (ImGui::MenuItem("Classic")) {
           self.set_docking_layout(EditorLayout::Classic);
@@ -777,9 +800,10 @@ void Editor::draw_menubar(this Editor& self) {
         ImVec2(ImGui::GetMainViewport()->Size.x - UI::scale(10.0f) - ImGui::CalcTextSize(project_name.c_str()).x, 0)
       );
       ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.2f, 0.2f, 0.2f, 0.7f));
+      ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.2f, 0.2f, 0.2f, 0.7f));
       ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.2f, 0.2f, 0.2f, 0.7f));
       ImGui::Button(project_name.c_str());
-      ImGui::PopStyleColor(2);
+      ImGui::PopStyleColor(3);
     }
 
     ImGui::EndMenuBar();

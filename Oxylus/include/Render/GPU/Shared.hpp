@@ -229,12 +229,22 @@ struct SkinningTransform {
   f32x4 translation_scale = f32x4(0.0f, 0.0f, 0.0f, 1.0f);
 };
 
+OX_CONST u32 SKIN_GROUP_SIZE = 64;
+
 struct SkinJob {
   u32 mesh_instance_index = 0;
   u32 vertex_offset = 0;
   u32 bone_offset = 0;
   u32 vertex_count = 0;
   u32 bone_count = 0;
+  // every job's workgroups follow the previous job's in the one skinning dispatch
+  u32 first_group = 0;
+};
+
+struct SkinPush {
+  u32 job_count = 0;
+  // the dispatch wraps into rows past the per-dimension workgroup limit
+  u32 groups_x = 0;
 };
 
 enum class MeshInstanceFlag : u32 {
@@ -1071,6 +1081,10 @@ struct SpriteGPUData {
   u32 material_id16_ypos16 = 0;
   u32 flags16_distance16 = 0;
   u32 transform_id = 0;
+  // half2 each: an animated sprite's frame rect in texture uv, applied before the material's own uv
+  // transform. 0x3c003c00 is (1.0, 1.0), the whole texture
+  u32 frame_uv_size16x2 = 0x3c003c00;
+  u32 frame_uv_offset16x2 = 0;
 };
 
 // --- Particles ---
@@ -1226,6 +1240,33 @@ struct ParticleCounters {
   u32 alive_count_next = 0;
   u32 draw_count = 0;
   u32 pad = 0;
+};
+
+// --- RmlUi ---
+
+OX_CONST u32 RML_GRADIENT_MAX_STOPS = 16;
+
+enum class RmlGradientFunction : u32 {
+  Linear = 0,
+  Radial,
+  Conic,
+  RepeatingLinear,
+  RepeatingRadial,
+  RepeatingConic,
+};
+
+struct RmlGradient {
+  RmlGradientFunction function = RmlGradientFunction::Linear;
+  u32 stop_count = 0;
+  // linear: start point, radial and conic: center
+  f32x2 p = {};
+  // linear: start to end, radial: inverse radius, conic: unit vector at the start angle
+  f32x2 v = {};
+  f32x2 pad = {};
+  // premultiplied
+  f32x4 stop_colors[RML_GRADIENT_MAX_STOPS] = {};
+  // 0 at the start point, 1 at the end
+  f32 stop_positions[RML_GRADIENT_MAX_STOPS] = {};
 };
 
 OX_GPU_END
