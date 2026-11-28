@@ -20,6 +20,7 @@ internal static unsafe class Callbacks
         managed->NetEvent = &NetEventCallback;
         managed->NetSnapshot = &NetSnapshotCallback;
         managed->WindowResized = &WindowResized;
+        managed->ConsoleCommand = &ConsoleCommand;
     }
 
     // the native side has already dropped the listeners, models and endpoints these name
@@ -28,6 +29,20 @@ internal static unsafe class Callbacks
         Ui.Release();
         NetEndpoint.Release();
         Window.Release();
+        RuntimeConsole.Release();
+    }
+
+    [UnmanagedCallersOnly]
+    static void ConsoleCommand(int binding, StringView args)
+    {
+        try
+        {
+            RuntimeConsole.Run(binding, args);
+        }
+        catch (Exception e)
+        {
+            Log.Error($"A console command threw: {e}");
+        }
     }
 
     [UnmanagedCallersOnly]

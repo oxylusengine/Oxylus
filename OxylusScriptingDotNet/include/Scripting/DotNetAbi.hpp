@@ -3,7 +3,7 @@
 #include "Core/Types.hpp"
 
 // mirrored field for field by managed/Oxylus.Scripting/Interop/Abi.cs, bump the version on any change to either side
-#define OX_DOTNET_ABI_VERSION 21u
+#define OX_DOTNET_ABI_VERSION 22u
 
 struct ecs_world_t;
 
@@ -730,6 +730,12 @@ struct OxNativeApi {
   // from a server to `client`, or to every client when it is ~0. A client's call goes to its server
   auto (*net_call)(u64 endpoint, u64 client, OxStringView name, const OxValue* args, i32 count, bool is_reliable)
     -> OxStatus = nullptr;
+
+  // typing `name` reaches OxManagedApi::console_command with `binding`. NotFound without a console, InvalidArgument for an
+  // empty name, one with whitespace or one already taken
+  auto (*console_register)(OxStringView name, OxStringView description, i32 binding) -> OxStatus = nullptr;
+  // only a command registered here, never a built-in
+  auto (*console_unregister)(OxStringView name) -> void = nullptr;
 };
 
 struct OxManagedApi {
@@ -777,6 +783,8 @@ struct OxManagedApi {
     u64 endpoint, u8 sequence, const u64* changed, i32 changed_count, const u64* removed, i32 removed_count
   ) -> void = nullptr;
   auto (*window_resized)(u32 width, u32 height) -> void = nullptr;
+  // `args` is the text after the command's first space, empty when there is none
+  auto (*console_command)(i32 binding, OxStringView args) -> void = nullptr;
 };
 
 using OxManagedInitFn = auto (*)(const OxNativeApi* native_api, OxManagedApi* managed_api, u32 abi_version) -> OxStatus;

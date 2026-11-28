@@ -1,13 +1,20 @@
+#include <algorithm>
+#include <cctype>
+#include <string>
 #include <utility>
+#include <vector>
 
 #include "Core/App.hpp"
 #include "DotNetHosts.hpp"
 #include "Render/Window.hpp"
+#include "UI/ImGuiRenderer.hpp"
+#include "UI/RuntimeConsole.hpp"
 #include "Utils/Timestep.hpp"
 
 namespace ox {
 static auto resize_handler = HandlerId{};
 static auto is_subscribed = false;
+static auto console_commands = std::vector<std::string>();
 
 static auto window_size(OxWindowSize* size) -> void {
   *size = {};
@@ -42,6 +49,60 @@ static auto app_quit() -> void {
   }
 }
 
+static auto runtime_console() -> RuntimeConsole* {
+  if (!App::get() || !App::has_mod<ImGuiRenderer>()) {
+    return nullptr;
+  }
+
+  return App::mod<ImGuiRenderer>().get_console();
+}
+
+static auto console_register(OxStringView name, OxStringView description, i32 binding) -> OxStatus {
+  auto* console = runtime_console();
+  if (!console) {
+    return OxStatus::NotFound;
+  }
+
+  const auto command = std::string(name.data, name.length);
+  const auto is_blank = [](char c) { return std::isspace(static_cast<unsigned char>(c)) != 0; };
+  if (command.empty() || std::ranges::any_of(command, is_blank)) {
+    OX_LOG_WARN("Couldn't register console command '{}': a name can't be empty or contain whitespace", command);
+    return OxStatus::InvalidArgument;
+  }
+
+  if (console->has_command(command)) {
+    OX_LOG_WARN("Couldn't register console command '{}': the name is taken", command);
+    return OxStatus::InvalidArgument;
+  }
+
+  console->register_command(
+    command,
+    {},
+    [binding](const RuntimeConsole::ParsedCommandValue& value) {
+      if (const auto* managed = managed_api()) {
+        const auto& text = value.as_string();
+        managed->console_command(binding, OxStringView{.data = text.data(), .length = text.size()});
+      }
+    },
+    std::string(description.data, description.length)
+  );
+  console_commands.push_back(command);
+  return OxStatus::Ok;
+}
+
+static auto console_unregister(OxStringView name) -> void {
+  const auto command = std::string(name.data, name.length);
+  const auto it = std::ranges::find(console_commands, command);
+  if (it == console_commands.end()) {
+    return;
+  }
+
+  console_commands.erase(it);
+  if (auto* console = runtime_console()) {
+    console->unregister_command(command);
+  }
+}
+
 auto subscribe_window_events() -> void {
   if (is_subscribed || !App::get()) {
     return;
@@ -67,11 +128,23 @@ auto release_window_events() -> void {
   is_subscribed = false;
 }
 
+auto release_console() -> void {
+  if (auto* console = runtime_console()) {
+    for (const auto& command : console_commands) {
+      console->unregister_command(command);
+    }
+  }
+
+  console_commands.clear();
+}
+
 auto fill_app_api(OxNativeApi& api) -> void {
   api.window_size = window_size;
   api.time_max_frame_time = time_max_frame_time;
   api.time_set_max_frame_time = time_set_max_frame_time;
   api.time_reset_max_frame_time = time_reset_max_frame_time;
   api.app_quit = app_quit;
+  api.console_register = console_register;
+  api.console_unregister = console_unregister;
 }
 } // namespace ox

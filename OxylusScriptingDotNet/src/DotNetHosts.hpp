@@ -69,6 +69,9 @@ auto collect_removed_ui() -> void;
 auto subscribe_window_events() -> void;
 auto release_window_events() -> void;
 
+// unregisters every console command the scripts added
+auto release_console() -> void;
+
 // ticks what the scripts opened, closing it all on release
 auto tick_network(const Timestep& timestep) -> void;
 auto release_network() -> void;
