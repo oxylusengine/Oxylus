@@ -14,6 +14,7 @@ import cull;
 [[vk::binding(5)]] StructuredBuffer<VirtualClipmap> clipmaps;
 [[vk::binding(6)]] StructuredBuffer<TransformPrevious> transforms_previous;
 [[vk::binding(7)]] StructuredBuffer<MeshBounds> removed_bounds;
+[[vk::binding(8)]] RWStructuredBuffer<u32> page_dirty_rects;
 
 constexpr static u32 INVALIDATE_PAGE_BLOCK_RESOLUTION = 8;
 
@@ -39,6 +40,10 @@ func invalidate_in_section(
         let page_min = clamp(i32x2(floor(uv_min * f32(ctx.page_table_size))),    limits.xy, limits.zw);
         let page_max = clamp(i32x2(ceil(uv_max * f32(ctx.page_table_size))) - 1, limits.xy, limits.zw);
 
+        let virtual_texel_count = i32(ctx.virtual_extent);
+        let texel_min = clamp(i32x2(floor(uv_min * ctx.virtual_extent)) - 1, 0, virtual_texel_count - 1);
+        let texel_max = clamp(i32x2(ceil(uv_max * ctx.virtual_extent)), 0, virtual_texel_count - 1);
+
         let intersect_min = max(page_min, section_min);
         let intersect_max = min(page_max, section_max);
         if (any(intersect_min > intersect_max)) {
@@ -53,12 +58,21 @@ func invalidate_in_section(
                 }
 
                 let page_address = i32x3(wrapped_page, clipmap_index);
-                var page = VSMPageMetadata(page_table.Load(page_address));
-                if (page.is_backed()) {
-                    page.reset();
-                    page.set_invalidated(true);
-                    page_table.Store(page_address, page.data);
+                let page = VSMPageMetadata(page_table.Load(page_address));
+                if (!page.is_backed()) {
+                    continue;
                 }
+
+                let page_texel_origin = i32x2(x, y) * ctx.page_size;
+                let local_min = clamp(texel_min - page_texel_origin, 0, i32(ctx.last_page_texel()));
+                let local_max = clamp(texel_max - page_texel_origin, 0, i32(ctx.last_page_texel()));
+                __atomic_or(page_table[page_address], u32(VSMPageState.Invalidated), MemoryOrder::Relaxed);
+                vsm_mark_page_rect(
+                    page_dirty_rects,
+                    ctx.page_rect_word(u32(clipmap_index), u32x2(wrapped_page)),
+                    u32x4(u32x2(local_min), u32x2(local_max)),
+                    ctx.last_page_texel()
+                );
             }
         }
     }

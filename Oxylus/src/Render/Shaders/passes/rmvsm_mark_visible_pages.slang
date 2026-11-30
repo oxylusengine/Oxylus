@@ -14,7 +14,6 @@ import hit;
 [[vk::binding(3, 0)]] Texture2D<f32x4> normal_image;
 
 [[vk::binding(4, 0)]] RWTexture2DArray<u32, ImageFormat::R32UI> page_tables;
-[[vk::binding(5, 0)]] RWStructuredBuffer<u32> page_occupancy;
 [[vk::binding(6, 0)]] RWStructuredBuffer<VSMPageAllocator> allocator;
 
 [[vk::binding(7, 0)]] Texture2D<u32> refractor_visbuffer;
@@ -103,18 +102,9 @@ func cs_main(
             let prev_page_data = __atomic_or(page_tables[page_table_address], u32(VSMPageState.Visible), MemoryOrder::Relaxed);
             let prev_page = VSMPageMetadata(prev_page_data);
 
-            if (!prev_page.is_visible()) {
-                // page became visible this frame
-
-                if (prev_page.is_backed()) {
-                    // we already have allocated this page, and it was marked visible
-                    // keep track of visible and backed pages so the allocator wont overwrite it
-                    let physical_address = prev_page.get_physical_address();
-                    page_occupancy[physical_address] = 1u;
-                } else {
-                    let alloc_request = VSMAllocRequest(page_table_address, -1);
-                    push_page_alloc_request(allocator[0], alloc_request);
-                }
+            // a backed page keeps its physical page, cached or not, so only an unbacked one asks for one
+            if (!prev_page.is_visible() && !prev_page.is_backed()) {
+                push_page_alloc_request(allocator[0], VSMAllocRequest(page_table_address, -1));
             }
         }
     }

@@ -62,6 +62,11 @@ func fs_main(
       return f32x4(clipmap_color, 1.0);
     }
 
+    // a cached page that only redraws the texels a moving caster touched
+    if (page.is_backed() && page.is_dirty() && page.is_invalidated()) {
+      return f32x4(0.3, 0.8, 1.0, 1.0);
+    }
+
     let page_status = f32x3(f32(page.is_backed()), f32(page.is_dirty()), f32(page.is_visible()));
     return f32x4(page_status, 1.0);
 }

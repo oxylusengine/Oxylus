@@ -205,6 +205,11 @@ path = "passes/rmvsm_clear_dirty_pages.slang"
 entry_points = ["cs_main"]
 
 [[shader_sessions.programs]]
+name = "rmvsm_cull_meshes"
+path = "passes/rmvsm_cull_meshes.slang"
+entry_points = ["cs_main"]
+
+[[shader_sessions.programs]]
 name = "rmvsm_debug"
 path = "passes/rmvsm_debug.slang"
 entry_points = ["vs_main", "fs_main"]
@@ -230,11 +235,6 @@ name = "rmvsm_draw_physical_pages_ms"
 path = "passes/rmvsm_draw_physical_pages_ms.slang"
 entry_points = ["ts_main", "ms_main", "fs_main"]
 requires = ["bindless", "mesh_shaders"]
-
-[[shader_sessions.programs]]
-name = "rmvsm_free_invisible_pages"
-path = "passes/rmvsm_free_invisible_pages.slang"
-entry_points = ["cs_main"]
 
 [[shader_sessions.programs]]
 name = "rmvsm_invalidate_pages"
@@ -264,11 +264,6 @@ entry_points = ["cs_main"]
 [[shader_sessions.programs]]
 name = "rmvsm_pointspot_reset_page_visibility"
 path = "passes/rmvsm_pointspot_reset_page_visibility.slang"
-entry_points = ["cs_main"]
-
-[[shader_sessions.programs]]
-name = "rmvsm_pointspot_free_invisible_pages"
-path = "passes/rmvsm_pointspot_free_invisible_pages.slang"
 entry_points = ["cs_main"]
 
 [[shader_sessions.programs]]
