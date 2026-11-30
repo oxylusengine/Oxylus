@@ -23,7 +23,7 @@ import rtgi_common;
 [[vk::binding(15, 0)]] Texture2D<f32> gradient_lambda_image;
 
 static const f32 RTGI_HASH_GRID_MIN_STORED_SAMPLE_COUNT = 0.25;
-static const f32 RTGI_HASH_GRID_SCREEN_HISTORY = 16.0;
+static const f32 RTGI_HASH_GRID_SCREEN_HISTORY = 32.0;
 static const f32 RTGI_HASH_GRID_GRADIENT_DEAD_ZONE = 0.02;
 static const f32 RTGI_HASH_GRID_GRADIENT_GAIN = 2.0;
 

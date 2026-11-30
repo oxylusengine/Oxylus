@@ -88,6 +88,7 @@ struct RendererCVar {
   AutoCVar_Int cvar_rtgi_hash_grid_trace_budget;
   AutoCVar_Int cvar_rtgi_temporal_gradients;
   AutoCVar_Float cvar_rtgi_temporal_gradient_gain;
+  AutoCVar_Int cvar_rtgi_history_fix;
 
   AutoCVar_Int cvar_ddgi_enable;
   AutoCVar_Int cvar_ddgi_rays_per_probe;

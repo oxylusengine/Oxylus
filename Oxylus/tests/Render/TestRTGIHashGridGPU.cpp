@@ -39,7 +39,7 @@ namespace ox {
 constexpr static auto HALF_SIZE = 64_u32;
 constexpr static auto HALF_PIXELS = HALF_SIZE * HALF_SIZE;
 constexpr static auto STRATA_SIZE = (HALF_SIZE + GPU::RTGI_GRADIENT_STRATUM - 1) / GPU::RTGI_GRADIENT_STRATUM;
-constexpr static auto SCREEN_HISTORY = 16.0f;
+constexpr static auto SCREEN_HISTORY = 32.0f;
 constexpr static auto CELL_SIZE_PX = 4.0f;
 constexpr static auto MIN_CELL_SIZE = 0.05f;
 constexpr static auto INVALID_CELL = GPU::RTGI_HASH_GRID_INVALID_CELL;

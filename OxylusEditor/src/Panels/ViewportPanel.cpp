@@ -1526,6 +1526,13 @@ auto ViewportPanel::draw_render_settings(this ViewportPanel& self, SettingsUI& u
         16.0f,
         "How strongly a detected lighting change shortens the history"
       );
+      ui.checkbox(
+        "History Fix",
+        cvar_sys.cvar_rtgi_history_fix,
+        "Pixels with little history, such as freshly revealed ones, are rebuilt from a wide sparse blur of their "
+        "surface "
+        "until they converge"
+      );
     }
   );
 

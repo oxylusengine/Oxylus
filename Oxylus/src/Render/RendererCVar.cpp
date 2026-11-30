@@ -187,6 +187,8 @@ auto RendererCVar::init(this RendererCVar& self) -> void {
     "how strongly an rtgi lighting change shortens the history",
     2.0f
   );
+  self.cvar_rtgi_history_fix
+    .init(self.system, "rr.rtgi_history_fix", "blur rtgi pixels with little history wider until they converge", 1);
 
   self.cvar_ddgi_enable.init(self.system, "rr.ddgi", "enable dynamic diffuse global illumination probe volumes", 1);
   self.cvar_ddgi_rays_per_probe
@@ -384,6 +386,7 @@ auto RendererCVar::to_json(this const RendererCVar& self, JsonWriter& writer) ->
   writer["hash_grid_trace_budget"] = self.cvar_rtgi_hash_grid_trace_budget.get();
   writer["temporal_gradients"] = self.cvar_rtgi_temporal_gradients.as_bool();
   writer["temporal_gradient_gain"] = self.cvar_rtgi_temporal_gradient_gain.get();
+  writer["history_fix"] = self.cvar_rtgi_history_fix.as_bool();
   writer.end_obj();
 
   writer["ddgi"].begin_obj();
@@ -601,6 +604,9 @@ auto RendererCVar::from_json(this const RendererCVar& self, simdjson::ondemand::
     }
     if (auto gradient_gain = rtgi_obj["temporal_gradient_gain"]; !gradient_gain.error()) {
       self.cvar_rtgi_temporal_gradient_gain.set(static_cast<f32>(gradient_gain.get_double()));
+    }
+    if (auto history_fix = rtgi_obj["history_fix"]; !history_fix.error()) {
+      self.cvar_rtgi_history_fix.set(history_fix.get_bool());
     }
   }
 

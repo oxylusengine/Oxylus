@@ -86,7 +86,8 @@ auto RendererInstance::bind_rtgi_variables(
                               (is_hash_grid_disocclusion_fill ? GPU::RTGI_SETTINGS_FLAG_HASH_GRID_DISOCCLUSION_FILL
                                                               : 0_u32) |
                               (params.shape.has_rtgi_temporal_gradients ? GPU::RTGI_SETTINGS_FLAG_TEMPORAL_GRADIENTS
-                                                                        : 0_u32);
+                                                                        : 0_u32) |
+                              (cvar.cvar_rtgi_history_fix.as_bool() ? GPU::RTGI_SETTINGS_FLAG_HISTORY_FIX : 0_u32);
   program.set(variables.trace_groups, (ray_list_limit + RTGI_TRACE_GROUP_WIDTH - 1_u32) / RTGI_TRACE_GROUP_WIDTH);
   program.set_bytes(
     variables.trace_push,
@@ -1719,6 +1720,48 @@ auto RendererInstance::record_rtgi(
       .end_compute()
   );
 
+  auto history_fix_diffuse = module.transient_image(
+    {.extent = half_extent, .format = vir::Format::RGBA16Sfloat, .name = "rtgi history fix diffuse"}
+  );
+  auto history_fix_diffuse2 = module.transient_image(
+    {.extent = half_extent, .format = vir::Format::RG16Sfloat, .name = "rtgi history fix diffuse2"}
+  );
+  std::tie(
+    values.camera,
+    context.half_res_depth,
+    context.half_res_face_normal,
+    context.half_res_sample_count,
+    anti_firefly_diffuse,
+    anti_firefly_diffuse2,
+    history_fix_diffuse,
+    history_fix_diffuse2
+  ) = std::tuple_cat( //
+    module
+      .begin_compute(
+        {{values.camera, vir::Access::ComputeUniformRead},
+         {context.half_res_depth, vir::Access::ComputeSampled},
+         {context.half_res_face_normal, vir::Access::ComputeSampled},
+         {context.half_res_sample_count, vir::Access::ComputeSampled},
+         {anti_firefly_diffuse, vir::Access::ComputeSampled},
+         {anti_firefly_diffuse2, vir::Access::ComputeSampled},
+         {history_fix_diffuse, vir::Access::ComputeWrite},
+         {history_fix_diffuse2, vir::Access::ComputeWrite}}
+      )
+      .with_name("rtgi history fix")
+      .bind_compute_pipeline(render_context.pipeline("rtgi_history_fix"))
+      .bind_buffer(0, 0, values.camera)
+      .bind_image(0, 1, context.half_res_depth)
+      .bind_image(0, 2, context.half_res_face_normal)
+      .bind_image(0, 3, context.half_res_sample_count)
+      .bind_image(0, 4, anti_firefly_diffuse)
+      .bind_image(0, 5, anti_firefly_diffuse2)
+      .bind_image(0, 6, history_fix_diffuse)
+      .bind_image(0, 7, history_fix_diffuse2)
+      .push_constants_from(variables.settings)
+      .dispatch_invocations(half_extent.width, half_extent.height, 1)
+      .end_compute()
+  );
+
   auto horizontal_diffuse = module.transient_image(
     {.extent = half_extent, .format = vir::Format::RGBA16Sfloat, .name = "rtgi post blur horizontal diffuse"}
   );
@@ -1732,8 +1775,8 @@ auto RendererInstance::record_rtgi(
     context.half_res_sample_count,
     context.half_res_ao_guide,
     context.temporal_perceptual_radiance,
-    anti_firefly_diffuse,
-    anti_firefly_diffuse2,
+    history_fix_diffuse,
+    history_fix_diffuse2,
     horizontal_diffuse,
     horizontal_diffuse2
   ) = std::tuple_cat( //
@@ -1745,8 +1788,8 @@ auto RendererInstance::record_rtgi(
          {context.half_res_sample_count, vir::Access::ComputeSampled},
          {context.half_res_ao_guide, vir::Access::ComputeSampled},
          {context.temporal_perceptual_radiance, vir::Access::ComputeSampled},
-         {anti_firefly_diffuse, vir::Access::ComputeSampled},
-         {anti_firefly_diffuse2, vir::Access::ComputeSampled},
+         {history_fix_diffuse, vir::Access::ComputeSampled},
+         {history_fix_diffuse2, vir::Access::ComputeSampled},
          {horizontal_diffuse, vir::Access::ComputeWrite},
          {horizontal_diffuse2, vir::Access::ComputeWrite}}
       )
@@ -1758,8 +1801,8 @@ auto RendererInstance::record_rtgi(
       .bind_image(0, 3, context.half_res_sample_count)
       .bind_image(0, 4, context.half_res_ao_guide)
       .bind_image(0, 5, context.temporal_perceptual_radiance)
-      .bind_image(0, 6, anti_firefly_diffuse)
-      .bind_image(0, 7, anti_firefly_diffuse2)
+      .bind_image(0, 6, history_fix_diffuse)
+      .bind_image(0, 7, history_fix_diffuse2)
       .bind_image(0, 8, horizontal_diffuse)
       .bind_image(0, 9, horizontal_diffuse2)
       .push_constants_from(variables.settings)
