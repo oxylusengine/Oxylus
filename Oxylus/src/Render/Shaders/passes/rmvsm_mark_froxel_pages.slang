@@ -7,7 +7,6 @@ import fog;
 [[vk::binding(0, 0)]] ConstantBuffer<Camera> camera;
 [[vk::binding(1, 0)]] StructuredBuffer<VirtualClipmap> clipmaps;
 [[vk::binding(2, 0)]] RWTexture2DArray<u32, ImageFormat::R32UI> page_tables;
-[[vk::binding(3, 0)]] RWStructuredBuffer<u32> page_occupancy;
 [[vk::binding(4, 0)]] RWStructuredBuffer<VSMPageAllocator> allocator;
 [[vk::binding(5, 0)]] Texture2D<f32> tile_depth;
 
@@ -55,13 +54,7 @@ func cs_main(u32x3 id : SV_DispatchThreadID, uniform VSMContext ctx) -> void {
 
     let prev_page = VSMPageMetadata(
         __atomic_or(page_tables[page_table_address], u32(VSMPageState.Visible), MemoryOrder::Relaxed));
-    if (prev_page.is_visible()) {
-        return;
-    }
-
-    if (prev_page.is_backed()) {
-        page_occupancy[prev_page.get_physical_address()] = 1u;
-    } else {
+    if (!prev_page.is_visible() && !prev_page.is_backed()) {
         push_page_alloc_request(allocator[0], VSMAllocRequest(page_table_address, -1));
     }
 }

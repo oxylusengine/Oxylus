@@ -7,7 +7,7 @@ namespace Oxylus.Interop;
 // mirrors OxylusScriptingDotNet/include/Scripting/DotNetAbi.hpp
 public static class Abi
 {
-    public const uint Version = 21;
+    public const uint Version = 22;
 }
 
 public enum OxStatus : int
@@ -631,6 +631,9 @@ public unsafe struct NativeApi
     public delegate* unmanaged<ulong, ulong*, int, int> NetServerClients;
     public delegate* unmanaged<ulong, StringView, int, OxStatus> NetRegisterRpc;
     public delegate* unmanaged<ulong, ulong, StringView, Value*, int, bool, OxStatus> NetCall;
+
+    public delegate* unmanaged<StringView, StringView, int, OxStatus> ConsoleRegister;
+    public delegate* unmanaged<StringView, void> ConsoleUnregister;
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -670,4 +673,5 @@ public unsafe struct ManagedApi
     public delegate* unmanaged<ulong, NetEvent, ulong, uint, void> NetEvent;
     public delegate* unmanaged<ulong, byte, ulong*, int, ulong*, int, void> NetSnapshot;
     public delegate* unmanaged<uint, uint, void> WindowResized;
+    public delegate* unmanaged<int, StringView, void> ConsoleCommand;
 }

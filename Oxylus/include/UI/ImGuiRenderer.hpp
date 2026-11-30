@@ -92,6 +92,8 @@ public:
 
   auto build_window_shadows(this ImGuiRenderer& self, ImDrawData* draw_data) -> void;
 
+  auto get_console(this ImGuiRenderer& self) -> RuntimeConsole* { return self.console.get(); }
+
 private:
   std::unique_ptr<RuntimeConsole> console;
   bool console_toggle_key_down = false;

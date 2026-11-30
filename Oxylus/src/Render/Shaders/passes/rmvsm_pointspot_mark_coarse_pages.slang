@@ -7,7 +7,6 @@ import rmvsm;
 
 [[vk::binding(0)]] StructuredBuffer<VSMPointSpotView> views;
 [[vk::binding(1)]] RWTexture2DArray<u32, ImageFormat::R32UI> page_tables_last_mip;
-[[vk::binding(2)]] RWStructuredBuffer<u32> page_occupancy;
 [[vk::binding(3)]] RWStructuredBuffer<VSMPageAllocator> allocator;
 
 [[shader("compute")]]
@@ -29,12 +28,7 @@ func cs_main(
     let prev_page_data = __atomic_or(page_tables_last_mip[address], u32(VSMPageState.Visible), MemoryOrder::Relaxed);
     let prev_page = VSMPageMetadata(prev_page_data);
 
-    if (!prev_page.is_visible()) {
-        if (prev_page.is_backed()) {
-            page_occupancy[prev_page.get_physical_address()] = 1u;
-        } else {
-            let alloc_request = VSMAllocRequest(address, last_mip);
-            push_page_alloc_request(allocator[0], alloc_request);
-        }
+    if (!prev_page.is_visible() && !prev_page.is_backed()) {
+        push_page_alloc_request(allocator[0], VSMAllocRequest(address, last_mip));
     }
 }

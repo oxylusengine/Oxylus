@@ -837,6 +837,7 @@ RendererInstance::~RendererInstance() {
          &ddgi_update_pressure,
          &rtgi_hash_grid,
          &rtgi_hash_grid_keys,
+         &vsm_page_owners_buffer,
        }) {
     if (*buffer != BufferID::Invalid) {
       render_context.destroy_buffer(*buffer);

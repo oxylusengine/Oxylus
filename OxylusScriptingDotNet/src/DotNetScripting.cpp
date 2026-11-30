@@ -49,7 +49,7 @@ static auto is_complete(const OxManagedApi& api) -> bool {
          api.behaviour_remove && api.world_start && api.world_stop && api.world_update && api.world_fixed_update &&
          api.world_render && api.world_contacts && api.world_body_activation && api.ui_event && api.ui_model_get &&
          api.ui_model_set && api.ui_model_event && api.ui_model_list_size && api.ui_model_list_get && api.net_rpc &&
-         api.net_event && api.net_snapshot && api.window_resized;
+         api.net_event && api.net_snapshot && api.window_resized && api.console_command;
 }
 
 static auto create_scene_script(const OxManagedApi& managed_api, ecs_world_t* world, ManagedSceneScript& script)
@@ -202,6 +202,7 @@ auto DotNetScripting::unload(this DotNetScripting& self) -> void {
   release_ui();
   release_network();
   release_window_events();
+  release_console();
 
   // shutdown detaches every world on the managed side, which drops their systems
   if (const auto status = self.managed_api.shutdown(); status != OxStatus::Ok) {

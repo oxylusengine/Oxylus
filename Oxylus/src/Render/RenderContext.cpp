@@ -429,6 +429,7 @@ auto RenderContext::create_context(this RenderContext& self, const Window& windo
   vk10_features.features.shaderInt64 = true;
   vk10_features.features.vertexPipelineStoresAndAtomics = true;
   vk10_features.features.depthClamp = true;
+  vk10_features.features.shaderClipDistance = true;
 #ifndef OX_PLATFORM_MACOSX
   vk10_features.features.fillModeNonSolid = true;
 #endif
