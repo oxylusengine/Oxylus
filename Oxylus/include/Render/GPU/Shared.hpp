@@ -668,10 +668,20 @@ struct RTGIHashGridCounters {
   u32 trace_rotation = 0;
 };
 
+struct RTGIHashGridGradient {
+  f32x3 origin = {};
+  u32 packed_dir = 0;
+  f32 t_min = 0.0f;
+  u32 hit_seed = 0;
+  f32 y = 0.0f;
+  u32 checksum = 0;
+};
+
 struct RTGIHashGridTraceResult {
   f32x3 radiance = {};
   u32 packed_dir = 0;
   u32 cell = 0;
+  f32 gradient = 0.0f;
 };
 
 // --- Post processing ---

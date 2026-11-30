@@ -22,7 +22,8 @@ import rtgi_common;
 [[vk::binding(14, 0)]] StructuredBuffer<RTGIHashGridTraceResult> trace_results;
 
 static const f32 RTGI_HASH_GRID_MIN_STORED_SAMPLE_COUNT = 0.25;
-static const f32 RTGI_HASH_GRID_FIREFLY_MIN_SAMPLES = 4.0;
+static const f32 RTGI_HASH_GRID_GRADIENT_DEAD_ZONE = 0.02;
+static const f32 RTGI_HASH_GRID_GRADIENT_GAIN = 2.0;
 
 // counts the pixel into the cell at level and returns the cell, index_in_cell is the old pixel count
 func rtgi_hash_grid_query_cell(
@@ -234,8 +235,10 @@ func cs_integrate(u32 trace_index : SV_DispatchThreadID, uniform RTGISettings se
     let cell = cells[result.cell];
     var radiance = clamp(com::sanitize(result.radiance), 0.0, com::HALF_MAX);
     let y = com::rgb_to_ycocg(radiance).x;
-    let max_y = RTGI_HASH_GRID_FIREFLY_RATIO * max(cell.sh_y.w, 1.0e-3);
-    let is_firefly = and(cell.sample_count >= RTGI_HASH_GRID_FIREFLY_MIN_SAMPLES, y > max_y);
+    let slow_y = cell.sh_y.w;
+    let has_reference = or(cell.sample_count > 0.0, slow_y > 0.0);
+    let max_y = RTGI_HASH_GRID_FIREFLY_RATIO * max(slow_y, 1.0e-3);
+    let is_firefly = and(has_reference, y > max_y);
     radiance *= select(is_firefly, max_y / max(y, 1.0e-6), 1.0);
 
     f32x4 ray_sh_y;
@@ -243,7 +246,9 @@ func cs_integrate(u32 trace_index : SV_DispatchThreadID, uniform RTGISettings se
     rtgi_radiance_to_y_co_cg_sh(radiance, com::decompress_normal_32(result.packed_dir), ray_sh_y, ray_co_cg);
 
     let history = max(settings.hash_grid_history_samples, 1.0);
-    let n_old = min(cell.sample_count, history);
+    let gradient = select(isfinite(result.gradient), max(result.gradient, 0.0), 0.0);
+    let lag_scale = saturate(1.0 - max(gradient - RTGI_HASH_GRID_GRADIENT_DEAD_ZONE, 0.0) * RTGI_HASH_GRID_GRADIENT_GAIN);
+    let n_old = min(cell.sample_count, history) * lag_scale;
     let w = 1.0 / (n_old + 1.0);
     let sh_y = lerp(cell.sh_y, ray_sh_y, w);
     let co_cg = lerp(cell.co_cg, ray_co_cg, w);

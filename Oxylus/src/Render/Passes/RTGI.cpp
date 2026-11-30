@@ -133,6 +133,10 @@ auto RendererInstance::bind_rtgi_variables(
     program.set(variables.hash_grid_keys, self.renderer.render_context->buffer(self.rtgi_hash_grid_keys));
   }
 
+  if (program.has_variable(variables.hash_grid_gradients)) {
+    program.set(variables.hash_grid_gradients, self.renderer.render_context->buffer(self.rtgi_hash_grid_gradients));
+  }
+
   const auto current_index = params.rtgi_history_ping ? 1 : 0;
   const auto previous_index = 1 - current_index;
   program.set(variables.half_res_depth, self.rtgi_half_res_depth[current_index].attachment_info());
@@ -252,7 +256,10 @@ auto RendererInstance::allocate_rtgi_resources(this RendererInstance& self, cons
 auto RendererInstance::allocate_rtgi_hash_grid(this RendererInstance& self) -> void {
   ZoneScoped;
 
-  if (self.rtgi_hash_grid != BufferID::Invalid && self.rtgi_hash_grid_keys != BufferID::Invalid) {
+  if (
+    self.rtgi_hash_grid != BufferID::Invalid && self.rtgi_hash_grid_keys != BufferID::Invalid &&
+    self.rtgi_hash_grid_gradients != BufferID::Invalid
+  ) {
     return;
   }
 
@@ -274,6 +281,16 @@ auto RendererInstance::allocate_rtgi_hash_grid(this RendererInstance& self) -> v
     return;
   }
 
+  const auto gradients_size = sizeof(GPU::RTGIHashGridGradient) * GPU::RTGI_HASH_GRID_CAPACITY;
+  if (
+    const auto allocated = render_context
+                             .resize_buffer(self.rtgi_hash_grid_gradients, gradients_size, "rtgi hash grid gradients");
+    !allocated
+  ) {
+    OX_LOG_FATAL("failed to allocate the RTGI hash grid gradients ({})", std::to_underlying(allocated.error()));
+    return;
+  }
+
   auto module = vir::Module{};
   const auto cleared_cells = module.fill_buffer(
     module.import_buffer(render_context.buffer(self.rtgi_hash_grid), vir::Access::None),
@@ -285,6 +302,11 @@ auto RendererInstance::allocate_rtgi_hash_grid(this RendererInstance& self) -> v
     0
   );
   module.export_to(cleared_keys, RTGIContext::HASH_GRID_REST);
+  const auto cleared_gradients = module.fill_buffer(
+    module.import_buffer(render_context.buffer(self.rtgi_hash_grid_gradients), vir::Access::None),
+    0
+  );
+  module.export_to(cleared_gradients, RTGIContext::HASH_GRID_REST);
   if (const auto initialized = render_context.execute_blocking(std::move(module)); !initialized) {
     OX_LOG_FATAL("failed to clear the RTGI hash grid ({})", std::to_underlying(initialized.error()));
   }
@@ -456,13 +478,24 @@ auto RendererInstance::record_rtgi(
   if (shape.has_rtgi_hash_grid) {
     variables.hash_grid = module.declare_buffer_var("rtgi hash grid", RTGIContext::HASH_GRID_REST);
     variables.hash_grid_keys = module.declare_buffer_var("rtgi hash grid keys", RTGIContext::HASH_GRID_REST);
-    std::tie(context.hash_grid_buffer, context.hash_grid_keys_buffer) = std::tuple_cat( //
+    variables.hash_grid_gradients = module.declare_buffer_var("rtgi hash grid gradients", RTGIContext::HASH_GRID_REST);
+    std::tie(
+      context.hash_grid_buffer,
+      context.hash_grid_keys_buffer,
+      context.hash_grid_gradients_buffer
+    ) = std::tuple_cat( //
       module.set_condition(
         variables.is_reset,
         [&](vir::Module& arm) {
-          return std::array{arm.fill_buffer(variables.hash_grid, 0), arm.fill_buffer(variables.hash_grid_keys, 0)};
+          return std::array{
+            arm.fill_buffer(variables.hash_grid, 0),
+            arm.fill_buffer(variables.hash_grid_keys, 0),
+            arm.fill_buffer(variables.hash_grid_gradients, 0)
+          };
         },
-        [&](vir::Module&) { return std::array{variables.hash_grid, variables.hash_grid_keys}; }
+        [&](vir::Module&) {
+          return std::array{variables.hash_grid, variables.hash_grid_keys, variables.hash_grid_gradients};
+        }
       )
     );
   }
@@ -514,6 +547,7 @@ auto RendererInstance::record_rtgi(
   auto hash_grid_pixel_cell = vir::ValueID::Invalid;
   auto grid_cells = context.hash_grid_buffer;
   auto grid_keys = context.hash_grid_keys_buffer;
+  auto grid_gradients = context.hash_grid_gradients_buffer;
   if (shape.has_rtgi_hash_grid) {
     hash_grid_pixel_cell = module.transient_image(
       {.extent = half_extent, .format = vir::Format::RGBA32Uint, .name = "rtgi hash grid pixel cell"}
@@ -1353,7 +1387,8 @@ auto RendererInstance::record_rtgi(
            {context.light_grid_buffer, vir::Access::RayTracingRead},
            {context.pointspot_views_buffer, vir::Access::RayTracingRead},
            {grid_cells, vir::Access::RayTracingRead},
-           {grid_keys, vir::Access::RayTracingRead}}
+           {grid_keys, vir::Access::RayTracingRead},
+           {grid_gradients, vir::Access::RayTracingRW}}
         )
         .with_name("rtgi hash grid trace")
         .bind_ray_tracing_pipeline(render_context.pipeline("rtgi_hash_grid_trace"));
@@ -1378,7 +1413,8 @@ auto RendererInstance::record_rtgi(
       context.light_grid_buffer,
       context.pointspot_views_buffer,
       grid_cells,
-      grid_keys
+      grid_keys,
+      grid_gradients
     ) = std::tuple_cat( //
       bind_vsm_pointspot_spec_constants(cell_trace_pass)
         .bind_acceleration_structure(0, 0, context.tlas_buffer, self.tlas_handle())
@@ -1398,6 +1434,7 @@ auto RendererInstance::record_rtgi(
         .bind_buffer(0, 18, hash_grid_counters)
         .bind_buffer(0, 19, candidate_cells)
         .bind_buffer(0, 20, trace_results)
+        .bind_buffer(0, 21, grid_gradients)
         .bind_buffer(0, 24, grid_cells)
         .bind_buffer(0, 25, grid_keys)
         .specialize_constant(0, std::to_underlying(shape.scene_flags))
@@ -1428,6 +1465,7 @@ auto RendererInstance::record_rtgi(
 
     context.hash_grid_buffer = grid_cells;
     context.hash_grid_keys_buffer = grid_keys;
+    context.hash_grid_gradients_buffer = grid_gradients;
   }
 
   auto horizontal_diffuse = module.transient_image(

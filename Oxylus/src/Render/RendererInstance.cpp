@@ -837,6 +837,7 @@ RendererInstance::~RendererInstance() {
          &ddgi_update_pressure,
          &rtgi_hash_grid,
          &rtgi_hash_grid_keys,
+         &rtgi_hash_grid_gradients,
          &vsm_page_owners_buffer,
        }) {
     if (*buffer != BufferID::Invalid) {
@@ -3413,6 +3414,7 @@ auto RendererInstance::record_frame(
     if (shape.has_rtgi_hash_grid) {
       module.export_to(rtgi_context.hash_grid_buffer, RTGIContext::HASH_GRID_REST);
       module.export_to(rtgi_context.hash_grid_keys_buffer, RTGIContext::HASH_GRID_REST);
+      module.export_to(rtgi_context.hash_grid_gradients_buffer, RTGIContext::HASH_GRID_REST);
     }
   }
 

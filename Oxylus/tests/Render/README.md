@@ -49,8 +49,13 @@ normal bucket, footprint distance, cascade blend and exact lookup chain written 
   cell's `hit_count` and `SAMPLE_CLAIMED` are clear afterwards
 - trace args: the traced count follows the budget, and the CPU mapping `(i * stride + rotation) % n` gives distinct
   candidates, covering all of them when the budget allows
-- integrate on synthetic cells and results: the sample count blend, the cap at the history, the firefly clamp from 4
-  samples on, and non finite radiance leaving the cell finite
+- integrate on synthetic cells and results: the sample count blend, the cap at the history, the firefly clamp against
+  the slow mean (only once the cell has samples or a mean), the gradient from the trace shrinking the old history
+  (dead zone, linear gain, zero at full gradient, a non finite gradient counting as 0), and non finite radiance
+  leaving the cell finite
+- integrate over several frames: a converged cell fed results with a large gradient lands on the new lighting within a
+  few samples, and with gradient 0 it stays the plain running mean. The gradient itself comes from the raygen
+  `rtgi_hash_grid_trace`, which this harness does not run because it needs a TLAS
 - the sample writer: every cell that got pixels has a sample whose position and oct32 normal belong to the same one
   of its pixels
 

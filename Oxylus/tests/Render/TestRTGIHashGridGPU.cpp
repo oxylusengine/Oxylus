@@ -305,6 +305,9 @@ static auto lookup_exact(
   return {};
 }
 
+constexpr static auto GRADIENT_DEAD_ZONE = 0.02f;
+constexpr static auto GRADIENT_GAIN = 2.0f;
+
 struct CPUIntegrate {
   glm::vec4 sh_y = {};
   glm::vec2 co_cg = {};
@@ -312,15 +315,17 @@ struct CPUIntegrate {
 };
 
 static auto expected_integrate(
-  const GPU::RTGIHashGridCell& cell, glm::vec3 radiance, glm::vec3 direction, f32 history_samples
+  const GPU::RTGIHashGridCell& cell, glm::vec3 radiance, glm::vec3 direction, f32 gradient, f32 history_samples
 ) -> CPUIntegrate {
   for (auto c = 0; c < 3; c++) {
     radiance[c] = std::isfinite(radiance[c]) ? std::clamp(radiance[c], 0.0f, 65504.0f) : 0.0f;
   }
 
   const auto y = 0.25f * radiance.r + 0.5f * radiance.g + 0.25f * radiance.b;
-  const auto max_y = GPU::RTGI_HASH_GRID_FIREFLY_RATIO * std::max(cell.sh_y.w, 1.0e-3f);
-  if (cell.sample_count >= 4.0f && y > max_y) {
+  const auto slow_y = cell.sh_y.w;
+  const auto has_reference = cell.sample_count > 0.0f || slow_y > 0.0f;
+  const auto max_y = GPU::RTGI_HASH_GRID_FIREFLY_RATIO * std::max(slow_y, 1.0e-3f);
+  if (has_reference && y > max_y) {
     radiance *= max_y / std::max(y, 1.0e-6f);
   }
 
@@ -330,8 +335,15 @@ static auto expected_integrate(
   const auto dir = decompress_normal_32(compress_normal_32(direction));
   const auto ray_sh_y = glm::vec4(dir * ray_y, ray_y);
 
+  const auto safe_gradient = std::isfinite(gradient) ? std::max(gradient, 0.0f) : 0.0f;
+  const auto lag_scale = std::clamp(
+    1.0f - std::max(safe_gradient - GRADIENT_DEAD_ZONE, 0.0f) * GRADIENT_GAIN,
+    0.0f,
+    1.0f
+  );
+
   const auto history = std::max(history_samples, 1.0f);
-  const auto n_old = std::min(cell.sample_count, history);
+  const auto n_old = std::min(cell.sample_count, history) * lag_scale;
   const auto w = 1.0f / (n_old + 1.0f);
   return {
     .sh_y = glm::mix(cell.sh_y, ray_sh_y, w),
@@ -1611,6 +1623,9 @@ TEST_F(RTGIHashGridGPUTest, IntegrateBlendsRaysIntoCells) {
     std::string_view name = {};
     glm::vec3 radiance = {};
     f32 sample_count = 0.0f;
+    glm::vec4 sh_y = glm::vec4(0.2f, 0.1f, -0.1f, 0.5f);
+    glm::vec2 co_cg = glm::vec2(0.05f, -0.02f);
+    f32 gradient = 0.0f;
   };
 
   const auto cases = std::array{
@@ -1618,7 +1633,34 @@ TEST_F(RTGIHashGridGPUTest, IntegrateBlendsRaysIntoCells) {
     Case{"at history", glm::vec3(0.8f, 0.4f, 0.2f), 32.0f},
     Case{"past history", glm::vec3(0.8f, 0.4f, 0.2f), 50.0f},
     Case{"firefly clamped", bright, 8.0f},
-    Case{"firefly below 4 samples", bright, 3.0f},
+    Case{"firefly clamped at 3 samples", bright, 3.0f},
+    Case{"no reference takes the sample whole", bright, 0.0f, glm::vec4(0.0f), glm::vec2(0.0f)},
+    Case{"inherited mean is a reference", bright, 0.0f, glm::vec4(0.2f, 0.1f, -0.1f, 0.5f), glm::vec2(0.0f)},
+    Case{
+      "gradient halves the history",
+      glm::vec3(0.8f, 0.4f, 0.2f),
+      20.0f,
+      glm::vec4(0.2f, 0.1f, -0.1f, 0.5f),
+      glm::vec2(0.0f),
+      0.27f
+    },
+    Case{
+      "gradient drops the history",
+      glm::vec3(0.8f, 0.4f, 0.2f),
+      20.0f,
+      glm::vec4(0.2f, 0.1f, -0.1f, 0.5f),
+      glm::vec2(0.0f),
+      1.0f
+    },
+    Case{
+      "gradient inside the dead zone",
+      glm::vec3(0.8f, 0.4f, 0.2f),
+      20.0f,
+      glm::vec4(0.2f, 0.1f, -0.1f, 0.5f),
+      glm::vec2(0.0f),
+      0.02f
+    },
+    Case{"nan gradient", glm::vec3(0.8f, 0.4f, 0.2f), 20.0f, glm::vec4(0.2f, 0.1f, -0.1f, 0.5f), glm::vec2(0.0f), nan},
     Case{"nan", glm::vec3(nan, 0.4f, 0.2f), 10.0f},
     Case{"inf", glm::vec3(inf, inf, 0.2f), 10.0f},
   };
@@ -1628,12 +1670,15 @@ TEST_F(RTGIHashGridGPUTest, IntegrateBlendsRaysIntoCells) {
   auto results = std::vector<GPU::RTGIHashGridTraceResult>{};
   for (auto i = 0_u32; i < cases.size(); i++) {
     auto cell = make_cell(1, GPU::RTGI_HASH_GRID_CELL_HAS_SAMPLE, cases[i].sample_count);
-    cell.sh_y = glm::vec4(0.2f, 0.1f, -0.1f, 0.5f);
-    cell.co_cg = glm::vec2(0.05f, -0.02f);
+    cell.sh_y = cases[i].sh_y;
+    cell.co_cg = cases[i].co_cg;
     slots.push_back(2000 + 17 * i);
     add_cell(state, slots.back(), cell);
     results.push_back(
-      {.radiance = cases[i].radiance, .packed_dir = compress_normal_32(direction), .cell = slots.back()}
+      {.radiance = cases[i].radiance,
+       .packed_dir = compress_normal_32(direction),
+       .cell = slots.back(),
+       .gradient = cases[i].gradient}
     );
   }
 
@@ -1666,7 +1711,7 @@ TEST_F(RTGIHashGridGPUTest, IntegrateBlendsRaysIntoCells) {
   for (auto i = 0_u32; i < cases.size(); i++) {
     const auto& before = state.cells[slots[i]];
     const auto& after = output.cells[slots[i]];
-    const auto expected = expected_integrate(before, cases[i].radiance, direction, history);
+    const auto expected = expected_integrate(before, cases[i].radiance, direction, cases[i].gradient, history);
     const auto name = std::string(cases[i].name);
     EXPECT_TRUE(is_finite(after.sh_y) && is_finite(after.co_cg)) << name;
     EXPECT_TRUE(std::isfinite(after.sample_count)) << name;
@@ -1690,13 +1735,94 @@ TEST_F(RTGIHashGridGPUTest, IntegrateBlendsRaysIntoCells) {
 
   // the ray's y is 450, the clamp keeps it at 8 * 0.5
   EXPECT_NEAR(output.cells[slots[3]].sh_y.w, 0.5f + (4.0f - 0.5f) / 9.0f, 1.0e-4f);
-  EXPECT_NEAR(output.cells[slots[4]].sh_y.w, 0.5f + (450.0f - 0.5f) / 4.0f, 1.0e-2f);
+  EXPECT_NEAR(output.cells[slots[4]].sh_y.w, 0.5f + (4.0f - 0.5f) / 4.0f, 1.0e-4f);
+
+  // no sample and no mean to compare against, so nothing is clamped
+  EXPECT_NEAR(output.cells[slots[5]].sh_y.w, 450.0f, 1.0e-2f);
+  EXPECT_FLOAT_EQ(output.cells[slots[5]].sample_count, 1.0f);
+  EXPECT_NEAR(output.cells[slots[6]].sh_y.w, 4.0f, 1.0e-4f);
+
+  // a ray luminance of 0.45 against a mean of 0.5
+  EXPECT_NEAR(output.cells[slots[7]].sample_count, 11.0f, 1.0e-3f);
+  EXPECT_NEAR(output.cells[slots[7]].sh_y.w, 0.5f + (0.45f - 0.5f) / 11.0f, 1.0e-4f);
+  EXPECT_FLOAT_EQ(output.cells[slots[8]].sample_count, 1.0f);
+  EXPECT_NEAR(output.cells[slots[8]].sh_y.w, 0.45f, 1.0e-4f);
+  EXPECT_FLOAT_EQ(output.cells[slots[9]].sample_count, 21.0f);
+  EXPECT_FLOAT_EQ(output.cells[slots[10]].sample_count, 21.0f);
 
   EXPECT_EQ(output.cells[filler_slot].sh_y, filler.sh_y);
   EXPECT_EQ(output.cells[filler_slot].co_cg, filler.co_cg);
   EXPECT_EQ(output.cells[filler_slot].sample_count, filler.sample_count);
   EXPECT_EQ(output.cells[filler_slot + 17].sh_y, bystander.sh_y);
   EXPECT_EQ(output.cells[filler_slot + 17].frames_untouched, 1u);
+}
+
+TEST_F(RTGIHashGridGPUTest, IntegrateFollowsLightingChanges) {
+  constexpr auto history = 32.0f;
+  constexpr auto slot = 3000_u32;
+  const auto direction = glm::vec3(0.0f, 1.0f, 0.0f);
+
+  // feeds one grey sample per frame into a converged cell and returns the cell's mean luminance after each one
+  const auto follow = [&](f32 start_y, f32 sample_y, f32 gradient, usize frames) {
+    auto state = SyntheticState{};
+    auto cell = make_cell(1, GPU::RTGI_HASH_GRID_CELL_HAS_SAMPLE, history);
+    cell.sh_y = glm::vec4(0.0f, 0.0f, 0.0f, start_y);
+    add_cell(state, slot, cell);
+
+    auto trajectory = std::vector<f32>{};
+    for (usize frame = 0; frame < frames; frame++) {
+      state.cells[slot].hit_count = 1;
+      state.cells[slot].flags = GPU::RTGI_HASH_GRID_CELL_HAS_SAMPLE;
+      const auto result = GPU::RTGIHashGridTraceResult{
+        .radiance = glm::vec3(sample_y),
+        .packed_dir = compress_normal_32(direction),
+        .cell = slot,
+        .gradient = gradient,
+      };
+      auto output = run(
+        FrameInput{},
+        {.history = history,
+         .budget = 1,
+         .is_tracing = true,
+         .cells = &state.cells,
+         .keys = &state.keys,
+         .trace_results = std::span{&result, 1}}
+      );
+      EXPECT_EQ(output.cells.size(), GPU::RTGI_HASH_GRID_CAPACITY);
+      if (output.cells.size() != GPU::RTGI_HASH_GRID_CAPACITY) {
+        break;
+      }
+
+      EXPECT_EQ(output.counters.trace_count, 1u);
+      state.cells = std::move(output.cells);
+      state.keys = std::move(output.keys);
+      trajectory.push_back(state.cells[slot].sh_y.w);
+    }
+
+    return trajectory;
+  };
+
+  const auto describe = [](std::span<const f32> trajectory) {
+    auto text = std::string{"trajectory"};
+    for (const auto value : trajectory) {
+      text += " " + std::to_string(value);
+    }
+
+    return text;
+  };
+
+  // a gradient this large drops the history, so the cell turns into the running mean of the new lighting
+  const auto changed = follow(1.0f, 0.05f, 0.95f, 3);
+  ASSERT_EQ(changed.size(), 3u);
+  EXPECT_NEAR(changed.back(), 0.05f, 0.005f) << describe(changed);
+
+  const auto unchanged = follow(1.0f, 0.05f, 0.0f, 1);
+  ASSERT_EQ(unchanged.size(), 1u);
+  auto reference = make_cell(1, GPU::RTGI_HASH_GRID_CELL_HAS_SAMPLE, history);
+  reference.sh_y = glm::vec4(0.0f, 0.0f, 0.0f, 1.0f);
+  const auto expected = expected_integrate(reference, glm::vec3(0.05f), direction, 0.0f, history);
+  EXPECT_NEAR(unchanged.front(), expected.sh_y.w, 1.0e-5f);
+  EXPECT_NEAR(unchanged.front(), 1.0f + (0.05f - 1.0f) / (history + 1.0f), 1.0e-5f);
 }
 
 // every cell that got pixels has a sample, and its position and normal come from one of its pixels

@@ -25,6 +25,9 @@ import rtgi_common;
 [[vk::binding(19, 0)]] Texture2D<f32x4> revive_diffuse_image;
 [[vk::binding(20, 0)]] Texture2D<f32x4> revive_diffuse2_image;
 
+static const f32 RTGI_FAST_CLAMP_MIN_RELATIVE_STD = 0.25;
+static const f32 RTGI_FAST_CLAMP_SPATIAL_TOLERANCE = 1.0;
+
 [[shader("compute")]]
 [numthreads(16, 16, 1)]
 func cs_main(u32x2 half_pixel : SV_DispatchThreadID, uniform RTGISettings settings) {
@@ -128,7 +131,7 @@ func cs_main(u32x2 half_pixel : SV_DispatchThreadID, uniform RTGISettings settin
     if (is_revived) {
         reprojected_diffuse = revive_diffuse;
         reprojected_diffuse2 = revive_diffuse2.xy;
-        reprojected_fast = f32x2(revive_diffuse.w, 0.0);
+        reprojected_fast = f32x2(revive_diffuse.w, RTGI_FAST_CLAMP_MIN_RELATIVE_STD * RTGI_FAST_CLAMP_MIN_RELATIVE_STD);
         reprojected_fast_frames = 15.0;
     }
 
@@ -144,9 +147,17 @@ func cs_main(u32x2 half_pixel : SV_DispatchThreadID, uniform RTGISettings settin
     let reprojected_fast_mean = reprojected_fast.x;
     let reprojected_fast_variance = reprojected_fast.y;
 
-    // temporal firefly clamp on the fast brightness only, skipped on disocclusion where there is no valid mean
+    let raw_perceptual_radiance = perceptual_radiance_image.Load(load);
+    let is_new_perceptual_radiance_invalid = isinf(raw_perceptual_radiance);
+    let new_perceptual_radiance = select(is_new_perceptual_radiance_invalid, 0.0, raw_perceptual_radiance);
+
+    // temporal firefly clamp on the fast brightness only, skipped on disocclusion where there is no valid mean. the
+    // current neighbourhood also lifts the ceiling, so an area that brightens as a whole is not held back by a dark
+    // fast history while a lone bright pixel among dark neighbours still is
     let is_fast_clamping = and(!is_disocclusion, accumulated_fast_frames > fast_history_frames);
-    let brightness_ratio = reprojected_fast_mean * (1.0 + sqrt(reprojected_fast_variance) * settings.temporal_firefly_std_dev_clamp) / max(new_diffuse.w, 1.0e-8);
+    let temporal_ceiling = reprojected_fast_mean * (1.0 + max(sqrt(reprojected_fast_variance), RTGI_FAST_CLAMP_MIN_RELATIVE_STD) * settings.temporal_firefly_std_dev_clamp);
+    let spatial_ceiling = select(is_new_perceptual_radiance_invalid, 0.0, exp(new_perceptual_radiance + RTGI_FAST_CLAMP_SPATIAL_TOLERANCE));
+    let brightness_ratio = max(temporal_ceiling, spatial_ceiling) / max(new_diffuse.w, 1.0e-8);
     let new_fast_brightness = new_diffuse.w * select(is_fast_clamping, min(1.0, brightness_ratio), 1.0);
 
     let accumulated_fast_mean = select(is_disocclusion, new_fast_brightness, lerp(reprojected_fast_mean, new_fast_brightness, fast_blend_factor));
@@ -161,10 +172,6 @@ func cs_main(u32x2 half_pixel : SV_DispatchThreadID, uniform RTGISettings settin
     let slow_history_mean = reprojected_diffuse.w;
     let slow_to_fast_mean_ratio = max(slow_history_mean, accumulated_fast_mean) / (min(slow_history_mean, accumulated_fast_mean) + 0.00000001);
     let fast_mean_diff_scaling = com::square(1.0 / max(1.0, slow_to_fast_mean_ratio));
-
-    let raw_perceptual_radiance = perceptual_radiance_image.Load(load);
-    let is_new_perceptual_radiance_invalid = isinf(raw_perceptual_radiance);
-    let new_perceptual_radiance = select(is_new_perceptual_radiance_invalid, 0.0, raw_perceptual_radiance);
 
     // no ray this frame and valid or revived history, the reprojected history passes straight through. a revived
     // pixel has no guide history, so it takes this frame's guides like any disocclusion
@@ -205,7 +212,10 @@ func cs_main(u32x2 half_pixel : SV_DispatchThreadID, uniform RTGISettings settin
         lerp(reprojected_perceptual_radiance, new_perceptual_radiance, select(is_new_perceptual_radiance_invalid, 0.0, guide_blend))
     );
 
-    sample_count_image[half_pixel] = rtgi_pack_sample_counts(accumulated_sample_count, accumulated_fast_frames);
+    // an anti-lag drop keeps the shorter history it blended with, so the pixel asks for extra rays and the blurs treat
+    // it as converging
+    let stored_sample_count = min(accumulated_sample_count, max(history_confidence, rays_shot));
+    sample_count_image[half_pixel] = rtgi_pack_sample_counts(stored_sample_count, accumulated_fast_frames);
     diffuse_image[half_pixel] = accumulated_diffuse;
     diffuse2_image[half_pixel] = accumulated_diffuse2;
     fast_history_image[half_pixel] = f32x2(accumulated_fast_mean, accumulated_fast_relative_variance);

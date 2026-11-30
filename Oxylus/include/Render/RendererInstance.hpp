@@ -951,6 +951,7 @@ struct RTGIContext {
   vir::ValueID resolved_diffuse = vir::ValueID::Invalid;
   vir::ValueID hash_grid_buffer = vir::ValueID::Invalid;
   vir::ValueID hash_grid_keys_buffer = vir::ValueID::Invalid;
+  vir::ValueID hash_grid_gradients_buffer = vir::ValueID::Invalid;
   vir::ValueID hash_grid_debug = vir::ValueID::Invalid;
 };
 
@@ -1152,6 +1153,7 @@ struct RTGIVariables {
   vir::ValueID previous_temporal_perceptual_radiance = vir::ValueID::Invalid;
   vir::ValueID hash_grid = vir::ValueID::Invalid;
   vir::ValueID hash_grid_keys = vir::ValueID::Invalid;
+  vir::ValueID hash_grid_gradients = vir::ValueID::Invalid;
   vir::ValueID trace_push = vir::ValueID::Invalid;
   vir::ValueID trace_groups = vir::ValueID::Invalid;
   vir::ValueID settings = vir::ValueID::Invalid;
@@ -1861,6 +1863,7 @@ private:
   std::array<Texture, 2> rtgi_temporal_perceptual_radiance{};
   BufferID rtgi_hash_grid = BufferID::Invalid;
   BufferID rtgi_hash_grid_keys = BufferID::Invalid;
+  BufferID rtgi_hash_grid_gradients = BufferID::Invalid;
 
   Texture vsm_virtual_page_table = {};
   Texture vsm_pointspot_virtual_page_table = {};
