@@ -24,6 +24,7 @@ import rtgi_common;
 [[vk::binding(18, 0)]] RWTexture2D<f32> perceptual_radiance_history_image;
 [[vk::binding(19, 0)]] Texture2D<f32x4> revive_diffuse_image;
 [[vk::binding(20, 0)]] Texture2D<f32x4> revive_diffuse2_image;
+[[vk::binding(21, 0)]] Texture2D<f32> gradient_lambda_image;
 
 static const f32 RTGI_FAST_CLAMP_MIN_RELATIVE_STD = 0.25;
 static const f32 RTGI_FAST_CLAMP_SPATIAL_TOLERANCE = 1.0;
@@ -50,7 +51,31 @@ func cs_main(u32x2 half_pixel : SV_DispatchThreadID, uniform RTGISettings settin
     // the reproject pass stashed the parallax penalty in the fast field
     let parallax_penalty = rtgi_unpack_fast_count(packed_carry) * (1.0 / 15.0);
     let rays_shot = f32(ray_count_image.Load(load));
-    let accumulated_sample_count = rtgi_accumulate_sample_count(carry_sample_count, rays_shot, settings.max_temporal_samples);
+
+    // the gradient lambda lives at stratum resolution, a pixel takes the largest of its four nearest strata so a
+    // silhouette next to a stratum that saw no change still resets
+    let strata_size = rtgi_gradient_strata_size(settings.half_size);
+    let lambda_filter = com::bilinear_filter(
+        (f32x2(half_pixel) + 0.5) / f32x2(strata_size * RTGI_GRADIENT_STRATUM),
+        f32x2(strata_size)
+    );
+    let lambda_origin = i32x2(lambda_filter.origin);
+    let max_stratum = i32x2(strata_size) - 1;
+    let gradient_lambda = max(
+        max(
+            gradient_lambda_image.Load(i32x3(clamp(lambda_origin, i32x2(0), max_stratum), 0)),
+            gradient_lambda_image.Load(i32x3(clamp(lambda_origin + i32x2(1, 0), i32x2(0), max_stratum), 0))
+        ),
+        max(
+            gradient_lambda_image.Load(i32x3(clamp(lambda_origin + i32x2(0, 1), i32x2(0), max_stratum), 0)),
+            gradient_lambda_image.Load(i32x3(clamp(lambda_origin + i32x2(1, 1), i32x2(0), max_stratum), 0))
+        )
+    );
+    let accumulated_sample_count = rtgi_accumulate_sample_count(
+        carry_sample_count * (1.0 - gradient_lambda),
+        rays_shot,
+        settings.max_temporal_samples
+    );
 
     let origin = i32x2(reproject_corner_image.Load(load)) - 1;
     let sample_weights = reproject_weights_image.Load(load);
@@ -59,7 +84,7 @@ func cs_main(u32x2 half_pixel : SV_DispatchThreadID, uniform RTGISettings settin
 
     var revive_diffuse = f32x4(0.0);
     var revive_diffuse2 = f32x4(0.0);
-    if (settings.hash_grid_disocclusion_fill != 0u) {
+    if ((settings.flags & RTGI_SETTINGS_FLAG_HASH_GRID_DISOCCLUSION_FILL) != 0u) {
         revive_diffuse = revive_diffuse_image.Load(load);
         revive_diffuse2 = revive_diffuse2_image.Load(load);
     }

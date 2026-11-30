@@ -295,6 +295,27 @@ auto RendererInstance::apply_debug_view(
 
       return dst;
     }
+    case GPU::DebugView::RTGIGradient: {
+      if (!shape.has_rtgi_temporal_gradients) {
+        return dst;
+      }
+
+      std::tie(dst, context.rtgi_gradient_attachment) = std::tuple_cat( //
+        module
+          .begin_rendering(
+            {{dst, vir::Access::ColorWrite}, {context.rtgi_gradient_attachment, vir::Access::FragmentSampled}}
+          )
+          .with_name("rtgi gradient debug pass")
+          .bind_graphics_pipeline(render_context.pipeline("rtgi_debug_gradient"))
+          .set_viewport(0, vir::Rect2D::framebuffer())
+          .set_scissor(0, vir::Rect2D::framebuffer())
+          .bind_image(0, 0, context.rtgi_gradient_attachment)
+          .draw(3, 1)
+          .end_rendering()
+      );
+
+      return dst;
+    }
     case GPU::DebugView::RTGIHashGridCells   :
     case GPU::DebugView::RTGIHashGridRadiance:
     case GPU::DebugView::RTGIHashGridSamples : {

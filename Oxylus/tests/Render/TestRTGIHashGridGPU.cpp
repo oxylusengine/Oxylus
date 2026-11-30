@@ -38,6 +38,8 @@
 namespace ox {
 constexpr static auto HALF_SIZE = 64_u32;
 constexpr static auto HALF_PIXELS = HALF_SIZE * HALF_SIZE;
+constexpr static auto STRATA_SIZE = (HALF_SIZE + GPU::RTGI_GRADIENT_STRATUM - 1) / GPU::RTGI_GRADIENT_STRATUM;
+constexpr static auto SCREEN_HISTORY = 16.0f;
 constexpr static auto CELL_SIZE_PX = 4.0f;
 constexpr static auto MIN_CELL_SIZE = 0.05f;
 constexpr static auto INVALID_CELL = GPU::RTGI_HASH_GRID_INVALID_CELL;
@@ -357,13 +359,10 @@ static auto expected_integrate(
 struct WallShading {
   glm::vec4 sh_y = {};
   glm::vec2 co_cg = {};
-  f32 sample_count = 0.0f;
 };
 
-constexpr static auto WALL_A = WallShading{
-  glm::vec4(0.125f, 0.25f, 0.375f, 0.5f), glm::vec2(0.0625f, -0.03125f), 20.0f
-};
-constexpr static auto WALL_B = WallShading{glm::vec4(0.5f, 0.0f, -0.25f, 1.0f), glm::vec2(-0.125f, 0.25f), 8.0f};
+constexpr static auto WALL_A = WallShading{glm::vec4(0.125f, 0.25f, 0.375f, 0.5f), glm::vec2(0.0625f, -0.03125f)};
+constexpr static auto WALL_B = WallShading{glm::vec4(0.5f, 0.0f, -0.25f, 1.0f), glm::vec2(-0.125f, 0.25f)};
 
 constexpr static auto WALL_A_NORMAL = glm::vec3(0.0f, 0.0f, 1.0f);
 constexpr static auto WALL_B_NORMAL = glm::vec3(-1.0f, 0.0f, 0.0f);
@@ -376,7 +375,8 @@ struct FrameInput {
   std::vector<u32> face_normal = std::vector<u32>(HALF_PIXELS, 0);
   std::vector<u16> diffuse = std::vector<u16>(HALF_PIXELS * 4, 0);
   std::vector<u16> diffuse2 = std::vector<u16>(HALF_PIXELS * 2, 0);
-  std::vector<u16> sample_count = std::vector<u16>(HALF_PIXELS, 0);
+  std::vector<u8> ray_count = std::vector<u8>(HALF_PIXELS, 0);
+  std::vector<u16> lambda = std::vector<u16>(STRATA_SIZE * STRATA_SIZE, 0);
   std::vector<Surface> surface = std::vector<Surface>(HALF_PIXELS, Surface::Sky);
   std::vector<glm::vec3> position = std::vector<glm::vec3>(HALF_PIXELS, glm::vec3(0.0f));
   std::vector<glm::vec3> normal = std::vector<glm::vec3>(HALF_PIXELS, glm::vec3(0.0f));
@@ -408,10 +408,6 @@ struct RunOptions {
   std::span<const GPU::RTGIHashGridTraceResult> trace_results = {};
 };
 
-static auto pack_sample_count(f32 normal_count) -> u16 {
-  return static_cast<u16>(static_cast<u32>(std::round(normal_count * 4.0f)) | (12u << 10u));
-}
-
 static auto wall_shading(Surface surface) -> const WallShading& { return surface == Surface::WallB ? WALL_B : WALL_A; }
 
 static auto wall_normal(Surface surface) -> glm::vec3 {
@@ -432,7 +428,11 @@ static auto set_shading(FrameInput& input, u32 index, const WallShading& shading
     input.diffuse2[index * 2 + static_cast<u32>(c)] = glm::packHalf1x16(shading.co_cg[c]);
   }
 
-  input.sample_count[index] = pack_sample_count(shading.sample_count);
+  input.ray_count[index] = 1;
+}
+
+static auto set_lambda(FrameInput& input, f32 lambda) -> void {
+  std::ranges::fill(input.lambda, glm::packHalf1x16(lambda));
 }
 
 static auto set_pixel(FrameInput& input, u32 x, u32 y, Surface surface, glm::vec3 position, glm::vec3 normal) -> void {
@@ -691,9 +691,9 @@ protected:
     return *buffer;
   }
 
-  auto allocate_image(vir::Format format, vir::ImageUsageFlags usage) -> vir::Image {
+  auto allocate_image(vir::Format format, vir::ImageUsageFlags usage, u32 size = HALF_SIZE) -> vir::Image {
     const auto image = render->persistent->allocate_image({
-      .extent = {HALF_SIZE, HALF_SIZE, 1},
+      .extent = {size, size, 1},
       .format = format,
       .usage = usage,
       .view_type = vir::ImageViewType::e2D,
@@ -707,11 +707,12 @@ protected:
     return *image;
   }
 
-  auto upload_image(vir::Module& module, vir::Format format, std::span<const u8> data) -> vir::ValueID {
+  auto upload_image(vir::Module& module, vir::Format format, std::span<const u8> data, u32 size = HALF_SIZE)
+    -> vir::ValueID {
     auto staging = allocate_buffer(data.size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, vir::MemoryLocation::CpuToGpu);
     EXPECT_TRUE(staging.write_bytes(0, data));
     EXPECT_TRUE(render->persistent->flush_buffer(staging));
-    const auto image = allocate_image(format, vir::ImageUsageFlags::Sampled | vir::ImageUsageFlags::TransferDst);
+    const auto image = allocate_image(format, vir::ImageUsageFlags::Sampled | vir::ImageUsageFlags::TransferDst, size);
     return module.copy_buffer_to_image(
       module.import_buffer(staging, vir::Access::HostWrite),
       module.import_image(image, VK_IMAGE_LAYOUT_UNDEFINED, vir::Access::None)
@@ -828,7 +829,8 @@ protected:
     auto face_normal = upload_image(module, vir::Format::R32Uint, bytes(input.face_normal));
     auto diffuse = upload_image(module, vir::Format::RGBA16Sfloat, bytes(input.diffuse));
     auto diffuse2 = upload_image(module, vir::Format::RG16Sfloat, bytes(input.diffuse2));
-    auto sample_count = upload_image(module, vir::Format::R16Uint, bytes(input.sample_count));
+    auto ray_count = upload_image(module, vir::Format::R8Uint, bytes(input.ray_count));
+    auto lambda = upload_image(module, vir::Format::R16Sfloat, bytes(input.lambda), STRATA_SIZE);
     const auto pixel_cell_image = allocate_image(
       vir::Format::RGBA32Uint,
       vir::ImageUsageFlags::Storage | vir::ImageUsageFlags::Sampled | vir::ImageUsageFlags::TransferSrc
@@ -918,7 +920,7 @@ protected:
         .end_compute()
     );
 
-    std::tie(cells, counters, segment_cells, pixel_list, diffuse, diffuse2, sample_count) = std::tuple_cat( //
+    std::tie(cells, counters, segment_cells, pixel_list, diffuse, diffuse2, ray_count, lambda) = std::tuple_cat( //
       module
         .begin_compute(
           {{cells, vir::Access::ComputeRW},
@@ -927,7 +929,8 @@ protected:
            {pixel_list, vir::Access::ComputeRead},
            {diffuse, vir::Access::ComputeSampled},
            {diffuse2, vir::Access::ComputeSampled},
-           {sample_count, vir::Access::ComputeSampled}}
+           {ray_count, vir::Access::ComputeSampled},
+           {lambda, vir::Access::ComputeSampled}}
         )
         .with_name("rtgi hash grid blend")
         .bind_compute_pipeline(render->pipeline("rtgi_hash_grid_blend"))
@@ -937,7 +940,8 @@ protected:
         .bind_buffer(0, 7, pixel_list)
         .bind_image(0, 9, diffuse)
         .bind_image(0, 10, diffuse2)
-        .bind_image(0, 11, sample_count)
+        .bind_image(0, 11, ray_count)
+        .bind_image(0, 15, lambda)
         .push_constants(settings)
         .dispatch_invocations(GPU::RTGI_HASH_GRID_CAPACITY, 1, 1)
         .end_compute()
@@ -1173,14 +1177,16 @@ static auto is_finite(const T& value) -> bool {
   return is_all_finite;
 }
 
-static auto is_shading(const GPU::RTGIHashGridCell& cell, const WallShading& shading) -> bool {
-  auto is_match = is_close(cell.sample_count, shading.sample_count);
+static auto is_shading(
+  const GPU::RTGIHashGridCell& cell, const WallShading& shading, f32 sample_count = 1.0f, f32 tolerance = 1.0e-6f
+) -> bool {
+  auto is_match = is_close(cell.sample_count, sample_count, tolerance);
   for (auto c = 0; c < 4; c++) {
-    is_match = is_match && is_close(cell.sh_y[c], shading.sh_y[c]);
+    is_match = is_match && is_close(cell.sh_y[c], shading.sh_y[c], tolerance);
   }
 
   for (auto c = 0; c < 2; c++) {
-    is_match = is_match && is_close(cell.co_cg[c], shading.co_cg[c]);
+    is_match = is_match && is_close(cell.co_cg[c], shading.co_cg[c], tolerance);
   }
 
   return is_match;
@@ -1338,7 +1344,6 @@ TEST_F(RTGIHashGridGPUTest, BlendRegionPixelsCountIntoBothCascades) {
       static_cast<f32>((index * 13u) % 61u) / 64.0f - 0.5f,
       static_cast<f32>((index * 17u) % 53u) / 64.0f - 0.25f
     );
-    shading.sample_count = 1.0f + static_cast<f32>(index % 32u) * 0.25f;
     set_shading(input, index, shading);
   }
 
@@ -1353,7 +1358,6 @@ TEST_F(RTGIHashGridGPUTest, BlendRegionPixelsCountIntoBothCascades) {
   struct Sum {
     glm::dvec4 sh_y = {};
     glm::dvec2 co_cg = {};
-    f64 sample_count = 0.0;
     u32 count = 0;
   };
 
@@ -1362,7 +1366,6 @@ TEST_F(RTGIHashGridGPUTest, BlendRegionPixelsCountIntoBothCascades) {
     auto& sum = sums[slot];
     sum.sh_y += glm::dvec4(input.shading[index].sh_y);
     sum.co_cg += glm::dvec2(input.shading[index].co_cg);
-    sum.sample_count += static_cast<f64>(input.shading[index].sample_count);
     sum.count++;
   };
   for (auto index = 0_u32; index < HALF_PIXELS; index++) {
@@ -1390,11 +1393,106 @@ TEST_F(RTGIHashGridGPUTest, BlendRegionPixelsCountIntoBothCascades) {
       EXPECT_TRUE(is_close(cell.co_cg[c], static_cast<f32>(sum.co_cg[c] / n), 1.0e-5f)) << "cell " << slot;
     }
 
-    const auto expected_count = std::max(static_cast<f32>(sum.sample_count / n), 0.25f);
-    EXPECT_TRUE(is_close(cell.sample_count, expected_count, 1.0e-5f)) << "cell " << slot;
+    EXPECT_FLOAT_EQ(cell.sample_count, 1.0f) << "cell " << slot;
   }
 
   std::fprintf(stderr, "blend region: %u blended pixels, %zu cells\n", blended, sums.size());
+}
+
+// a second frame over cells that already hold a screen history of 16 frames and a different mean
+TEST_F(RTGIHashGridGPUTest, BlendFollowsTheFrameSignal) {
+  auto input = make_flat_wall();
+  const auto first = run(input);
+  ASSERT_EQ(first.cells.size(), GPU::RTGI_HASH_GRID_CAPACITY);
+  const auto live = occupied_slots(first.keys);
+  ASSERT_FALSE(live.empty());
+  for (const auto slot : live) {
+    EXPECT_TRUE(is_shading(first.cells[slot], WALL_A, 1.0f)) << "cell " << slot;
+  }
+
+  auto cells = first.cells;
+  for (const auto slot : live) {
+    cells[slot].sh_y = glm::vec4(1.0f, -0.5f, 2.0f, 3.0f);
+    cells[slot].co_cg = glm::vec2(0.5f, 0.25f);
+    cells[slot].sample_count = SCREEN_HISTORY;
+  }
+
+  const auto second = run(input, {.cells = &cells, .keys = &first.keys});
+  ASSERT_EQ(second.cells.size(), GPU::RTGI_HASH_GRID_CAPACITY);
+  ASSERT_EQ(occupied_slots(second.keys), live);
+  const auto w = 1.0f / (SCREEN_HISTORY + 1.0f);
+  for (const auto slot : live) {
+    const auto& cell = second.cells[slot];
+    EXPECT_FLOAT_EQ(cell.sample_count, SCREEN_HISTORY) << "cell " << slot;
+    for (auto c = 0; c < 4; c++) {
+      EXPECT_TRUE(is_close(cell.sh_y[c], glm::mix(cells[slot].sh_y[c], WALL_A.sh_y[c], w), 1.0e-5f))
+        << "cell " << slot << " sh_y." << c << " " << cell.sh_y[c];
+    }
+
+    for (auto c = 0; c < 2; c++) {
+      EXPECT_TRUE(is_close(cell.co_cg[c], glm::mix(cells[slot].co_cg[c], WALL_A.co_cg[c], w), 1.0e-5f))
+        << "cell " << slot << " co_cg." << c << " " << cell.co_cg[c];
+    }
+  }
+
+  set_lambda(input, 1.0f);
+  const auto changed = run(input, {.cells = &cells, .keys = &first.keys});
+  ASSERT_EQ(changed.cells.size(), GPU::RTGI_HASH_GRID_CAPACITY);
+  for (const auto slot : live) {
+    EXPECT_TRUE(is_shading(changed.cells[slot], WALL_A, 1.0f, 1.0e-4f)) << "cell " << slot;
+  }
+
+  // the same signal again keeps the mean and counts up
+  const auto repeated = run(make_flat_wall(), {.cells = &first.cells, .keys = &first.keys});
+  ASSERT_EQ(repeated.cells.size(), GPU::RTGI_HASH_GRID_CAPACITY);
+  for (const auto slot : live) {
+    EXPECT_TRUE(is_shading(repeated.cells[slot], WALL_A, 2.0f)) << "cell " << slot;
+  }
+}
+
+TEST_F(RTGIHashGridGPUTest, BlendIgnoresPixelsWithoutRays) {
+  auto input = make_flat_wall();
+  auto bogus = 0_u32;
+  for (auto y = 0_u32; y < HALF_SIZE; y += 8) {
+    for (auto x = 0_u32; x < HALF_SIZE; x += 8) {
+      const auto index = y * HALF_SIZE + x;
+      set_shading(input, index, WallShading{glm::vec4(100.0f), glm::vec2(50.0f)});
+      input.ray_count[index] = 0;
+      bogus++;
+    }
+  }
+
+  const auto output = run(input);
+  ASSERT_EQ(output.cells.size(), GPU::RTGI_HASH_GRID_CAPACITY);
+
+  auto valid_members = std::map<u32, u32>{};
+  auto bogus_members = std::map<u32, u32>{};
+  for (auto index = 0_u32; index < HALF_PIXELS; index++) {
+    if (output.pixel_cells[index].x == INVALID_CELL) {
+      continue;
+    }
+
+    auto& members = input.ray_count[index] > 0 ? valid_members : bogus_members;
+    members[output.pixel_cells[index].x]++;
+    if (output.pixel_cells[index].z != INVALID_CELL) {
+      members[output.pixel_cells[index].z]++;
+    }
+  }
+
+  auto mixed = 0_u32;
+  for (const auto& [slot, count] : bogus_members) {
+    if (valid_members.contains(slot)) {
+      mixed++;
+      EXPECT_TRUE(is_shading(output.cells[slot], WALL_A)) << "cell " << slot;
+      continue;
+    }
+
+    EXPECT_EQ(output.cells[slot].sample_count, 0.0f) << "cell " << slot << " only has pixels without rays";
+    EXPECT_EQ(output.cells[slot].sh_y, glm::vec4(0.0f)) << "cell " << slot;
+  }
+
+  EXPECT_GT(mixed, 0u);
+  EXPECT_GT(bogus, 0u);
 }
 
 // the debug view and the upscale look cells up per full res pixel, the query only inserts at half res pixel centres, so

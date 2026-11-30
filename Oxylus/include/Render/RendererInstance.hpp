@@ -357,6 +357,7 @@ struct FrameShape {
   bool has_rtgi = false;
   bool has_rtgi_pioneer = false;
   bool has_rtgi_hash_grid = false;
+  bool has_rtgi_temporal_gradients = false;
   bool has_tlas = false;
   bool has_debug_renderer = false;
   bool use_mesh_shaders = false;
@@ -837,6 +838,7 @@ struct DebugContext {
   vir::ValueID rtgi_ray_count_attachment = vir::ValueID::Invalid;
   vir::ValueID rtgi_firefly_factor_attachment = vir::ValueID::Invalid;
   vir::ValueID rtgi_hash_grid_debug_attachment = vir::ValueID::Invalid;
+  vir::ValueID rtgi_gradient_attachment = vir::ValueID::Invalid;
 };
 
 // Reactivity is a coverage value in [0, 1], so overlapping alpha blended draws combine as
@@ -908,6 +910,7 @@ struct SSSRContext {
 struct RTGIContext {
   constexpr static auto HISTORY_REST = vir::Access::ComputeSampled;
   constexpr static auto HASH_GRID_REST = vir::Access::ComputeRW;
+  constexpr static auto GRADIENT_REST = vir::Access::ComputeRW;
 
   vir::ValueID depth_attachment = vir::ValueID::Invalid;
   vir::ValueID albedo_attachment = vir::ValueID::Invalid;
@@ -953,6 +956,8 @@ struct RTGIContext {
   vir::ValueID hash_grid_keys_buffer = vir::ValueID::Invalid;
   vir::ValueID hash_grid_gradients_buffer = vir::ValueID::Invalid;
   vir::ValueID hash_grid_debug = vir::ValueID::Invalid;
+  vir::ValueID gradient_records_buffer = vir::ValueID::Invalid;
+  vir::ValueID gradient_lambda = vir::ValueID::Invalid;
 };
 
 struct PostProcessContext {
@@ -1154,6 +1159,7 @@ struct RTGIVariables {
   vir::ValueID hash_grid = vir::ValueID::Invalid;
   vir::ValueID hash_grid_keys = vir::ValueID::Invalid;
   vir::ValueID hash_grid_gradients = vir::ValueID::Invalid;
+  vir::ValueID gradient_records = vir::ValueID::Invalid;
   vir::ValueID trace_push = vir::ValueID::Invalid;
   vir::ValueID trace_groups = vir::ValueID::Invalid;
   vir::ValueID settings = vir::ValueID::Invalid;
@@ -1864,6 +1870,7 @@ private:
   BufferID rtgi_hash_grid = BufferID::Invalid;
   BufferID rtgi_hash_grid_keys = BufferID::Invalid;
   BufferID rtgi_hash_grid_gradients = BufferID::Invalid;
+  BufferID rtgi_gradient_records = BufferID::Invalid;
 
   Texture vsm_virtual_page_table = {};
   Texture vsm_pointspot_virtual_page_table = {};

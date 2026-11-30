@@ -18,34 +18,6 @@ static const f32 RTGI_HASH_GRID_TRACE_T_MIN_RATIO = 0.25;
 static const f32 RTGI_HASH_GRID_TRACE_MIN_PUSH_OFF = 0.25;
 static const u32 RTGI_HASH_GRID_TRACE_HIT_SALT = 0x7F4A7C15u;
 
-func rtgi_hash_grid_trace_radiance(f32x3 origin, f32x3 direction, f32 t_min, u32 hit_seed) -> f32x3 {
-    RayDesc ray;
-    ray.Origin = origin;
-    ray.Direction = direction;
-    ray.TMin = t_min;
-    ray.TMax = constants.max_distance;
-
-    RTGIPayload payload = {};
-    payload.t = RTGI_RAY_MISS_T;
-    payload.instance_id = RTGI_NO_HIT;
-    TraceRay(scene_tlas, RAY_FLAG_NONE, TLAS_MASK_GEOMETRY, 0, 0, 0, ray, payload);
-
-    var radiance = f32x3(0.0);
-    if (payload.instance_id == RTGI_NO_HIT) {
-        radiance = miss_radiance(
-            constants.atmosphere,
-            origin,
-            direction,
-            constants.sun_direction,
-            constants.ambient_color
-        );
-    } else {
-        radiance = shade_ray_hit(payload, direction, false, hit_seed);
-    }
-
-    return clamp(com::sanitize(radiance), 0.0, com::HALF_MAX) * RTGI_RADIANCE_SCALE;
-}
-
 [[shader("raygeneration")]]
 [[require(spvRayTracingKHR)]]
 func rgs_main() -> void {
@@ -78,7 +50,7 @@ func rgs_main() -> void {
     let record = gradients[cell];
     var gradient = 0.0;
     if (record.checksum == hash_grid_keys[cell]) {
-        let old_radiance = rtgi_hash_grid_trace_radiance(
+        let old_radiance = rtgi_retrace_radiance(
             record.origin,
             com::decompress_normal_32(record.packed_dir),
             record.t_min,
@@ -88,7 +60,7 @@ func rgs_main() -> void {
         gradient = abs(old_y - record.y) / max(max(old_y, record.y), 1.0e-4);
     }
 
-    let radiance = rtgi_hash_grid_trace_radiance(origin, direction, t_min, hit_seed);
+    let radiance = rtgi_retrace_radiance(origin, direction, t_min, hit_seed);
 
     RTGIHashGridGradient new_record;
     new_record.origin = origin;

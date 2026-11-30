@@ -71,7 +71,8 @@ static auto is_rtgi_debug_view(GPU::DebugView debug_view) -> bool {
     case GPU::DebugView::RTGIFireflyFactor   :
     case GPU::DebugView::RTGIHashGridCells   :
     case GPU::DebugView::RTGIHashGridRadiance:
-    case GPU::DebugView::RTGIHashGridSamples : return true;
+    case GPU::DebugView::RTGIHashGridSamples :
+    case GPU::DebugView::RTGIGradient        : return true;
     default                                  : return false;
   }
 }
@@ -632,6 +633,7 @@ auto FrameShapeHash::operator()(const FrameShape& shape) const noexcept -> u64 {
     shape.has_rtgi,
     shape.has_rtgi_pioneer,
     shape.has_rtgi_hash_grid,
+    shape.has_rtgi_temporal_gradients,
     shape.has_tlas,
     shape.has_debug_renderer,
     shape.use_mesh_shaders,
@@ -838,6 +840,7 @@ RendererInstance::~RendererInstance() {
          &rtgi_hash_grid,
          &rtgi_hash_grid_keys,
          &rtgi_hash_grid_gradients,
+         &rtgi_gradient_records,
          &vsm_page_owners_buffer,
        }) {
     if (*buffer != BufferID::Invalid) {
@@ -1272,6 +1275,7 @@ auto RendererInstance::frame_shape(
     .has_rtgi = static_cast<bool>(flags & GPU::SceneFlags::HasRTGI),
     .has_rtgi_pioneer = has_rtgi && cvar.cvar_rtgi_pioneer_guiding.as_bool(),
     .has_rtgi_hash_grid = has_rtgi && cvar.cvar_rtgi_hash_grid.as_bool(),
+    .has_rtgi_temporal_gradients = has_rtgi && cvar.cvar_rtgi_temporal_gradients.as_bool(),
     .has_tlas = has_tlas,
     .has_debug_renderer = cvar.cvar_enable_debug_renderer.as_bool(),
     .use_mesh_shaders = self.frame_data.use_mesh_shaders,
@@ -3288,6 +3292,7 @@ auto RendererInstance::record_frame(
       .rtgi_ray_count_attachment = rtgi_context.ray_count,
       .rtgi_firefly_factor_attachment = rtgi_context.firefly_factor,
       .rtgi_hash_grid_debug_attachment = rtgi_context.hash_grid_debug,
+      .rtgi_gradient_attachment = rtgi_context.gradient_lambda,
     };
     dst_attachment = self.apply_debug_view(module, recording, debug_context, dst_attachment);
     sssr_context.radiance = debug_context.sssr_reflection_attachment;
@@ -3302,6 +3307,7 @@ auto RendererInstance::record_frame(
     rtgi_context.ray_count = debug_context.rtgi_ray_count_attachment;
     rtgi_context.firefly_factor = debug_context.rtgi_firefly_factor_attachment;
     rtgi_context.hash_grid_debug = debug_context.rtgi_hash_grid_debug_attachment;
+    rtgi_context.gradient_lambda = debug_context.rtgi_gradient_attachment;
     vsm_virtual_page_table_attachment = debug_context.vsm_page_table_attachment;
     vsm_pointspot_page_table_attachment = debug_context.vsm_pointspot_page_table_attachment;
     if (module.resource_root(dst_attachment) == render_target_root) {
@@ -3410,6 +3416,8 @@ auto RendererInstance::record_frame(
           rtgi_context.previous_temporal_perceptual_radiance}) {
       module.export_to(history, RTGIContext::HISTORY_REST);
     }
+
+    module.export_to(rtgi_context.gradient_records_buffer, RTGIContext::GRADIENT_REST);
 
     if (shape.has_rtgi_hash_grid) {
       module.export_to(rtgi_context.hash_grid_buffer, RTGIContext::HASH_GRID_REST);

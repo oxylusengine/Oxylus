@@ -170,6 +170,34 @@ func shade_ray_hit(in RTGIPayload payload, f32x3 direction, bool is_touching, u3
     );
 }
 
+func rtgi_retrace_radiance(f32x3 origin, f32x3 direction, f32 t_min, u32 hit_seed) -> f32x3 {
+    RayDesc ray;
+    ray.Origin = origin;
+    ray.Direction = direction;
+    ray.TMin = t_min;
+    ray.TMax = constants.max_distance;
+
+    RTGIPayload payload = {};
+    payload.t = RTGI_RAY_MISS_T;
+    payload.instance_id = RTGI_NO_HIT;
+    TraceRay(scene_tlas, RAY_FLAG_NONE, TLAS_MASK_GEOMETRY, 0, 0, 0, ray, payload);
+
+    var radiance = f32x3(0.0);
+    if (payload.instance_id == RTGI_NO_HIT) {
+        radiance = miss_radiance(
+            constants.atmosphere,
+            origin,
+            direction,
+            constants.sun_direction,
+            constants.ambient_color
+        );
+    } else {
+        radiance = shade_ray_hit(payload, direction, false, hit_seed);
+    }
+
+    return clamp(com::sanitize(radiance), 0.0, com::HALF_MAX) * RTGI_RADIANCE_SCALE;
+}
+
 [[shader("miss")]]
 [[require(spvRayTracingKHR)]]
 func miss_main(inout RTGIPayload payload) -> void {

@@ -16,12 +16,14 @@ import rtgi_common;
 [[vk::binding(8, 0)]] Texture2D<u32x4> pixel_cell_image;
 [[vk::binding(9, 0)]] Texture2D<f32x4> diffuse_image;
 [[vk::binding(10, 0)]] Texture2D<f32x2> diffuse2_image;
-[[vk::binding(11, 0)]] [[format("r16ui")]] Texture2D<u32> sample_count_image;
+[[vk::binding(11, 0)]] [[format("r8ui")]] Texture2D<u32> ray_count_image;
 [[vk::binding(12, 0)]] RWStructuredBuffer<u32> keys;
 [[vk::binding(13, 0)]] RWStructuredBuffer<u32> candidate_cells;
 [[vk::binding(14, 0)]] StructuredBuffer<RTGIHashGridTraceResult> trace_results;
+[[vk::binding(15, 0)]] Texture2D<f32> gradient_lambda_image;
 
 static const f32 RTGI_HASH_GRID_MIN_STORED_SAMPLE_COUNT = 0.25;
+static const f32 RTGI_HASH_GRID_SCREEN_HISTORY = 16.0;
 static const f32 RTGI_HASH_GRID_GRADIENT_DEAD_ZONE = 0.02;
 static const f32 RTGI_HASH_GRID_GRADIENT_GAIN = 2.0;
 
@@ -165,8 +167,8 @@ func cs_scatter(u32x2 half_pixel : SV_DispatchThreadID, uniform RTGISettings set
     }
 }
 
-// one thread per touched cell, the cell becomes the plain mean of its pixels' temporal result. large cells visit an
-// even stride of their list with a start that rotates every frame
+// one thread per touched cell, the cell follows the mean of its pixels' fresh signal, and a gradient lambda shortens its
+// history. large cells visit an even stride of their list with a start that rotates every frame
 [[shader("compute")]]
 [numthreads(64, 1, 1)]
 func cs_blend(u32 segment : SV_DispatchThreadID, uniform RTGISettings settings) {
@@ -179,9 +181,10 @@ func cs_blend(u32 segment : SV_DispatchThreadID, uniform RTGISettings settings) 
     let list_offset = cells[slot].list_offset;
     cells[slot].pixel_count = 0u;
 
+    let strata_size = rtgi_gradient_strata_size(settings.half_size);
     var sh_y_sum = f32x4(0.0);
     var co_cg_sum = f32x2(0.0);
-    var sample_count_sum = 0.0;
+    var lambda_sum = 0.0;
     var valid_pixels = 0.0;
     let visit_count = min(pixel_count, RTGI_HASH_GRID_BLEND_MAX_PIXELS);
     let visit_start = com::lowbias32(settings.frame_index ^ segment) % max(pixel_count, 1u);
@@ -189,14 +192,16 @@ func cs_blend(u32 segment : SV_DispatchThreadID, uniform RTGISettings settings) 
         // integer arithmetic, a float stride can round down and visit one pixel twice and skip another
         let i = (v * pixel_count / visit_count + visit_start) % pixel_count;
         let packed = pixel_list[list_offset + i];
-        let load = u32x3(packed & 0xffffu, packed >> 16u, 0u);
+        let half_pixel = u32x2(packed & 0xffffu, packed >> 16u);
+        let load = u32x3(half_pixel, 0u);
         let sh_y = diffuse_image.Load(load);
         let co_cg = diffuse2_image.Load(load);
-        let is_valid = and(all(isfinite(sh_y)), all(isfinite(co_cg)));
-        let sample_count = max(rtgi_unpack_normal_count(sample_count_image.Load(load)), 0.0);
+        let is_valid = and(and(all(isfinite(sh_y)), all(isfinite(co_cg))), ray_count_image.Load(load) > 0u);
+        let stratum = min(half_pixel / RTGI_GRADIENT_STRATUM, strata_size - 1u);
+        let lambda = gradient_lambda_image.Load(u32x3(stratum, 0u));
         sh_y_sum += select(is_valid, sh_y, f32x4(0.0));
         co_cg_sum += select(is_valid, co_cg, f32x2(0.0));
-        sample_count_sum += select(is_valid, sample_count, 0.0);
+        lambda_sum += select(is_valid, lambda, 0.0);
         valid_pixels += f32(is_valid);
     }
 
@@ -204,9 +209,18 @@ func cs_blend(u32 segment : SV_DispatchThreadID, uniform RTGISettings settings) 
         return;
     }
 
-    cells[slot].sh_y = sh_y_sum / valid_pixels;
-    cells[slot].co_cg = co_cg_sum / valid_pixels;
-    cells[slot].sample_count = max(sample_count_sum / valid_pixels, RTGI_HASH_GRID_MIN_STORED_SAMPLE_COUNT);
+    let cell = cells[slot];
+    let frame_lambda = saturate(lambda_sum / valid_pixels);
+    let n_old = min(cell.sample_count, RTGI_HASH_GRID_SCREEN_HISTORY) * (1.0 - frame_lambda);
+    let w = 1.0 / (n_old + 1.0);
+    let sh_y = lerp(cell.sh_y, sh_y_sum / valid_pixels, w);
+    let co_cg = lerp(cell.co_cg, co_cg_sum / valid_pixels, w);
+    let sample_count = max(min(n_old + 1.0, RTGI_HASH_GRID_SCREEN_HISTORY), RTGI_HASH_GRID_MIN_STORED_SAMPLE_COUNT);
+
+    let is_finite = and(all(isfinite(sh_y)), all(isfinite(co_cg)));
+    cells[slot].sh_y = select(is_finite, sh_y, f32x4(0.0));
+    cells[slot].co_cg = select(is_finite, co_cg, f32x2(0.0));
+    cells[slot].sample_count = select(is_finite, sample_count, 0.0);
 }
 
 [[shader("compute")]]

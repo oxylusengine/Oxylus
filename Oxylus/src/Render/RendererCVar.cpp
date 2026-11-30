@@ -175,6 +175,18 @@ auto RendererCVar::init(this RendererCVar& self) -> void {
   );
   self.cvar_rtgi_hash_grid_trace_budget
     .init(self.system, "rr.rtgi_hash_grid_trace_budget", "rays the rtgi hash grid cell trace shoots per frame", 32768);
+  self.cvar_rtgi_temporal_gradients.init(
+    self.system,
+    "rr.rtgi_temporal_gradients",
+    "re-trace a sparse set of last frame's rtgi rays to detect lighting changes",
+    1
+  );
+  self.cvar_rtgi_temporal_gradient_gain.init(
+    self.system,
+    "rr.rtgi_temporal_gradient_gain",
+    "how strongly an rtgi lighting change shortens the history",
+    2.0f
+  );
 
   self.cvar_ddgi_enable.init(self.system, "rr.ddgi", "enable dynamic diffuse global illumination probe volumes", 1);
   self.cvar_ddgi_rays_per_probe
@@ -370,6 +382,8 @@ auto RendererCVar::to_json(this const RendererCVar& self, JsonWriter& writer) ->
   writer["hash_grid_bounce"] = self.cvar_rtgi_hash_grid_bounce.as_bool();
   writer["hash_grid_history"] = self.cvar_rtgi_hash_grid_history.get();
   writer["hash_grid_trace_budget"] = self.cvar_rtgi_hash_grid_trace_budget.get();
+  writer["temporal_gradients"] = self.cvar_rtgi_temporal_gradients.as_bool();
+  writer["temporal_gradient_gain"] = self.cvar_rtgi_temporal_gradient_gain.get();
   writer.end_obj();
 
   writer["ddgi"].begin_obj();
@@ -581,6 +595,12 @@ auto RendererCVar::from_json(this const RendererCVar& self, simdjson::ondemand::
     }
     if (auto trace_budget = rtgi_obj["hash_grid_trace_budget"]; !trace_budget.error()) {
       self.cvar_rtgi_hash_grid_trace_budget.set(static_cast<i32>(trace_budget.get_int64()));
+    }
+    if (auto temporal_gradients = rtgi_obj["temporal_gradients"]; !temporal_gradients.error()) {
+      self.cvar_rtgi_temporal_gradients.set(temporal_gradients.get_bool());
+    }
+    if (auto gradient_gain = rtgi_obj["temporal_gradient_gain"]; !gradient_gain.error()) {
+      self.cvar_rtgi_temporal_gradient_gain.set(static_cast<f32>(gradient_gain.get_double()));
     }
   }
 

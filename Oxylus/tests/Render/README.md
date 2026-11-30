@@ -40,7 +40,11 @@ normal bucket, footprint distance, cascade blend and exact lookup chain written 
   indices in each cell run 0 to count - 1, and the two corner walls land in different normal buckets and never
   share a cell
 - the blend region: a pixel with a second cascade is counted into both cells, and each cell holds the plain mean of
-  exactly the pixels whose entries name it, with a distinct value per pixel
+  exactly the pixels whose entries name it, with a distinct value per pixel. The synthetic per pixel shading stands
+  for the pre blurred diffuse images, and a fresh cell takes the frame mean whole with a sample count of 1
+- blend history: a cell with 16 screen frames moves `1/17` of the way to the frame mean, a gradient lambda of 1 makes
+  it take the frame mean whole, an unchanged signal counts the cell up by one, and pixels with a ray count of 0 never
+  contribute (a cell made only of them stays empty)
 - a grazing floor: after two frames the CPU exact chain finds a cell with samples for every full resolution floor
   pixel
 - aging: a cell no pixel or hit touches survives `max_untouched_frames` frames, then its data is zeroed and its key

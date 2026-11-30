@@ -36,7 +36,7 @@ func reproject_pixel(u32x2 half_pixel, in RTGISettings settings) -> u32 {
         sample_count_image[half_pixel] = rtgi_pack_sample_counts_sky();
         reproject_corner_image[half_pixel] = u32x2(0u);
         reproject_weights_image[half_pixel] = f32x4(0.0);
-        if (settings.hash_grid_disocclusion_fill != 0u) {
+        if ((settings.flags & RTGI_SETTINGS_FLAG_HASH_GRID_DISOCCLUSION_FILL) != 0u) {
             revive_diffuse_image[half_pixel] = f32x4(0.0);
             revive_diffuse2_image[half_pixel] = f32x4(0.0);
         }
@@ -120,7 +120,7 @@ func reproject_pixel(u32x2 half_pixel, in RTGISettings settings) -> u32 {
     // revived pixel still takes extra rays and a wrong revive corrects itself
     var is_revived = false;
     var revive_count = 0.0;
-    if (settings.hash_grid_disocclusion_fill != 0u) {
+    if ((settings.flags & RTGI_SETTINGS_FLAG_HASH_GRID_DISOCCLUSION_FILL) != 0u) {
         let sample = rtgi_hash_grid_lookup_jittered(
             keys,
             cells,

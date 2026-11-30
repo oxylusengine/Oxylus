@@ -16,6 +16,7 @@ import rtgi_common;
 [[vk::binding(20, 0)]] RWStructuredBuffer<RTGIRayResult> ray_result;
 [[vk::binding(21, 0)]] [[format("r16ui")]] Texture2D<u32> sample_count_image;
 [[vk::binding(22, 0)]] Texture2D<f32x4> pioneer_guide_hit_y;
+[[vk::binding(23, 0)]] RWStructuredBuffer<RTGIGradientRecord> gradient_records;
 
 static const u32 RTGI_SEED_HISTORY = 6151u;
 static const u32 RTGI_GUIDE_FETCH_ATTEMPTS = 3u;
@@ -103,6 +104,11 @@ func rgs_main() -> void {
     let half_pixel = u32x2(entry.packed_xy & 0xffffu, entry.packed_xy >> 16u);
     let load = u32x3(half_pixel, 0u);
 
+    u32 half_width;
+    u32 half_height;
+    half_res_depth.GetDimensions(half_width, half_height);
+    let half_size = u32x2(half_width, half_height);
+
     let depth = half_res_depth.Load(load);
     if (depth == 0.0) {
         RTGIRayResult sky_result;
@@ -158,6 +164,7 @@ func rgs_main() -> void {
     payload.instance_id = RTGI_NO_HIT;
     TraceRay(scene_tlas, RAY_FLAG_NONE, TLAS_MASK_GEOMETRY, 0, 0, 0, ray, payload);
 
+    let hit_seed = rtgi_hash_grid_seed(ray_index, constants.frame_index);
     var radiance = f32x3(0.0);
     if (payload.instance_id == RTGI_NO_HIT) {
         radiance = miss_radiance(
@@ -172,7 +179,7 @@ func rgs_main() -> void {
             payload,
             direction,
             (constants.flags & RTGI_TRACE_FLAG_HASH_GRID_TOUCH) != 0u,
-            rtgi_hash_grid_seed(ray_index, constants.frame_index)
+            hit_seed
         );
     }
 
@@ -181,4 +188,24 @@ func rgs_main() -> void {
     result.t = payload.t;
     result.packed_dir = com::compress_normal_32(direction);
     ray_result[ray_index] = result;
+
+    let stratum = half_pixel / RTGI_GRADIENT_STRATUM;
+    let strata_size = rtgi_gradient_strata_size(half_size);
+    let is_picked = all(half_pixel == rtgi_gradient_pick(stratum, strata_size, constants.frame_index));
+    let is_recording = and(
+        (constants.flags & RTGI_TRACE_FLAG_GRADIENT_RECORD) != 0u,
+        and(entry.sample_index == 0u, is_picked)
+    );
+    if (is_recording) {
+        let unguided_radiance = clamp(com::sanitize(radiance), 0.0, com::HALF_MAX) * RTGI_RADIANCE_SCALE;
+
+        RTGIGradientRecord record;
+        record.origin = ray.Origin;
+        record.packed_dir = result.packed_dir;
+        record.t_min = ray.TMin;
+        record.hit_seed = hit_seed;
+        record.y = com::rgb_to_ycocg(unguided_radiance).x;
+        record.is_valid = 1u;
+        gradient_records[stratum.y * strata_size.x + stratum.x] = record;
+    }
 }

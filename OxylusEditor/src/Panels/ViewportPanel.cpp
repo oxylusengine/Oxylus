@@ -1183,7 +1183,8 @@ auto ViewportPanel::draw_render_settings(this ViewportPanel& self, SettingsUI& u
         "RTGI Firefly Factor",
         "RTGI Hash Grid Cells",
         "RTGI Hash Grid Radiance",
-        "RTGI Hash Grid Samples"
+        "RTGI Hash Grid Samples",
+        "RTGI Temporal Gradient"
       };
       ui.combo("Visualization", cvar_sys.cvar_debug_view, debug_views);
     }
@@ -1511,6 +1512,19 @@ auto ViewportPanel::draw_render_settings(this ViewportPanel& self, SettingsUI& u
         "filled by the cell trace, which shoots one ray per frame from it, so bounces build up over frames. A new cell "
         "needs a frame or two to fill, and a hit with no cell gets no bounce. Without it RTGI is single bounce. Needs "
         "Hash Grid"
+      );
+      ui.checkbox(
+        "Temporal Gradients",
+        cvar_sys.cvar_rtgi_temporal_gradients,
+        "Shoots last frame's rays again from a sparse set of pixels under the current lighting. Where the result "
+        "changed coherently the temporal history gets shorter, so lighting changes show up faster"
+      );
+      ui.drag(
+        "Temporal Gradient Gain",
+        cvar_sys.cvar_rtgi_temporal_gradient_gain,
+        0.0f,
+        16.0f,
+        "How strongly a detected lighting change shortens the history"
       );
     }
   );

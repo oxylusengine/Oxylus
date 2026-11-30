@@ -125,7 +125,7 @@ func cs_main(
     // weakly matched pixels lean on the cell at their own position, unmatched ones take it fully
     let grid_trust = saturate(acc_weight / GRID_FALLBACK_WEIGHT);
     var is_cell_found = false;
-    if (and(settings.hash_grid_disocclusion_fill != 0u, grid_trust < 1.0)) {
+    if (and((settings.flags & RTGI_SETTINGS_FLAG_HASH_GRID_DISOCCLUSION_FILL) != 0u, grid_trust < 1.0)) {
         let grid_params = rtgi_hash_grid_params(settings);
         let sample = rtgi_hash_grid_lookup_jittered(
             keys,

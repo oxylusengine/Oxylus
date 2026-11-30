@@ -275,8 +275,8 @@ func cs_main(
         let base_ceil_rgb = exp(perceptual_rgb_for_ceiling + perceptual_tolerance);
         let base_ceil_merged = dot(base_ceil_rgb, CHANNEL_PERCEIVED_BRIGHTNESS);
 
-        let is_clamping = settings.firefly_filter_enabled != 0;
-        let is_mono = settings.firefly_clamp_mode == 1;
+        let is_clamping = (settings.flags & RTGI_SETTINGS_FLAG_FIREFLY_FILTER) != 0u;
+        let is_mono = (settings.flags & RTGI_SETTINGS_FLAG_FIREFLY_MONO) != 0u;
         var energy_pre = 0.0;
         var energy_post = 0.0;
 

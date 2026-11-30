@@ -15,6 +15,7 @@ using RTGIApplyPush = PushConstants<f32, glm::vec3>;
 using RTGITracePush = PushConstants<u32, u32, u32, u32, f32, f32, f32, f32, glm::vec3, glm::vec3, glm::vec3, f32, f32>;
 // the three device addresses ahead of the push bytes take 24, 128 is the guaranteed push range
 static_assert(24 + RTGITracePush::TOTAL_SIZE <= 128);
+static_assert(sizeof(GPU::RTGISettings) == 112);
 
 constexpr static auto TRANSIENT_BUFFER_USAGE = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
                                                VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
@@ -23,9 +24,18 @@ constexpr static auto TRANSIENT_BUFFER_USAGE = VK_BUFFER_USAGE_STORAGE_BUFFER_BI
 constexpr static auto RTGI_TRACE_GROUP_WIDTH = 128_u32;
 constexpr static auto RTGI_POST_BLUR_ALONG = 16_u32;
 constexpr static auto RTGI_POST_BLUR_ACROSS = 4_u32;
+constexpr static auto RTGI_GRADIENT_FILTER_ITERATIONS = 3_u32;
 
 static auto rtgi_half_extent(const glm::uvec2 render_size) -> vir::Extent3D {
   return {(render_size.x + 1_u32) / 2_u32, (render_size.y + 1_u32) / 2_u32, 1};
+}
+
+static auto rtgi_gradient_extent(const vir::Extent3D& half_extent) -> vir::Extent3D {
+  return {
+    (half_extent.width + GPU::RTGI_GRADIENT_STRATUM - 1_u32) / GPU::RTGI_GRADIENT_STRATUM,
+    (half_extent.height + GPU::RTGI_GRADIENT_STRATUM - 1_u32) / GPU::RTGI_GRADIENT_STRATUM,
+    1
+  };
 }
 
 static auto rtgi_ray_list_limit(const glm::uvec2 half_size, const RendererCVar& cvar) -> u32 {
@@ -64,9 +74,19 @@ auto RendererInstance::bind_rtgi_variables(
                                                            1.0e-6f
                                                          );
   const auto is_hash_grid_bounce = params.shape.has_rtgi_hash_grid && cvar.cvar_rtgi_hash_grid_bounce.as_bool();
+  const auto is_hash_grid_disocclusion_fill = params.shape.has_rtgi_hash_grid &&
+                                              cvar.cvar_rtgi_hash_grid_disocclusion_fill.as_bool();
   const auto trace_flags = (params.shape.has_rtgi_pioneer ? GPU::RTGI_TRACE_FLAG_GUIDING : 0_u32) |
                            (is_hash_grid_bounce ? GPU::RTGI_TRACE_FLAG_HASH_GRID_BOUNCE : 0_u32) |
-                           (params.shape.has_rtgi_hash_grid ? GPU::RTGI_TRACE_FLAG_HASH_GRID_TOUCH : 0_u32);
+                           (params.shape.has_rtgi_hash_grid ? GPU::RTGI_TRACE_FLAG_HASH_GRID_TOUCH : 0_u32) |
+                           (params.shape.has_rtgi_temporal_gradients ? GPU::RTGI_TRACE_FLAG_GRADIENT_RECORD : 0_u32);
+  const auto settings_flags = (params.shape.has_eye_adaptation ? GPU::RTGI_SETTINGS_FLAG_EYE_ADAPTED : 0_u32) |
+                              (cvar.cvar_rtgi_firefly_filter.as_bool() ? GPU::RTGI_SETTINGS_FLAG_FIREFLY_FILTER
+                                                                       : 0_u32) |
+                              (is_hash_grid_disocclusion_fill ? GPU::RTGI_SETTINGS_FLAG_HASH_GRID_DISOCCLUSION_FILL
+                                                              : 0_u32) |
+                              (params.shape.has_rtgi_temporal_gradients ? GPU::RTGI_SETTINGS_FLAG_TEMPORAL_GRADIENTS
+                                                                        : 0_u32);
   program.set(variables.trace_groups, (ray_list_limit + RTGI_TRACE_GROUP_WIDTH - 1_u32) / RTGI_TRACE_GROUP_WIDTH);
   program.set_bytes(
     variables.trace_push,
@@ -97,15 +117,13 @@ auto RendererInstance::bind_rtgi_variables(
         std::clamp(cvar.cvar_rtgi_temporal_fast_history_frames.get(), 1, 15)
       ),
       .post_blur_max_width = static_cast<u32>(std::clamp(cvar.cvar_rtgi_post_blur_max_width.get(), 1, 16)),
-      .is_eye_adapted = static_cast<u32>(params.shape.has_eye_adaptation),
+      .flags = settings_flags,
       .fixed_exposure = cvar.cvar_exposure.get(),
       .ray_percentage = std::clamp(cvar.cvar_rtgi_ray_percentage.get(), 0.05f, 4.0f),
       .min_ray_budget = std::clamp(cvar.cvar_rtgi_min_ray_budget.get(), 0.0f, 1.0f),
       .max_rays_per_pixel = static_cast<u32>(std::clamp(cvar.cvar_rtgi_max_rays_per_pixel.get(), 1, 12)),
       .frame_index = params.frame_index & 0xFFF_u32,
-      .firefly_filter_enabled = static_cast<u32>(cvar.cvar_rtgi_firefly_filter.as_bool()),
       .firefly_perceptual_tolerance = std::clamp(cvar.cvar_rtgi_firefly_tolerance.get(), 0.0f, 16.0f),
-      .firefly_clamp_mode = 0,
       .pre_blur_iterations = std::max(params.shape.rtgi_pre_blur_iterations, 1_u32),
       .pre_blur_base_width = std::clamp(cvar.cvar_rtgi_pre_blur_width.get(), 1.0f, 64.0f),
       .hash_grid_cell_size_px = hash_grid_cell_size_px,
@@ -114,10 +132,8 @@ auto RendererInstance::bind_rtgi_variables(
         std::clamp(cvar.cvar_rtgi_hash_grid_max_untouched_frames.get(), 1, 1024)
       ),
       .hash_grid_pixel_width_per_distance = hash_grid_pixel_width_per_distance,
-      .hash_grid_disocclusion_fill = static_cast<u32>(
-        params.shape.has_rtgi_hash_grid && cvar.cvar_rtgi_hash_grid_disocclusion_fill.as_bool()
-      ),
       .hash_grid_history_samples = static_cast<f32>(std::clamp(cvar.cvar_rtgi_hash_grid_history.get(), 1, 1024)),
+      .temporal_gradient_gain = std::max(cvar.cvar_rtgi_temporal_gradient_gain.get(), 0.0f),
     }
   );
 
@@ -131,6 +147,10 @@ auto RendererInstance::bind_rtgi_variables(
 
   if (program.has_variable(variables.hash_grid_keys)) {
     program.set(variables.hash_grid_keys, self.renderer.render_context->buffer(self.rtgi_hash_grid_keys));
+  }
+
+  if (program.has_variable(variables.gradient_records)) {
+    program.set(variables.gradient_records, self.renderer.render_context->buffer(self.rtgi_gradient_records));
   }
 
   if (program.has_variable(variables.hash_grid_gradients)) {
@@ -221,9 +241,26 @@ auto RendererInstance::allocate_rtgi_resources(this RendererInstance& self, cons
     );
   }
 
+  const auto gradient_extent = rtgi_gradient_extent(half_extent);
+  const auto records_size = static_cast<u64>(gradient_extent.width) * gradient_extent.height *
+                            sizeof(GPU::RTGIGradientRecord);
+  if (
+    const auto allocated = self.renderer.render_context
+                             ->resize_buffer(self.rtgi_gradient_records, records_size, "rtgi gradient records");
+    !allocated
+  ) {
+    OX_LOG_FATAL("failed to allocate the RTGI gradient records ({})", std::to_underlying(allocated.error()));
+    return;
+  }
+
   auto module = vir::Module{};
   const auto black = vir::ClearValue::rgba_f32(0.0f, 0.0f, 0.0f, 0.0f);
   const auto zero = vir::ClearValue::rgba_u32(0, 0, 0, 0);
+  const auto cleared_records = module.fill_buffer(
+    module.import_buffer(self.renderer.render_context->buffer(self.rtgi_gradient_records), vir::Access::None),
+    0
+  );
+  module.export_to(cleared_records, RTGIContext::GRADIENT_REST);
   for (auto i = 0_u32; i < 2; i++) {
     for (const auto* texture :
          {&self.rtgi_half_res_depth[i],
@@ -415,6 +452,7 @@ auto RendererInstance::record_rtgi(
     vir::Format::R16Sfloat,
     RTGIContext::HISTORY_REST
   );
+  variables.gradient_records = module.declare_buffer_var("rtgi gradient records", RTGIContext::GRADIENT_REST);
   variables.trace_push = module.declare_bytes_var("rtgi trace push", sizeof(RTGITracePush));
   variables.trace_groups = module.declare_u32_var("rtgi trace groups", 0);
   variables.settings = module.declare_bytes_var("rtgi settings", sizeof(GPU::RTGISettings));
@@ -471,6 +509,14 @@ auto RendererInstance::record_rtgi(
           variables.previous_temporal_perceptual_radiance,
         };
       }
+    )
+  );
+
+  std::tie(context.gradient_records_buffer) = std::tuple_cat( //
+    module.set_condition(
+      variables.is_reset,
+      [&](vir::Module& arm) { return std::array{arm.fill_buffer(variables.gradient_records, 0)}; },
+      [&](vir::Module&) { return std::array{variables.gradient_records}; }
     )
   );
 
@@ -745,6 +791,159 @@ auto RendererInstance::record_rtgi(
       .end_compute()
   );
 
+  const auto gradient_extent = rtgi_gradient_extent(half_extent);
+  auto gradient_records = context.gradient_records_buffer;
+  auto gradient_lambda = module.transient_image(
+    {.extent = gradient_extent, .format = vir::Format::R16Sfloat, .name = "rtgi gradient lambda"}
+  );
+  if (shape.has_rtgi_temporal_gradients) {
+    auto gradient_image = module.transient_image(
+      {.extent = gradient_extent, .format = vir::Format::RGBA16Sfloat, .name = "rtgi gradient"}
+    );
+    gradient_image = module.clear(gradient_image, vir::ClearValue::rgba_f32(0.0f, 0.0f, 0.0f, 0.0f));
+
+    auto gradient_trace_pass = //
+      module
+        .begin_compute(
+          {{context.tlas_buffer, vir::Access::RayTracingRead},
+           {values.mesh_instances, vir::Access::RayTracingRead},
+           {values.meshes, vir::Access::RayTracingRead},
+           {values.transforms_world, vir::Access::RayTracingRead},
+           {values.materials, vir::Access::RayTracingRead},
+           {values.lights, vir::Access::RayTracingRead},
+           {context.sky_view_lut_attachment, vir::Access::RayTracingSampled},
+           {context.sky_transmittance_lut_attachment, vir::Access::RayTracingSampled},
+           {context.pointspot_page_table_attachment, vir::Access::RayTracingSampled},
+           {context.vsm_physical_pages_attachment, vir::Access::RayTracingSampled},
+           {values.camera, vir::Access::RayTracingUniformRead},
+           {context.half_res_depth, vir::Access::RayTracingSampled},
+           {context.half_res_face_normal, vir::Access::RayTracingSampled},
+           {gradient_records, vir::Access::RayTracingRW},
+           {gradient_image, vir::Access::RayTracingWrite},
+           {values.atmosphere, vir::Access::RayTracingRead},
+           {context.light_grid_buffer, vir::Access::RayTracingRead},
+           {context.pointspot_views_buffer, vir::Access::RayTracingRead},
+           {grid_cells, vir::Access::RayTracingRead},
+           {grid_keys, vir::Access::RayTracingRead}}
+        )
+        .with_name("rtgi gradient trace")
+        .bind_ray_tracing_pipeline(render_context.pipeline("rtgi_gradient_trace"));
+    const auto stratum_count = gradient_extent.width * gradient_extent.height;
+    std::tie(
+      context.tlas_buffer,
+      values.mesh_instances,
+      values.meshes,
+      values.transforms_world,
+      values.materials,
+      values.lights,
+      context.sky_view_lut_attachment,
+      context.sky_transmittance_lut_attachment,
+      context.pointspot_page_table_attachment,
+      context.vsm_physical_pages_attachment,
+      values.camera,
+      context.half_res_depth,
+      context.half_res_face_normal,
+      gradient_records,
+      gradient_image,
+      values.atmosphere,
+      context.light_grid_buffer,
+      context.pointspot_views_buffer,
+      grid_cells,
+      grid_keys
+    ) = std::tuple_cat( //
+      bind_vsm_pointspot_spec_constants(gradient_trace_pass)
+        .bind_acceleration_structure(0, 0, context.tlas_buffer, self.tlas_handle())
+        .bind_buffer(0, 2, values.mesh_instances)
+        .bind_buffer(0, 3, values.meshes)
+        .bind_buffer(0, 4, values.transforms_world)
+        .bind_buffer(0, 5, values.materials)
+        .bind_buffer(0, 6, values.lights)
+        .bind_image(0, 7, context.sky_view_lut_attachment)
+        .bind_image(0, 8, context.sky_transmittance_lut_attachment)
+        .bind_sampler(0, 9, render_context.cached_sampler_handle(LinearSamplerClamped))
+        .bind_image(0, 13, context.pointspot_page_table_attachment)
+        .bind_image(0, 14, context.vsm_physical_pages_attachment)
+        .bind_buffer(0, 15, values.camera)
+        .bind_image(0, 16, context.half_res_depth)
+        .bind_image(0, 17, context.half_res_face_normal)
+        .bind_buffer(0, 18, gradient_records)
+        .bind_image(0, 19, gradient_image)
+        .bind_buffer(0, 24, grid_cells)
+        .bind_buffer(0, 25, grid_keys)
+        .specialize_constant(0, std::to_underlying(shape.scene_flags))
+        .push_constant_address(0, values.atmosphere)
+        .push_constant_address(8, context.light_grid_buffer)
+        .push_constant_address(16, context.pointspot_views_buffer)
+        .push_constants_from_at(24, variables.trace_push)
+        .trace_rays(
+          RTGI_TRACE_GROUP_WIDTH,
+          (stratum_count + RTGI_TRACE_GROUP_WIDTH - 1_u32) / RTGI_TRACE_GROUP_WIDTH,
+          1
+        )
+        .end_compute()
+    );
+
+    auto filtered_ping = module.transient_image(
+      {.extent = gradient_extent, .format = vir::Format::RGBA16Sfloat, .name = "rtgi gradient filtered ping"}
+    );
+    auto filtered_pong = module.transient_image(
+      {.extent = gradient_extent, .format = vir::Format::RGBA16Sfloat, .name = "rtgi gradient filtered pong"}
+    );
+    static_assert(sizeof(GPU::RTGISettings) + 4 <= 128);
+    for (auto i = 0_u32; i < RTGI_GRADIENT_FILTER_ITERATIONS; i++) {
+      auto& source_gradient = i == 0 ? gradient_image : (i % 2 == 1 ? filtered_ping : filtered_pong);
+      auto& destination_gradient = i % 2 == 0 ? filtered_ping : filtered_pong;
+      std::tie(
+        values.camera,
+        context.half_res_depth,
+        context.half_res_face_normal,
+        source_gradient,
+        destination_gradient
+      ) = std::tuple_cat( //
+        module
+          .begin_compute(
+            {{values.camera, vir::Access::ComputeUniformRead},
+             {context.half_res_depth, vir::Access::ComputeSampled},
+             {context.half_res_face_normal, vir::Access::ComputeSampled},
+             {source_gradient, vir::Access::ComputeSampled},
+             {destination_gradient, vir::Access::ComputeWrite}}
+          )
+          .with_name("rtgi gradient filter")
+          .bind_compute_pipeline(render_context.pipeline("rtgi_gradient_filter"))
+          .bind_buffer(0, 0, values.camera)
+          .bind_image(0, 1, context.half_res_depth)
+          .bind_image(0, 2, context.half_res_face_normal)
+          .bind_image(0, 3, source_gradient)
+          .bind_image(0, 4, destination_gradient)
+          .push_constants_from(variables.settings)
+          .push_constants_at(static_cast<u32>(sizeof(GPU::RTGISettings)), i)
+          .dispatch_invocations(gradient_extent.width, gradient_extent.height, 1)
+          .end_compute()
+      );
+    }
+
+    auto& filtered_gradient = (RTGI_GRADIENT_FILTER_ITERATIONS - 1_u32) % 2 == 0 ? filtered_ping : filtered_pong;
+    std::tie(values.exposure, filtered_gradient, gradient_lambda) = std::tuple_cat( //
+      module
+        .begin_compute(
+          {{values.exposure, vir::Access::ComputeUniformRead},
+           {filtered_gradient, vir::Access::ComputeSampled},
+           {gradient_lambda, vir::Access::ComputeWrite}}
+        )
+        .with_name("rtgi gradient to lambda")
+        .bind_compute_pipeline(render_context.pipeline("rtgi_gradient_lambda"))
+        .bind_buffer(0, 6, values.exposure)
+        .bind_image(0, 3, filtered_gradient)
+        .bind_image(0, 5, gradient_lambda)
+        .push_constants_from(variables.settings)
+        .dispatch_invocations(gradient_extent.width, gradient_extent.height, 1)
+        .end_compute()
+    );
+  } else {
+    gradient_lambda = module.clear(gradient_lambda, vir::ClearValue::rgba_f32(0.0f, 0.0f, 0.0f, 0.0f));
+    gradient_records = module.fill_buffer(gradient_records, 0);
+  }
+
   const auto pioneer_grid = glm::uvec2(
     (half_extent.width + GPU::RTGI_PIONEER_GRID_DIV - 1_u32) / GPU::RTGI_PIONEER_GRID_DIV,
     (half_extent.height + GPU::RTGI_PIONEER_GRID_DIV - 1_u32) / GPU::RTGI_PIONEER_GRID_DIV
@@ -918,7 +1117,8 @@ auto RendererInstance::record_rtgi(
          {context.light_grid_buffer, vir::Access::RayTracingRead},
          {context.pointspot_views_buffer, vir::Access::RayTracingRead},
          {grid_cells, vir::Access::RayTracingRW},
-         {grid_keys, vir::Access::RayTracingRW}}
+         {grid_keys, vir::Access::RayTracingRW},
+         {gradient_records, vir::Access::RayTracingWrite}}
       )
       .with_name("rtgi trace")
       .bind_ray_tracing_pipeline(render_context.pipeline("rtgi_trace"));
@@ -945,7 +1145,8 @@ auto RendererInstance::record_rtgi(
     context.light_grid_buffer,
     context.pointspot_views_buffer,
     grid_cells,
-    grid_keys
+    grid_keys,
+    gradient_records
   ) = std::tuple_cat( //
     bind_vsm_pointspot_spec_constants(trace_pass)
       .bind_acceleration_structure(0, 0, context.tlas_buffer, self.tlas_handle())
@@ -967,6 +1168,7 @@ auto RendererInstance::record_rtgi(
       .bind_buffer(0, 20, ray_result)
       .bind_image(0, 21, context.half_res_sample_count)
       .bind_image(0, 22, pioneer_guide_hit_y)
+      .bind_buffer(0, 23, gradient_records)
       .bind_buffer(0, 24, grid_cells)
       .bind_buffer(0, 25, grid_keys)
       .specialize_constant(0, std::to_underlying(shape.scene_flags))
@@ -1187,7 +1389,8 @@ auto RendererInstance::record_rtgi(
     context.half_res_ao_guide,
     context.temporal_perceptual_radiance,
     revive_diffuse,
-    revive_diffuse2
+    revive_diffuse2,
+    gradient_lambda
   ) = std::tuple_cat( //
     module
       .begin_compute(
@@ -1211,7 +1414,8 @@ auto RendererInstance::record_rtgi(
          {context.half_res_ao_guide, vir::Access::ComputeWrite},
          {context.temporal_perceptual_radiance, vir::Access::ComputeWrite},
          {revive_diffuse, vir::Access::ComputeSampled},
-         {revive_diffuse2, vir::Access::ComputeSampled}}
+         {revive_diffuse2, vir::Access::ComputeSampled},
+         {gradient_lambda, vir::Access::ComputeSampled}}
       )
       .with_name("rtgi temporal accumulate")
       .bind_compute_pipeline(render_context.pipeline("rtgi_temporal_accumulate"))
@@ -1236,12 +1440,15 @@ auto RendererInstance::record_rtgi(
       .bind_image(0, 18, context.temporal_perceptual_radiance)
       .bind_image(0, 19, revive_diffuse)
       .bind_image(0, 20, revive_diffuse2)
+      .bind_image(0, 21, gradient_lambda)
       .push_constants_from(variables.settings)
       .dispatch_invocations(half_extent.width, half_extent.height, 1)
       .end_compute()
   );
 
   context.ray_count = ray_count_image;
+  context.gradient_lambda = gradient_lambda;
+  context.gradient_records_buffer = gradient_records;
 
   if (shape.has_rtgi_hash_grid) {
     const auto zero_hash_grid_counters = GPU::RTGIHashGridCounters{};
@@ -1317,9 +1524,10 @@ auto RendererInstance::record_rtgi(
       hash_grid_counters,
       segment_cells,
       hash_grid_pixel_list,
-      context.half_res_diffuse,
-      context.half_res_diffuse2,
-      context.half_res_sample_count
+      accumulate_diffuse,
+      accumulate_diffuse2,
+      ray_count_image,
+      gradient_lambda
     ) = std::tuple_cat( //
       module
         .begin_compute(
@@ -1327,9 +1535,10 @@ auto RendererInstance::record_rtgi(
            {hash_grid_counters, vir::Access::ComputeRead},
            {segment_cells, vir::Access::ComputeRead},
            {hash_grid_pixel_list, vir::Access::ComputeRead},
-           {context.half_res_diffuse, vir::Access::ComputeSampled},
-           {context.half_res_diffuse2, vir::Access::ComputeSampled},
-           {context.half_res_sample_count, vir::Access::ComputeSampled}}
+           {accumulate_diffuse, vir::Access::ComputeSampled},
+           {accumulate_diffuse2, vir::Access::ComputeSampled},
+           {ray_count_image, vir::Access::ComputeSampled},
+           {gradient_lambda, vir::Access::ComputeSampled}}
         )
         .with_name("rtgi hash grid blend")
         .bind_compute_pipeline(render_context.pipeline("rtgi_hash_grid_blend"))
@@ -1337,13 +1546,16 @@ auto RendererInstance::record_rtgi(
         .bind_buffer(0, 5, hash_grid_counters)
         .bind_buffer(0, 6, segment_cells)
         .bind_buffer(0, 7, hash_grid_pixel_list)
-        .bind_image(0, 9, context.half_res_diffuse)
-        .bind_image(0, 10, context.half_res_diffuse2)
-        .bind_image(0, 11, context.half_res_sample_count)
+        .bind_image(0, 9, accumulate_diffuse)
+        .bind_image(0, 10, accumulate_diffuse2)
+        .bind_image(0, 11, ray_count_image)
+        .bind_image(0, 15, gradient_lambda)
         .push_constants_from(variables.settings)
         .dispatch_invocations(GPU::RTGI_HASH_GRID_CAPACITY, 1, 1)
         .end_compute()
     );
+    context.ray_count = ray_count_image;
+    context.gradient_lambda = gradient_lambda;
 
     const auto trace_budget = shape.rtgi_hash_grid_trace_budget;
     static_assert(sizeof(GPU::RTGISettings) + 4 <= 128);

@@ -81,6 +81,16 @@ public func rtgi_pioneer_pixel(u32x2 cell, u32 frame_index) -> u32x2 {
     return cell * RTGI_PIONEER_GRID_DIV + rtgi_pioneer_rotation(frame_index);
 }
 
+public func rtgi_gradient_strata_size(u32x2 half_size) -> u32x2 {
+    return (half_size + (RTGI_GRADIENT_STRATUM - 1u)) / RTGI_GRADIENT_STRATUM;
+}
+
+// the one half res pixel of a stratum that records its ray this frame
+public func rtgi_gradient_pick(u32x2 stratum, u32x2 strata_size, u32 frame_index) -> u32x2 {
+    let h = com::lowbias32(frame_index ^ (stratum.y * strata_size.x + stratum.x) * 0x9E3779B9u);
+    return stratum * RTGI_GRADIENT_STRATUM + u32x2(h & 3u, (h >> 2u) & 3u);
+}
+
 public func rtgi_calc_ray_start(f32x3 position, f32x3 face_normal, f32x3 view_ray) -> f32x3 {
     return position + (face_normal - view_ray * 2.0) * RTGI_RAY_START_OFFSET;
 }
@@ -141,7 +151,7 @@ public func rtgi_perceptual_radiance_floor(f32 exposure) -> f32 {
 }
 
 public func rtgi_current_exposure(in RTGISettings settings, f32 buffered_exposure) -> f32 {
-    let exposure = select(settings.is_eye_adapted != 0, buffered_exposure, settings.fixed_exposure);
+    let exposure = select((settings.flags & RTGI_SETTINGS_FLAG_EYE_ADAPTED) != 0u, buffered_exposure, settings.fixed_exposure);
     return select(and(isfinite(exposure), exposure > 0.0), exposure, 1.0);
 }
 

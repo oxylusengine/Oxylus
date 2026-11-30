@@ -142,6 +142,7 @@ enum class DebugView : i32 {
   RTGIHashGridCells,
   RTGIHashGridRadiance,
   RTGIHashGridSamples,
+  RTGIGradient,
 
   Count,
 };
@@ -575,6 +576,7 @@ OX_CONST f32 RTGI_RADIANCE_SCALE = 1.0f;
 OX_CONST u32 RTGI_RAY_LIST_CAPACITY_MUL = 4;
 OX_CONST f32 RTGI_RAY_MISS_T = 1000000000000.0f;
 OX_CONST u32 RTGI_PIONEER_GRID_DIV = 4;
+OX_CONST u32 RTGI_GRADIENT_STRATUM = 4;
 
 struct RTGIRayEntry {
   u32 packed_xy = 0;
@@ -593,6 +595,12 @@ struct RTGIRayCounters {
   u32 total_extra_rays = 0;
 };
 
+OX_CONST u32 RTGI_SETTINGS_FLAG_EYE_ADAPTED = 1u << 0u;
+OX_CONST u32 RTGI_SETTINGS_FLAG_FIREFLY_FILTER = 1u << 1u;
+OX_CONST u32 RTGI_SETTINGS_FLAG_FIREFLY_MONO = 1u << 2u;
+OX_CONST u32 RTGI_SETTINGS_FLAG_HASH_GRID_DISOCCLUSION_FILL = 1u << 3u;
+OX_CONST u32 RTGI_SETTINGS_FLAG_TEMPORAL_GRADIENTS = 1u << 4u;
+
 struct RTGISettings {
   u32x2 half_size = {};
   f32 max_temporal_samples = 64.0f;
@@ -606,15 +614,13 @@ struct RTGISettings {
   f32 post_blur_ao_guide_floor = 0.2f;
   f32 post_blur_perceptual_radiance_guide_tolerance = 0.5f;
   f32 max_visibility_pixel_range = 20.0f;
-  u32 is_eye_adapted = 0;
+  u32 flags = 0;
   f32 fixed_exposure = 1.0f;
   f32 ray_percentage = 1.0f;
   f32 min_ray_budget = 0.125f;
   u32 max_rays_per_pixel = 12;
   u32 frame_index = 0;
-  u32 firefly_filter_enabled = 1;
   f32 firefly_perceptual_tolerance = 4.0f;
-  u32 firefly_clamp_mode = 0;
   u32 pre_blur_iterations = 1;
   f32 pre_blur_base_width = 20.0f;
   f32 hash_grid_cell_size_px = 4.0f;
@@ -622,13 +628,14 @@ struct RTGISettings {
   u32 hash_grid_max_untouched_frames = 64;
   // world width of one half res pixel per unit of distance from the camera
   f32 hash_grid_pixel_width_per_distance = 0.0f;
-  u32 hash_grid_disocclusion_fill = 0;
   f32 hash_grid_history_samples = 32.0f;
+  f32 temporal_gradient_gain = 2.0f;
 };
 
 OX_CONST u32 RTGI_TRACE_FLAG_GUIDING = 1u << 0u;
 OX_CONST u32 RTGI_TRACE_FLAG_HASH_GRID_BOUNCE = 1u << 1u;
 OX_CONST u32 RTGI_TRACE_FLAG_HASH_GRID_TOUCH = 1u << 2u;
+OX_CONST u32 RTGI_TRACE_FLAG_GRADIENT_RECORD = 1u << 3u;
 
 OX_CONST u32 RTGI_HASH_GRID_CAPACITY = 1u << 20u;
 OX_CONST u32 RTGI_HASH_GRID_MAX_PROBES = 16;
@@ -675,6 +682,15 @@ struct RTGIHashGridGradient {
   u32 hit_seed = 0;
   f32 y = 0.0f;
   u32 checksum = 0;
+};
+
+struct RTGIGradientRecord {
+  f32x3 origin = {};
+  u32 packed_dir = 0;
+  f32 t_min = 0.0f;
+  u32 hit_seed = 0;
+  f32 y = 0.0f;
+  u32 is_valid = 0;
 };
 
 struct RTGIHashGridTraceResult {
