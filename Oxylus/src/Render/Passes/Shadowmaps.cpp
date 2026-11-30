@@ -181,6 +181,18 @@ auto RendererInstance::prepare_virtual_shadowmap(this RendererInstance& self) ->
   };
   params.vsm_sun_moved = self.sun_direction_changed;
 
+  auto& render_context = *self.renderer.render_context;
+  const auto owners_resized = render_context.resize_buffer(
+    self.vsm_page_owners_buffer,
+    RMVSMContext::PHYSICAL_PAGE_COUNT * sizeof(u32),
+    "vsm page owners"
+  );
+  if (!owners_resized) {
+    OX_LOG_ERROR("failed to allocate the vsm page owners");
+  }
+
+  params.is_vsm_page_owners_reset = owners_resized.value_or(false);
+
   calculate_virtual_shadow_matrices(
     params.vsm,
     self.camera_data.position,
@@ -235,6 +247,8 @@ auto RendererInstance::bind_shadow_variables(
   program.set_bytes(variables.pointspot_views, params.vsm_pointspot_views);
   program.set_bytes(variables.clipmap_scroll_deltas, params.vsm_clipmap_scroll_deltas);
   program.set(variables.is_sun_moved, params.vsm_sun_moved);
+  program.set(variables.page_owners, self.renderer.render_context->buffer(self.vsm_page_owners_buffer));
+  program.set(variables.is_page_owners_reset, params.is_vsm_page_owners_reset);
 
   if (program.has_variable(variables.clipmap_context)) {
     auto clipmap_context = params.vsm;
@@ -287,6 +301,7 @@ auto RendererInstance::draw_virtual_shadowmap(
   variables.pointspot_removed_count = module.declare_u32_var("vsm pointspot removed bounds", 0);
   variables.dirty_count = module.declare_u32_var("vsm dirty meshes", 0);
   variables.removed_count = module.declare_u32_var("vsm removed bounds", 0);
+  variables.page_owners = module.declare_buffer_var("vsm page owners", vir::Access::MemoryRW);
 
   const auto& shape = recording.shape;
   const auto is_directional = shape.has_directional_shadows;
@@ -362,13 +377,18 @@ auto RendererInstance::draw_virtual_shadowmap(
 
   context.pointspot_views_buffer = module.update_buffer_from(context.pointspot_views_buffer, variables.pointspot_views);
 
-  auto page_occupancy = module.transient_buffer({
-    .size = RMVSMContext::PHYSICAL_PAGE_COUNT * sizeof(u32),
+  auto page_owners = vir::ValueID::Invalid;
+  std::tie(
+    page_owners,
+    variables.is_page_owners_reset
+  ) = record_fill(module, "vsm page owners reset", variables.page_owners, ~0_u32);
+  auto eviction_buckets = module.transient_buffer({
+    .size = 2 * GPU::VSM_EVICTION_BUCKET_COUNT * sizeof(u32),
     .usage = TRANSIENT_BUFFER_USAGE,
     .location = vir::MemoryLocation::GpuOnly,
-    .name = "vsm page occupancy",
+    .name = "vsm eviction buckets",
   });
-  page_occupancy = module.fill_buffer(page_occupancy, 0);
+  eviction_buckets = module.fill_buffer(eviction_buckets, 0);
   context.pointspot_layer_dirty_mask_buffer = module.transient_buffer({
     .size = RMVSMContext::POINT_SPOT_LAYER_COUNT * sizeof(u32),
     .usage = TRANSIENT_BUFFER_USAGE,
@@ -425,6 +445,12 @@ auto RendererInstance::draw_virtual_shadowmap(
     .location = vir::MemoryLocation::GpuOnly,
     .name = "vsm free page list",
   });
+  auto evictable_page_list = module.transient_buffer({
+    .size = RMVSMContext::PHYSICAL_PAGE_COUNT * sizeof(u32),
+    .usage = TRANSIENT_BUFFER_USAGE,
+    .location = vir::MemoryLocation::GpuOnly,
+    .name = "vsm evictable page list",
+  });
   auto page_allocator = module.transient_buffer({
     .size = sizeof(GPU::VSMPageAllocator),
     .usage = TRANSIENT_BUFFER_USAGE,
@@ -433,12 +459,15 @@ auto RendererInstance::draw_virtual_shadowmap(
   });
   const auto write_allocator = module.declare_callback_var(
     "vsm write page allocator",
-    [page_allocator, allocation_requests, dirty_page_coords, free_page_list](vir::Recorder& recorder) -> void {
+    [page_allocator, allocation_requests, dirty_page_coords, free_page_list, evictable_page_list](
+      vir::Recorder& recorder
+    ) -> void {
       const auto allocator = GPU::VSMPageAllocator{
         .request_capacity = RMVSMContext::MAX_ALLOC_REQUEST_COUNT,
         .requests = recorder.buffer(allocation_requests).device_address,
         .dirty_physical_page_coords = recorder.buffer(dirty_page_coords).device_address,
         .free_page_list = recorder.buffer(free_page_list).device_address,
+        .evictable_page_list = recorder.buffer(evictable_page_list).device_address,
       };
       recorder.update_buffer(
         recorder.buffer(page_allocator),
@@ -452,7 +481,8 @@ auto RendererInstance::draw_virtual_shadowmap(
         {{page_allocator, vir::Access::Clear},
          {allocation_requests, vir::Access::CopyRead},
          {dirty_page_coords, vir::Access::CopyRead},
-         {free_page_list, vir::Access::CopyRead}}
+         {free_page_list, vir::Access::CopyRead},
+         {evictable_page_list, vir::Access::CopyRead}}
       )
       .with_name("vsm write page allocator")
       .record_from(write_allocator)
@@ -659,7 +689,6 @@ auto RendererInstance::draw_virtual_shadowmap(
         marked_depth,
         context.normal_attachment,
         context.virtual_page_table_attachment,
-        page_occupancy,
         page_allocator,
         marked_visbuffer,
         opaque_depth,
@@ -676,7 +705,6 @@ auto RendererInstance::draw_virtual_shadowmap(
              {marked_depth, vir::Access::ComputeSampled},
              {context.normal_attachment, vir::Access::ComputeSampled},
              {context.virtual_page_table_attachment, vir::Access::ComputeRW},
-             {page_occupancy, vir::Access::ComputeRW},
              {page_allocator, vir::Access::ComputeRW},
              {marked_visbuffer, vir::Access::ComputeSampled},
              {opaque_depth, vir::Access::ComputeSampled},
@@ -693,7 +721,6 @@ auto RendererInstance::draw_virtual_shadowmap(
           .bind_image(0, 2, marked_depth)
           .bind_image(0, 3, context.normal_attachment)
           .bind_image(0, 4, context.virtual_page_table_attachment)
-          .bind_buffer(0, 5, page_occupancy)
           .bind_buffer(0, 6, page_allocator)
           .bind_image(0, 7, marked_visbuffer)
           .bind_image(0, 8, opaque_depth)
@@ -728,7 +755,6 @@ auto RendererInstance::draw_virtual_shadowmap(
         values.camera,
         context.directional_clipmaps_buffer,
         context.virtual_page_table_attachment,
-        page_occupancy,
         page_allocator,
         context.froxel_tile_depth_attachment
       ) = std::tuple_cat(module
@@ -736,7 +762,6 @@ auto RendererInstance::draw_virtual_shadowmap(
                              {{values.camera, vir::Access::ComputeUniformRead},
                               {context.directional_clipmaps_buffer, vir::Access::ComputeRead},
                               {context.virtual_page_table_attachment, vir::Access::ComputeRW},
-                              {page_occupancy, vir::Access::ComputeRW},
                               {page_allocator, vir::Access::ComputeRW},
                               {context.froxel_tile_depth_attachment, vir::Access::ComputeSampled}}
                            )
@@ -745,7 +770,6 @@ auto RendererInstance::draw_virtual_shadowmap(
                            .bind_buffer(0, 0, values.camera)
                            .bind_buffer(0, 1, context.directional_clipmaps_buffer)
                            .bind_image(0, 2, context.virtual_page_table_attachment)
-                           .bind_buffer(0, 3, page_occupancy)
                            .bind_buffer(0, 4, page_allocator)
                            .bind_image(0, 5, context.froxel_tile_depth_attachment)
                            .push_constants_from(vsm_ctx)
@@ -762,7 +786,7 @@ auto RendererInstance::draw_virtual_shadowmap(
       auto opaque_depth = is_transparent ? context.depth_attachment : unused_depth;
 
       auto mips = std::array<vir::ValueID, RMVSMContext::POINT_SPOT_MIP_COUNT>{};
-      auto accesses = std::array<vir::ResourceAccess, RMVSMContext::POINT_SPOT_MIP_COUNT + 8>{};
+      auto accesses = std::array<vir::ResourceAccess, RMVSMContext::POINT_SPOT_MIP_COUNT + 7>{};
       for (auto mip = 0_u32; mip < RMVSMContext::POINT_SPOT_MIP_COUNT; mip++) {
         mips[mip] = module.mip(context.pointspot_page_table_attachment, mip);
         accesses[mip] = {mips[mip], vir::Access::ComputeRW};
@@ -771,10 +795,9 @@ auto RendererInstance::draw_virtual_shadowmap(
       accesses[RMVSMContext::POINT_SPOT_MIP_COUNT + 1] = {context.pointspot_views_buffer, vir::Access::ComputeRead};
       accesses[RMVSMContext::POINT_SPOT_MIP_COUNT + 2] = {context.light_grid_buffer, vir::Access::ComputeRead};
       accesses[RMVSMContext::POINT_SPOT_MIP_COUNT + 3] = {marked_depth, vir::Access::ComputeSampled};
-      accesses[RMVSMContext::POINT_SPOT_MIP_COUNT + 4] = {page_occupancy, vir::Access::ComputeRW};
-      accesses[RMVSMContext::POINT_SPOT_MIP_COUNT + 5] = {page_allocator, vir::Access::ComputeRW};
-      accesses[RMVSMContext::POINT_SPOT_MIP_COUNT + 6] = {marked_visbuffer, vir::Access::ComputeSampled};
-      accesses[RMVSMContext::POINT_SPOT_MIP_COUNT + 7] = {opaque_depth, vir::Access::ComputeSampled};
+      accesses[RMVSMContext::POINT_SPOT_MIP_COUNT + 4] = {page_allocator, vir::Access::ComputeRW};
+      accesses[RMVSMContext::POINT_SPOT_MIP_COUNT + 5] = {marked_visbuffer, vir::Access::ComputeSampled};
+      accesses[RMVSMContext::POINT_SPOT_MIP_COUNT + 6] = {opaque_depth, vir::Access::ComputeSampled};
       auto pass = bind_vsm_pointspot_spec_constants(
         module.begin_compute(accesses)
           .with_name(mark_pass.pointspot_name)
@@ -787,7 +810,6 @@ auto RendererInstance::draw_virtual_shadowmap(
         .bind_buffer(0, 1, context.pointspot_views_buffer)
         .bind_buffer(0, 2, context.light_grid_buffer)
         .bind_image(0, 3, marked_depth)
-        .bind_buffer(0, 10, page_occupancy)
         .bind_buffer(0, 11, page_allocator)
         .bind_image(0, 12, marked_visbuffer)
         .bind_image(0, 13, opaque_depth)
@@ -800,10 +822,9 @@ auto RendererInstance::draw_virtual_shadowmap(
       context.pointspot_views_buffer = results[RMVSMContext::POINT_SPOT_MIP_COUNT + 1];
       context.light_grid_buffer = results[RMVSMContext::POINT_SPOT_MIP_COUNT + 2];
       marked_depth = results[RMVSMContext::POINT_SPOT_MIP_COUNT + 3];
-      page_occupancy = results[RMVSMContext::POINT_SPOT_MIP_COUNT + 4];
-      page_allocator = results[RMVSMContext::POINT_SPOT_MIP_COUNT + 5];
-      marked_visbuffer = results[RMVSMContext::POINT_SPOT_MIP_COUNT + 6];
-      opaque_depth = results[RMVSMContext::POINT_SPOT_MIP_COUNT + 7];
+      page_allocator = results[RMVSMContext::POINT_SPOT_MIP_COUNT + 4];
+      marked_visbuffer = results[RMVSMContext::POINT_SPOT_MIP_COUNT + 5];
+      opaque_depth = results[RMVSMContext::POINT_SPOT_MIP_COUNT + 6];
 
       if (is_transparent) {
         *mark_pass.depth = marked_depth;
@@ -822,7 +843,6 @@ auto RendererInstance::draw_virtual_shadowmap(
         .begin_compute(
           {{context.pointspot_views_buffer, vir::Access::ComputeRead},
            {coarse_mip, vir::Access::ComputeRW},
-           {page_occupancy, vir::Access::ComputeRW},
            {page_allocator, vir::Access::ComputeRW}}
         )
         .with_name("vsm pointspot mark coarse pages")
@@ -830,82 +850,67 @@ auto RendererInstance::draw_virtual_shadowmap(
     bind_vsm_pointspot_spec_constants(pass)
       .bind_buffer(0, 0, context.pointspot_views_buffer)
       .bind_image(0, 1, coarse_mip)
-      .bind_buffer(0, 2, page_occupancy)
       .bind_buffer(0, 3, page_allocator)
       .dispatch_invocations(RMVSMContext::POINT_SPOT_LAYER_COUNT, 1, 1);
     const auto coarse = pass.end_compute();
     context.pointspot_views_buffer = coarse[0];
     context.pointspot_page_table_attachment = module.whole(coarse[1]);
-    page_occupancy = coarse[2];
-    page_allocator = coarse[3];
+    page_allocator = coarse[2];
   }
 
-  if (is_directional) {
-    context.virtual_page_table_attachment = //
-      module.begin_compute({{context.virtual_page_table_attachment, vir::Access::ComputeRW}})
-        .with_name("vsm free invisible pages")
-        .bind_compute_pipeline(render_context.pipeline("rmvsm_free_invisible_pages"))
-        .bind_image(0, 0, context.virtual_page_table_attachment)
-        .push_constants_from(vsm_ctx)
-        .dispatch_invocations_per_pixel(
-          context.virtual_page_table_attachment,
-          {1.0f, 1.0f, static_cast<f32>(directional_layers)}
-        )
-        .end_compute()[0];
-  }
-
-  if (is_pointspot) {
-    {
-      auto mips = std::array<vir::ValueID, RMVSMContext::POINT_SPOT_MIP_COUNT>{};
-      auto accesses = std::array<vir::ResourceAccess, RMVSMContext::POINT_SPOT_MIP_COUNT>{};
-      for (auto mip = 0_u32; mip < RMVSMContext::POINT_SPOT_MIP_COUNT; mip++) {
-        mips[mip] = module.mip(context.pointspot_page_table_attachment, mip);
-        accesses[mip] = {mips[mip], vir::Access::ComputeRW};
-      }
-      auto pass = bind_vsm_pointspot_spec_constants(
-        module.begin_compute(accesses)
-          .with_name("vsm pointspot free invisible pages")
-          .bind_compute_pipeline(render_context.pipeline("rmvsm_pointspot_free_invisible_pages"))
-      );
-      for (auto mip = 0_u32; mip < RMVSMContext::POINT_SPOT_MIP_COUNT; mip++) {
-        module.bind_image(0, mip, mips[mip]);
-      }
-      module.dispatch_invocations(
-        RMVSMContext::POINT_SPOT_PAGE_TABLE_SIZE,
-        RMVSMContext::POINT_SPOT_PAGE_TABLE_SIZE,
-        RMVSMContext::POINT_SPOT_LAYER_COUNT
-      );
-      const auto results = pass.end_compute();
-      context.pointspot_page_table_attachment = module.whole(results[RMVSMContext::POINT_SPOT_MIP_COUNT - 1]);
+  // a backed page stays backed while nothing sees it, so the pool is sorted into free pages and cached
+  // ones the allocator may evict, oldest first. The count pass sizes the age buckets, the place pass fills them
+  for (const auto is_place_pass : {false, true}) {
+    auto mips = std::array<vir::ValueID, RMVSMContext::POINT_SPOT_MIP_COUNT>{};
+    auto accesses = std::array<vir::ResourceAccess, 4 + RMVSMContext::POINT_SPOT_MIP_COUNT>{};
+    accesses[0] = {page_allocator, vir::Access::ComputeRW};
+    accesses[1] = {page_owners, vir::Access::ComputeRead};
+    accesses[2] = {eviction_buckets, vir::Access::ComputeRW};
+    accesses[3] = {context.virtual_page_table_attachment, vir::Access::ComputeSampled};
+    for (auto mip = 0_u32; mip < RMVSMContext::POINT_SPOT_MIP_COUNT; mip++) {
+      mips[mip] = module.mip(context.pointspot_page_table_attachment, mip);
+      accesses[4 + mip] = {mips[mip], vir::Access::ComputeSampled};
     }
-  }
+    auto pass = //
+      module.begin_compute(accesses)
+        .with_name(is_place_pass ? "vsm place evictable pages" : "vsm build free page list")
+        .bind_compute_pipeline(render_context.pipeline("rmvsm_build_free_page_list"))
+        .specialize_constant(0, static_cast<u32>(is_place_pass))
+        .bind_buffer(0, 0, page_allocator)
+        .bind_buffer(0, 1, page_owners)
+        .bind_buffer(0, 2, eviction_buckets)
+        .bind_image(0, 3, context.virtual_page_table_attachment);
+    for (auto mip = 0_u32; mip < RMVSMContext::POINT_SPOT_MIP_COUNT; mip++) {
+      module.bind_image(0, 4 + mip, mips[mip]);
+    }
 
-  std::tie(page_allocator, page_occupancy) = std::tuple_cat(
-    module.begin_compute({{page_allocator, vir::Access::ComputeRW}, {page_occupancy, vir::Access::ComputeRead}})
-      .with_name("vsm build free page list")
-      .bind_compute_pipeline(render_context.pipeline("rmvsm_build_free_page_list"))
-      .bind_buffer(0, 0, page_allocator)
-      .bind_buffer(0, 1, page_occupancy)
-      .push_constants(RMVSMContext::PHYSICAL_PAGE_COUNT)
-      .dispatch_invocations(RMVSMContext::PHYSICAL_PAGE_COUNT, 1, 1)
-      .end_compute()
-  );
+    module.push_constants(RMVSMContext::PHYSICAL_PAGE_COUNT)
+      .dispatch_invocations(RMVSMContext::PHYSICAL_PAGE_COUNT, 1, 1);
+    const auto results = pass.end_compute();
+    page_allocator = results[0];
+    page_owners = results[1];
+    eviction_buckets = results[2];
+    context.virtual_page_table_attachment = results[3];
+    context.pointspot_page_table_attachment = module.whole(results.back());
+  }
 
   {
     auto mips = std::array<vir::ValueID, RMVSMContext::POINT_SPOT_MIP_COUNT>{};
-    auto accesses = std::array<vir::ResourceAccess, 2 + RMVSMContext::POINT_SPOT_MIP_COUNT>{};
+    auto accesses = std::array<vir::ResourceAccess, 3 + RMVSMContext::POINT_SPOT_MIP_COUNT>{};
     accesses[0] = {page_allocator, vir::Access::ComputeRW};
-    accesses[1] = {context.virtual_page_table_attachment, vir::Access::ComputeRW};
+    accesses[1] = {page_owners, vir::Access::ComputeRW};
+    accesses[2] = {context.virtual_page_table_attachment, vir::Access::ComputeRW};
     for (auto mip = 0_u32; mip < RMVSMContext::POINT_SPOT_MIP_COUNT; mip++) {
       mips[mip] = module.mip(context.pointspot_page_table_attachment, mip);
-      accesses[2 + mip] = {mips[mip], vir::Access::ComputeRW};
+      accesses[3 + mip] = {mips[mip], vir::Access::ComputeRW};
     }
     auto pass = //
       module.begin_compute(accesses)
         .with_name("vsm allocate pages")
         .bind_compute_pipeline(render_context.pipeline("rmvsm_allocate_pages"))
         .bind_buffer(0, 0, page_allocator)
-        .bind_image(0, 1, context.virtual_page_table_attachment);
+        .bind_image(0, 1, context.virtual_page_table_attachment)
+        .bind_buffer(0, 8, page_owners);
     for (auto mip = 0_u32; mip < RMVSMContext::POINT_SPOT_MIP_COUNT; mip++) {
       module.bind_image(0, 2 + mip, mips[mip]);
     }
@@ -913,9 +918,12 @@ auto RendererInstance::draw_virtual_shadowmap(
     module.dispatch_invocations(RMVSMContext::MAX_ALLOC_REQUEST_COUNT, 1, 1);
     const auto results = pass.end_compute();
     page_allocator = results[0];
-    context.virtual_page_table_attachment = results[1];
+    page_owners = results[1];
+    context.virtual_page_table_attachment = results[2];
     context.pointspot_page_table_attachment = module.whole(results.back());
   }
+
+  module.export_to(page_owners, vir::Access::MemoryRW);
 
   auto hpb = vir::ValueID::Invalid;
   if (is_directional) {

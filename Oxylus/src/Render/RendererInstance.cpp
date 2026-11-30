@@ -813,6 +813,7 @@ RendererInstance::~RendererInstance() {
          &particle_sort_keys,
          &ddgi_probe_states,
          &ddgi_probe_update_list,
+         &vsm_page_owners_buffer,
        }) {
     if (*buffer != BufferID::Invalid) {
       render_context.destroy_buffer(*buffer);

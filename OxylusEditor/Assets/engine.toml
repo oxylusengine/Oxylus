@@ -232,11 +232,6 @@ entry_points = ["ts_main", "ms_main", "fs_main"]
 requires = ["bindless", "mesh_shaders"]
 
 [[shader_sessions.programs]]
-name = "rmvsm_free_invisible_pages"
-path = "passes/rmvsm_free_invisible_pages.slang"
-entry_points = ["cs_main"]
-
-[[shader_sessions.programs]]
 name = "rmvsm_invalidate_pages"
 path = "passes/rmvsm_invalidate_pages.slang"
 entry_points = ["cs_main"]
@@ -264,11 +259,6 @@ entry_points = ["cs_main"]
 [[shader_sessions.programs]]
 name = "rmvsm_pointspot_reset_page_visibility"
 path = "passes/rmvsm_pointspot_reset_page_visibility.slang"
-entry_points = ["cs_main"]
-
-[[shader_sessions.programs]]
-name = "rmvsm_pointspot_free_invisible_pages"
-path = "passes/rmvsm_pointspot_free_invisible_pages.slang"
 entry_points = ["cs_main"]
 
 [[shader_sessions.programs]]

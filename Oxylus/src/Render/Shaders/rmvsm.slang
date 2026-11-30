@@ -109,7 +109,63 @@ public struct VSMPageMetadata {
     public func set_physical_address(u32 new_physical_address) -> void {
         this.data = (this.data & VSM_PAGE_PHYSICAL_ADDRESS_MASK) | ((new_physical_address & VSM_PAGE_PHYSICAL_ADDRESS_MASK) << 16u);
     }
+
+    public func get_age() -> u32 {
+        return (this.data >> VSM_PAGE_AGE_SHIFT) & VSM_PAGE_AGE_MAX;
+    }
+
+    // frames since the page was last visible, saturating
+    [mutating]
+    public func advance_age(bool was_visible) -> void {
+        let age = select(was_visible, 0u, min(this.get_age() + 1u, VSM_PAGE_AGE_MAX));
+        this.data = (this.data & ~(VSM_PAGE_AGE_MAX << VSM_PAGE_AGE_SHIFT)) | (age << VSM_PAGE_AGE_SHIFT);
+    }
 };
+
+// the state flags use bits 0 to 4 and the physical address the top 16
+public constexpr static u32 VSM_PAGE_AGE_SHIFT = 8u;
+public constexpr static u32 VSM_PAGE_AGE_MAX = 0xffu;
+
+public func vsm_eviction_bucket(u32 age) -> u32 {
+    let high_bit = select(age == 0u, 0u, u32(firstbithigh(age)));
+    return VSM_EVICTION_BUCKET_COUNT - 1u - min(high_bit, VSM_EVICTION_BUCKET_COUNT - 1u);
+}
+
+// the page table entry a physical page was last given to. It only counts while that entry is still backed
+// and points back at the page, so whatever resets an entry frees its physical page without touching this
+public constexpr static u32 VSM_PAGE_OWNER_NONE = ~0u;
+public constexpr static u32 VSM_PAGE_OWNER_POINT_SPOT = 1u << 31u;
+
+public struct VSMPageOwner {
+    public i32x3 address;
+    // -1 for directional pages
+    public i32 mip;
+    public bool is_valid;
+};
+
+public func vsm_pack_page_owner(in VSMAllocRequest request) -> u32 {
+    let address = u32x3(request.page_table_address);
+    if (request.mip < 0) {
+        return (address.z << 12u) | ((address.y & 0x3fu) << 6u) | (address.x & 0x3fu);
+    }
+
+    return VSM_PAGE_OWNER_POINT_SPOT | (u32(request.mip) << 28u) | (address.z << 10u) | ((address.y & 0x1fu) << 5u) |
+           (address.x & 0x1fu);
+}
+
+public func vsm_unpack_page_owner(u32 packed) -> VSMPageOwner {
+    VSMPageOwner owner;
+    owner.is_valid = packed != VSM_PAGE_OWNER_NONE;
+    if ((packed & VSM_PAGE_OWNER_POINT_SPOT) != 0u) {
+        owner.address = i32x3(i32(packed & 0x1fu), i32((packed >> 5u) & 0x1fu), i32((packed >> 10u) & 0x3ffffu));
+        owner.mip = i32((packed >> 28u) & 0x7u);
+    } else {
+        owner.address = i32x3(i32(packed & 0x3fu), i32((packed >> 6u) & 0x3fu), i32((packed >> 12u) & 0xfffffu));
+        owner.mip = -1;
+    }
+
+    return owner;
+}
 
 public constexpr static f32 VSM_CLIPMAP_TRANSITION_WIDTH = 0.25;
 // fog needs little shadow detail, and every page it marks comes out of the budget surfaces share

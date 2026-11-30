@@ -964,6 +964,8 @@ struct ShadowVariables {
   vir::ValueID pointspot_removed_count = vir::ValueID::Invalid;
   vir::ValueID dirty_count = vir::ValueID::Invalid;
   vir::ValueID removed_count = vir::ValueID::Invalid;
+  vir::ValueID page_owners = vir::ValueID::Invalid;
+  vir::ValueID is_page_owners_reset = vir::ValueID::Invalid;
 };
 
 struct PBRVariables {
@@ -1207,6 +1209,7 @@ struct FrameParams {
 
   // virtual shadow maps
   bool vsm_sun_moved = false;
+  bool is_vsm_page_owners_reset = false;
   GPU::VSMContext vsm = {};
   GPU::VSMPointSpotContext vsm_pointspot = {};
   std::array<GPU::VirtualClipmap, RMVSMContext::MAX_DIRECTIONAL_CLIPMAP_COUNT> vsm_directional_clipmaps = {};
@@ -1708,6 +1711,8 @@ private:
 
   Texture vsm_virtual_page_table = {};
   Texture vsm_pointspot_virtual_page_table = {};
+  // the page table entry each physical page was last given to
+  BufferID vsm_page_owners_buffer = BufferID::Invalid;
   std::array<glm::ivec2, RMVSMContext::MAX_DIRECTIONAL_CLIPMAP_COUNT> previous_directional_clipmap_offsets = {};
   f32 previous_directional_clipmap_width = 0.0f;
   f32 previous_directional_shadow_distance = 0.0f;
