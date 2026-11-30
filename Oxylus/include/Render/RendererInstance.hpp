@@ -433,6 +433,7 @@ struct CullGeometryContext {
   GPU::CullFlag cull_flags = GPU::CullFlag::TestAll;
   vir::ValueID vsm_clipmaps_buffer = vir::ValueID::Invalid;
   vir::ValueID vsm_clipmap_dirty_flags_buffer = vir::ValueID::Invalid;
+  vir::ValueID vsm_mesh_clipmap_masks_buffer = vir::ValueID::Invalid;
 
   // HiZ pyramid attachment consumed by `cull_meshlets_hiz` (only when `use_hiz`).
   vir::ValueID hiz_attachment = vir::ValueID::Invalid;
@@ -965,6 +966,7 @@ struct ShadowVariables {
   vir::ValueID dirty_count = vir::ValueID::Invalid;
   vir::ValueID removed_count = vir::ValueID::Invalid;
   vir::ValueID page_owners = vir::ValueID::Invalid;
+  vir::ValueID mesh_clipmap_masks = vir::ValueID::Invalid;
   vir::ValueID is_page_owners_reset = vir::ValueID::Invalid;
 };
 

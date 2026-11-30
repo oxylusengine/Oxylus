@@ -11,10 +11,18 @@
 #include "Utils/Log.hpp"
 
 namespace ox {
+static_assert(GPU::VSM_MAX_DIRECTIONAL_CLIPMAP_COUNT == RMVSMContext::MAX_DIRECTIONAL_CLIPMAP_COUNT);
+static_assert(GPU::VSM_DIRTY_TILE_PAGES * GPU::VSM_DIRTY_TILES_PER_SIDE == RMVSMContext::DIRECTIONAL_PAGE_TABLE_SIZE);
+
 using DirectionalClipmaps = std::array<GPU::VirtualClipmap, RMVSMContext::MAX_DIRECTIONAL_CLIPMAP_COUNT>;
 using PointSpotViews = std::array<GPU::VSMPointSpotView, RMVSMContext::POINT_SPOT_LAYER_COUNT>;
 using ClipmapScrollDeltas = std::array<glm::ivec2, RMVSMContext::MAX_DIRECTIONAL_CLIPMAP_COUNT>;
 using PointSpotMovedPush = PushConstants<glm::uvec2, glm::uvec2>;
+constexpr static auto DIRTY_PAGE_RECT_WORDS = RMVSMContext::MAX_DIRECTIONAL_CLIPMAP_COUNT *
+                                              RMVSMContext::DIRECTIONAL_PAGE_TABLE_SIZE *
+                                              RMVSMContext::DIRECTIONAL_PAGE_TABLE_SIZE * 4_u32;
+constexpr static auto DIRTY_TILE_WORDS_PER_CLIPMAP = 6_u32 + GPU::VSM_DIRTY_TILES_PER_SIDE *
+                                                               GPU::VSM_DIRTY_TILES_PER_SIDE * 4_u32;
 using PointSpotMarkPush = PushConstants<GPU::VSMPointSpotContext, glm::vec3>;
 
 constexpr static auto TRANSIENT_BUFFER_USAGE = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
@@ -250,6 +258,20 @@ auto RendererInstance::bind_shadow_variables(
   program.set(variables.page_owners, self.renderer.render_context->buffer(self.vsm_page_owners_buffer));
   program.set(variables.is_page_owners_reset, params.is_vsm_page_owners_reset);
 
+  if (program.has_variable(variables.mesh_clipmap_masks)) {
+    auto buffer = self.renderer.render_context->allocate_frame_buffer({
+      .size = std::max<u64>(static_cast<u64>(data.mesh_instance_count) * sizeof(u32), 16),
+      .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+      .location = vir::MemoryLocation::GpuOnly,
+      .alignment = 16,
+      .name = "vsm mesh clipmap masks",
+    });
+    if (!buffer) {
+      OX_LOG_ERROR("failed to allocate {}", "vsm mesh clipmap masks");
+    }
+    program.set(variables.mesh_clipmap_masks, buffer.value_or(vir::Buffer{}));
+  }
+
   if (program.has_variable(variables.clipmap_context)) {
     auto clipmap_context = params.vsm;
     clipmap_context.curr_clipmap_index = RMVSMContext::MAX_DIRECTIONAL_CLIPMAP_COUNT - 1;
@@ -307,6 +329,10 @@ auto RendererInstance::draw_virtual_shadowmap(
   const auto is_directional = shape.has_directional_shadows;
   const auto is_pointspot = shape.has_pointspot_shadows;
   const auto use_mesh_shaders = shape.use_mesh_shaders;
+  if (use_mesh_shaders) {
+    variables.mesh_clipmap_masks = module.declare_buffer_var("vsm mesh clipmap masks", vir::Access::None);
+  }
+
   const auto nearest_clamped = render_context.cached_sampler_handle(NearestSamplerClamped);
 
   const auto vsm_ctx = variables.context;
@@ -439,6 +465,12 @@ auto RendererInstance::draw_virtual_shadowmap(
     .location = vir::MemoryLocation::GpuOnly,
     .name = "vsm dirty physical pages",
   });
+  auto dirty_page_rects = module.transient_buffer({
+    .size = RMVSMContext::PHYSICAL_PAGE_COUNT * sizeof(u32),
+    .usage = TRANSIENT_BUFFER_USAGE,
+    .location = vir::MemoryLocation::GpuOnly,
+    .name = "vsm dirty physical page rects",
+  });
   auto free_page_list = module.transient_buffer({
     .size = RMVSMContext::PHYSICAL_PAGE_COUNT * sizeof(u32),
     .usage = TRANSIENT_BUFFER_USAGE,
@@ -459,7 +491,7 @@ auto RendererInstance::draw_virtual_shadowmap(
   });
   const auto write_allocator = module.declare_callback_var(
     "vsm write page allocator",
-    [page_allocator, allocation_requests, dirty_page_coords, free_page_list, evictable_page_list](
+    [page_allocator, allocation_requests, dirty_page_coords, dirty_page_rects, free_page_list, evictable_page_list](
       vir::Recorder& recorder
     ) -> void {
       const auto allocator = GPU::VSMPageAllocator{
@@ -468,6 +500,7 @@ auto RendererInstance::draw_virtual_shadowmap(
         .dirty_physical_page_coords = recorder.buffer(dirty_page_coords).device_address,
         .free_page_list = recorder.buffer(free_page_list).device_address,
         .evictable_page_list = recorder.buffer(evictable_page_list).device_address,
+        .dirty_physical_page_rects = recorder.buffer(dirty_page_rects).device_address,
       };
       recorder.update_buffer(
         recorder.buffer(page_allocator),
@@ -481,6 +514,7 @@ auto RendererInstance::draw_virtual_shadowmap(
         {{page_allocator, vir::Access::Clear},
          {allocation_requests, vir::Access::CopyRead},
          {dirty_page_coords, vir::Access::CopyRead},
+         {dirty_page_rects, vir::Access::CopyRead},
          {free_page_list, vir::Access::CopyRead},
          {evictable_page_list, vir::Access::CopyRead}}
       )
@@ -620,7 +654,16 @@ auto RendererInstance::draw_virtual_shadowmap(
     }
   }
 
+  auto page_dirty_rects = vir::ValueID::Invalid;
   if (is_directional) {
+    page_dirty_rects = module.transient_buffer({
+      .size = DIRTY_PAGE_RECT_WORDS * sizeof(u32),
+      .usage = TRANSIENT_BUFFER_USAGE,
+      .location = vir::MemoryLocation::GpuOnly,
+      .name = "vsm page dirty rects",
+    });
+    page_dirty_rects = module.fill_buffer(page_dirty_rects, 0);
+
     // a moved sun already cleared the whole table, so there is nothing left to invalidate
     std::tie(
       context.virtual_page_table_attachment,
@@ -629,7 +672,8 @@ auto RendererInstance::draw_virtual_shadowmap(
       values.meshes,
       values.transforms_world,
       values.transforms_previous,
-      context.directional_clipmaps_buffer
+      context.directional_clipmaps_buffer,
+      page_dirty_rects
     ) = std::tuple_cat( //
       module
         .begin_compute(
@@ -639,7 +683,8 @@ auto RendererInstance::draw_virtual_shadowmap(
            {values.meshes, vir::Access::ComputeRead},
            {values.transforms_world, vir::Access::ComputeRead},
            {values.transforms_previous, vir::Access::ComputeRead},
-           {context.directional_clipmaps_buffer, vir::Access::ComputeRead}}
+           {context.directional_clipmaps_buffer, vir::Access::ComputeRead},
+           {page_dirty_rects, vir::Access::ComputeRW}}
         )
         .with_name("vsm invalidate pages")
         .bind_compute_pipeline(render_context.pipeline("rmvsm_invalidate_pages"))
@@ -650,28 +695,37 @@ auto RendererInstance::draw_virtual_shadowmap(
         .bind_buffer(0, 4, values.transforms_world)
         .bind_buffer(0, 5, context.directional_clipmaps_buffer)
         .bind_buffer(0, 6, values.transforms_previous)
+        .bind_buffer(0, 8, page_dirty_rects)
         .push_constants_from(vsm_ctx)
         .dispatch_invocations(variables.dirty_count, RMVSMContext::DIRECTIONAL_PAGE_TABLE_SIZE, directional_layers)
         .end_compute()
     );
 
-    std::tie(context.virtual_page_table_attachment, values.removed_mesh_bounds, context.directional_clipmaps_buffer) =
-      std::tuple_cat(
-        module
-          .begin_compute(
-            {{context.virtual_page_table_attachment, vir::Access::ComputeRW},
-             {values.removed_mesh_bounds, vir::Access::ComputeRead},
-             {context.directional_clipmaps_buffer, vir::Access::ComputeRead}}
-          )
-          .with_name("vsm invalidate removed")
-          .bind_compute_pipeline(render_context.pipeline("rmvsm_invalidate_pages_bounds"))
-          .bind_image(0, 0, context.virtual_page_table_attachment)
-          .bind_buffer(0, 5, context.directional_clipmaps_buffer)
-          .bind_buffer(0, 7, values.removed_mesh_bounds)
-          .push_constants_from(vsm_ctx)
-          .dispatch_invocations(variables.removed_count, RMVSMContext::DIRECTIONAL_PAGE_TABLE_SIZE, directional_layers)
-          .end_compute()
-      );
+    std::tie(
+      context.virtual_page_table_attachment,
+      values.removed_mesh_bounds,
+      context.directional_clipmaps_buffer,
+      page_dirty_rects
+    ) = std::tuple_cat(module
+                         .begin_compute(
+                           {{context.virtual_page_table_attachment, vir::Access::ComputeRW},
+                            {values.removed_mesh_bounds, vir::Access::ComputeRead},
+                            {context.directional_clipmaps_buffer, vir::Access::ComputeRead},
+                            {page_dirty_rects, vir::Access::ComputeRW}}
+                         )
+                         .with_name("vsm invalidate removed")
+                         .bind_compute_pipeline(render_context.pipeline("rmvsm_invalidate_pages_bounds"))
+                         .bind_image(0, 0, context.virtual_page_table_attachment)
+                         .bind_buffer(0, 5, context.directional_clipmaps_buffer)
+                         .bind_buffer(0, 7, values.removed_mesh_bounds)
+                         .bind_buffer(0, 8, page_dirty_rects)
+                         .push_constants_from(vsm_ctx)
+                         .dispatch_invocations(
+                           variables.removed_count,
+                           RMVSMContext::DIRECTIONAL_PAGE_TABLE_SIZE,
+                           directional_layers
+                         )
+                         .end_compute());
 
     // the transparent dispatches mark what refractors and blend meshes cover, from their own depth and normals
     for (const auto& mark_pass : std::span{mark_passes}.first(mark_pass_count)) {
@@ -925,6 +979,54 @@ auto RendererInstance::draw_virtual_shadowmap(
 
   module.export_to(page_owners, vir::Access::MemoryRW);
 
+  // the hpb reads the final dirty bits, so the invalidated pages are resolved before it
+  auto dirty_tiles = vir::ValueID::Invalid;
+  if (is_directional) {
+    dirty_tiles = module.transient_buffer({
+      .size = RMVSMContext::MAX_DIRECTIONAL_CLIPMAP_COUNT * DIRTY_TILE_WORDS_PER_CLIPMAP * sizeof(u32),
+      .usage = TRANSIENT_BUFFER_USAGE,
+      .location = vir::MemoryLocation::GpuOnly,
+      .name = "vsm dirty tiles",
+    });
+    dirty_tiles = module.fill_buffer(dirty_tiles, 0);
+
+    std::tie(
+      context.virtual_page_table_attachment,
+      page_allocator,
+      clear_dirty_pages_cmd,
+      clipmap_dirty_flags,
+      context.directional_clipmaps_buffer,
+      dirty_tiles,
+      page_dirty_rects
+    ) = std::tuple_cat( //
+      module
+        .begin_compute(
+          {{context.virtual_page_table_attachment, vir::Access::ComputeRW},
+           {page_allocator, vir::Access::ComputeRW},
+           {clear_dirty_pages_cmd, vir::Access::ComputeRW},
+           {clipmap_dirty_flags, vir::Access::ComputeRW},
+           {context.directional_clipmaps_buffer, vir::Access::ComputeRead},
+           {dirty_tiles, vir::Access::ComputeRW},
+           {page_dirty_rects, vir::Access::ComputeRead}}
+        )
+        .with_name("vsm mark dirty pages")
+        .bind_compute_pipeline(render_context.pipeline("rmvsm_mark_dirty_pages"))
+        .bind_image(0, 0, context.virtual_page_table_attachment)
+        .bind_buffer(0, 1, clear_dirty_pages_cmd)
+        .bind_buffer(0, 2, page_allocator)
+        .bind_buffer(0, 3, clipmap_dirty_flags)
+        .bind_buffer(0, 4, context.directional_clipmaps_buffer)
+        .bind_buffer(0, 5, dirty_tiles)
+        .bind_buffer(0, 6, page_dirty_rects)
+        .push_constants_from(vsm_ctx)
+        .dispatch_invocations_per_pixel(
+          context.virtual_page_table_attachment,
+          {1.0f, 1.0f, static_cast<f32>(directional_layers)}
+        )
+        .end_compute()
+    );
+  }
+
   auto hpb = vir::ValueID::Invalid;
   if (is_directional) {
     // one occupancy pyramid per clipmap layer, built one level per pass so every level reads the one
@@ -964,33 +1066,6 @@ auto RendererInstance::draw_virtual_shadowmap(
       context.virtual_page_table_attachment = results[0];
       hpb = module.whole(results[1]);
     }
-
-    std::tie(
-      context.virtual_page_table_attachment,
-      page_allocator,
-      clear_dirty_pages_cmd,
-      clipmap_dirty_flags
-    ) = std::tuple_cat( //
-      module
-        .begin_compute(
-          {{context.virtual_page_table_attachment, vir::Access::ComputeSampled},
-           {page_allocator, vir::Access::ComputeRW},
-           {clear_dirty_pages_cmd, vir::Access::ComputeRW},
-           {clipmap_dirty_flags, vir::Access::ComputeRW}}
-        )
-        .with_name("vsm mark dirty pages")
-        .bind_compute_pipeline(render_context.pipeline("rmvsm_mark_dirty_pages"))
-        .bind_image(0, 0, context.virtual_page_table_attachment)
-        .bind_buffer(0, 1, clear_dirty_pages_cmd)
-        .bind_buffer(0, 2, page_allocator)
-        .bind_buffer(0, 3, clipmap_dirty_flags)
-        .push_constants_from(vsm_ctx)
-        .dispatch_invocations_per_pixel(
-          context.virtual_page_table_attachment,
-          {1.0f, 1.0f, static_cast<f32>(directional_layers)}
-        )
-        .end_compute()
-    );
   }
 
   if (is_pointspot) {
@@ -1052,6 +1127,7 @@ auto RendererInstance::draw_virtual_shadowmap(
       .cull_flags = GPU::CullFlag::TestFrustum | GPU::CullFlag::ShadowCastersOnly,
       .vsm_clipmaps_buffer = context.directional_clipmaps_buffer,
       .vsm_clipmap_dirty_flags_buffer = clipmap_dirty_flags,
+      .vsm_mesh_clipmap_masks_buffer = variables.mesh_clipmap_masks,
       .hpb_attachment = hpb,
     };
     cull_geometry(module, render_context, recording, cull_context);
@@ -1060,116 +1136,111 @@ auto RendererInstance::draw_virtual_shadowmap(
     hpb = cull_context.hpb_attachment;
 
     const auto clipmap_vsm_ctx = variables.clipmap_context;
-    const auto command_stride = use_mesh_shaders ? sizeof(VkDrawMeshTasksIndirectCommandEXT)
-                                                 : sizeof(VkDrawIndexedIndirectCommand);
-    auto draw_commands = module.transient_buffer({
-      .size = RMVSMContext::MAX_DIRECTIONAL_CLIPMAP_COUNT * command_stride,
-      .usage = TRANSIENT_BUFFER_USAGE,
-      .location = vir::MemoryLocation::GpuOnly,
-      .name = "vsm draw commands",
-    });
-    draw_commands = module.fill_buffer(draw_commands, 0);
-    const auto draw_count_value = 0_u32;
-    auto draw_count = module.transient_buffer({
-      .size = sizeof(draw_count_value),
-      .usage = TRANSIENT_BUFFER_USAGE,
-      .location = vir::MemoryLocation::GpuOnly,
-      .name = "vsm draw count",
-    });
-    draw_count = module.update_buffer(
-      draw_count,
-      std::span{reinterpret_cast<const u8*>(&draw_count_value), sizeof(draw_count_value)}
-    );
-    const auto draw_clipmaps_value = std::array<u32, RMVSMContext::MAX_DIRECTIONAL_CLIPMAP_COUNT>{};
-    auto draw_clipmaps = module.transient_buffer({
-      .size = sizeof(draw_clipmaps_value),
-      .usage = TRANSIENT_BUFFER_USAGE,
-      .location = vir::MemoryLocation::GpuOnly,
-      .name = "vsm draw clipmaps",
-    });
-    draw_clipmaps = module.update_buffer(
-      draw_clipmaps,
-      std::span{reinterpret_cast<const u8*>(&draw_clipmaps_value), sizeof(draw_clipmaps_value)}
-    );
-
-    std::tie(std::ignore, clipmap_dirty_flags, draw_commands, draw_count, draw_clipmaps) = std::tuple_cat(
-      module
-        .begin_compute(
-          {{cull_context.draw_geometry_cmd_buffer, vir::Access::ComputeRead},
-           {clipmap_dirty_flags, vir::Access::ComputeRead},
-           {draw_commands, vir::Access::ComputeRW},
-           {draw_count, vir::Access::ComputeRW},
-           {draw_clipmaps, vir::Access::ComputeRW}}
-        )
-        .with_name(use_mesh_shaders ? "vsm build mesh draw commands" : "vsm build indexed draw commands")
-        .bind_compute_pipeline(render_context.pipeline("rmvsm_build_draw_commands"))
-        .bind_buffer(0, 0, cull_context.draw_geometry_cmd_buffer)
-        .bind_buffer(0, 1, clipmap_dirty_flags)
-        .bind_buffer(0, 2, draw_commands)
-        .bind_buffer(0, 3, draw_count)
-        .bind_buffer(0, 4, draw_clipmaps)
-        .push_constants(
-          glm::uvec2(RMVSMContext::MAX_DIRECTIONAL_CLIPMAP_COUNT, static_cast<u32>(command_stride / sizeof(u32)))
-        )
-        .dispatch(1, 1, 1)
-        .end_compute()
-    );
-
     if (use_mesh_shaders) {
       static constexpr auto geometry_access = vir::Access::TaskRead | vir::Access::MeshRead;
-      std::tie(
-        std::ignore,
-        std::ignore,
-        std::ignore,
-        values.meshes,
-        values.mesh_instances,
-        values.meshlet_instances,
-        values.transforms_world,
-        std::ignore,
-        values.materials,
-        context.directional_clipmaps_buffer,
-        std::ignore,
-        context.virtual_page_table_attachment,
-        context.physical_page_table_attachment
-      ) = std::tuple_cat( //
-        module
-          .begin_rendering_area(
-            {{draw_commands, vir::Access::IndirectRead},
-             {draw_count, vir::Access::IndirectRead},
-             {draw_clipmaps, geometry_access},
-             {values.meshes, geometry_access},
-             {values.mesh_instances, geometry_access},
-             {values.meshlet_instances, geometry_access},
-             {values.transforms_world, geometry_access},
-             {cull_context.visibility_buffer, geometry_access},
-             {values.materials, geometry_access | vir::Access::FragmentRead},
-             {context.directional_clipmaps_buffer, geometry_access | vir::Access::FragmentRead},
-             {hpb, vir::Access::TaskSampled | vir::Access::MeshSampled},
-             {context.virtual_page_table_attachment, vir::Access::FragmentSampled},
-             {context.physical_page_table_attachment, vir::Access::FragmentRW}},
-            physical_extent
-          )
-          .with_name("vsm draw dirty clipmaps ms")
-          .bind_graphics_pipeline(render_context.pipeline("rmvsm_draw_physical_pages_ms"))
-          .set_viewport(0, vir::Rect2D::framebuffer())
-          .set_scissor(0, vir::Rect2D::framebuffer())
-          .bind_buffer(0, 0, values.meshes)
-          .bind_buffer(0, 1, values.mesh_instances)
-          .bind_buffer(0, 2, values.meshlet_instances)
-          .bind_buffer(0, 3, values.transforms_world)
-          .bind_buffer(0, 4, values.materials)
-          .bind_buffer(0, 5, context.directional_clipmaps_buffer)
-          .bind_image(0, 6, context.virtual_page_table_attachment)
-          .bind_image(0, 7, context.physical_page_table_attachment, vir::Format::R32Uint)
-          .bind_buffer(0, 8, cull_context.visibility_buffer)
-          .bind_image(0, 9, hpb)
-          .bind_sampler(0, 10, nearest_clamped)
-          .bind_buffer(0, 11, draw_clipmaps)
-          .push_constants_from(clipmap_vsm_ctx)
-          .draw_mesh_tasks_indirect_count(draw_commands, 0, draw_count, 0, RMVSMContext::MAX_DIRECTIONAL_CLIPMAP_COUNT)
-          .end_rendering()
-      );
+      const auto accesses = std::array<vir::ResourceAccess, 13>{{
+        {cull_context.draw_geometry_cmd_buffer, vir::Access::IndirectRead},
+        {values.meshes, geometry_access},
+        {values.mesh_instances, geometry_access},
+        {values.meshlet_instances, geometry_access},
+        {values.transforms_world, geometry_access},
+        {cull_context.visibility_buffer, geometry_access},
+        {values.materials, geometry_access | vir::Access::FragmentRead},
+        {context.directional_clipmaps_buffer, geometry_access | vir::Access::FragmentRead},
+        {hpb, vir::Access::TaskSampled | vir::Access::MeshSampled},
+        {cull_context.vsm_mesh_clipmap_masks_buffer, geometry_access},
+        {context.virtual_page_table_attachment, vir::Access::FragmentSampled},
+        {context.physical_page_table_attachment, vir::Access::FragmentRW},
+        {dirty_tiles, geometry_access},
+      }};
+      module.begin_rendering_area(accesses, physical_extent)
+        .with_name("vsm draw dirty clipmaps ms")
+        .bind_graphics_pipeline(render_context.pipeline("rmvsm_draw_physical_pages_ms"))
+        .set_viewport(0, vir::Rect2D::framebuffer())
+        .set_scissor(0, vir::Rect2D::framebuffer())
+        .bind_buffer(0, 0, values.meshes)
+        .bind_buffer(0, 1, values.mesh_instances)
+        .bind_buffer(0, 2, values.meshlet_instances)
+        .bind_buffer(0, 3, values.transforms_world)
+        .bind_buffer(0, 4, values.materials)
+        .bind_buffer(0, 5, context.directional_clipmaps_buffer)
+        .bind_image(0, 6, context.virtual_page_table_attachment)
+        .bind_image(0, 7, context.physical_page_table_attachment, vir::Format::R32Uint)
+        .bind_buffer(0, 8, cull_context.visibility_buffer)
+        .bind_image(0, 9, hpb)
+        .bind_sampler(0, 10, nearest_clamped)
+        .bind_buffer(0, 11, cull_context.vsm_mesh_clipmap_masks_buffer)
+        .bind_buffer(0, 12, dirty_tiles)
+        .push_constants_from(clipmap_vsm_ctx);
+
+      module.draw_mesh_tasks_indirect(cull_context.draw_geometry_cmd_buffer, 1);
+      const auto results = module.end_rendering_values();
+      values.meshes = results[1];
+      values.mesh_instances = results[2];
+      values.meshlet_instances = results[3];
+      values.transforms_world = results[4];
+      cull_context.visibility_buffer = results[5];
+      values.materials = results[6];
+      context.directional_clipmaps_buffer = results[7];
+      cull_context.vsm_mesh_clipmap_masks_buffer = results[9];
+      context.virtual_page_table_attachment = results[10];
+      context.physical_page_table_attachment = results[11];
+      dirty_tiles = results[12];
     } else {
+      const auto command_stride = sizeof(VkDrawIndexedIndirectCommand);
+      auto draw_commands = module.transient_buffer({
+        .size = RMVSMContext::MAX_DIRECTIONAL_CLIPMAP_COUNT * command_stride,
+        .usage = TRANSIENT_BUFFER_USAGE,
+        .location = vir::MemoryLocation::GpuOnly,
+        .name = "vsm draw commands",
+      });
+      draw_commands = module.fill_buffer(draw_commands, 0);
+      const auto draw_count_value = 0_u32;
+      auto draw_count = module.transient_buffer({
+        .size = sizeof(draw_count_value),
+        .usage = TRANSIENT_BUFFER_USAGE,
+        .location = vir::MemoryLocation::GpuOnly,
+        .name = "vsm draw count",
+      });
+      draw_count = module.update_buffer(
+        draw_count,
+        std::span{reinterpret_cast<const u8*>(&draw_count_value), sizeof(draw_count_value)}
+      );
+      const auto draw_clipmaps_value = std::array<u32, RMVSMContext::MAX_DIRECTIONAL_CLIPMAP_COUNT>{};
+      auto draw_clipmaps = module.transient_buffer({
+        .size = sizeof(draw_clipmaps_value),
+        .usage = TRANSIENT_BUFFER_USAGE,
+        .location = vir::MemoryLocation::GpuOnly,
+        .name = "vsm draw clipmaps",
+      });
+      draw_clipmaps = module.update_buffer(
+        draw_clipmaps,
+        std::span{reinterpret_cast<const u8*>(&draw_clipmaps_value), sizeof(draw_clipmaps_value)}
+      );
+
+      std::tie(std::ignore, clipmap_dirty_flags, draw_commands, draw_count, draw_clipmaps) = std::tuple_cat(
+        module
+          .begin_compute(
+            {{cull_context.draw_geometry_cmd_buffer, vir::Access::ComputeRead},
+             {clipmap_dirty_flags, vir::Access::ComputeRead},
+             {draw_commands, vir::Access::ComputeRW},
+             {draw_count, vir::Access::ComputeRW},
+             {draw_clipmaps, vir::Access::ComputeRW}}
+          )
+          .with_name("vsm build indexed draw commands")
+          .bind_compute_pipeline(render_context.pipeline("rmvsm_build_draw_commands"))
+          .bind_buffer(0, 0, cull_context.draw_geometry_cmd_buffer)
+          .bind_buffer(0, 1, clipmap_dirty_flags)
+          .bind_buffer(0, 2, draw_commands)
+          .bind_buffer(0, 3, draw_count)
+          .bind_buffer(0, 4, draw_clipmaps)
+          .push_constants(
+            glm::uvec2(RMVSMContext::MAX_DIRECTIONAL_CLIPMAP_COUNT, static_cast<u32>(command_stride / sizeof(u32)))
+          )
+          .dispatch(1, 1, 1)
+          .end_compute()
+      );
+
       std::tie(
         std::ignore,
         std::ignore,
@@ -1182,7 +1253,8 @@ auto RendererInstance::draw_virtual_shadowmap(
         values.materials,
         context.directional_clipmaps_buffer,
         context.virtual_page_table_attachment,
-        context.physical_page_table_attachment
+        context.physical_page_table_attachment,
+        dirty_tiles
       ) =
         std::tuple_cat(
           module
@@ -1198,7 +1270,8 @@ auto RendererInstance::draw_virtual_shadowmap(
                {values.materials, vir::Access::FragmentRead},
                {context.directional_clipmaps_buffer, vir::Access::VertexRead | vir::Access::FragmentRead},
                {context.virtual_page_table_attachment, vir::Access::FragmentSampled},
-               {context.physical_page_table_attachment, vir::Access::FragmentRW}},
+               {context.physical_page_table_attachment, vir::Access::FragmentRW},
+               {dirty_tiles, vir::Access::VertexRead}},
               physical_extent
             )
             .with_name("vsm draw dirty clipmaps")
@@ -1214,6 +1287,7 @@ auto RendererInstance::draw_virtual_shadowmap(
             .bind_image(0, 6, context.virtual_page_table_attachment)
             .bind_image(0, 7, context.physical_page_table_attachment, vir::Format::R32Uint)
             .bind_buffer(0, 8, draw_clipmaps)
+            .bind_buffer(0, 9, dirty_tiles)
             .bind_index_buffer(values.reordered_indices, VK_INDEX_TYPE_UINT32)
             .push_constants_from(clipmap_vsm_ctx)
             .draw_indexed_indirect_count(draw_commands, 0, draw_count, 0, RMVSMContext::MAX_DIRECTIONAL_CLIPMAP_COUNT)
