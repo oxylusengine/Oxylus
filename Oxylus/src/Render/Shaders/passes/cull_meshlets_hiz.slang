@@ -16,6 +16,7 @@ import cull;
 [[vk::binding(7)]] RWStructuredBuffer<u32> meshlet_instance_visibility_mask;
 [[vk::binding(8)]] RWStructuredBuffer<DispatchIndirectCommand> cull_triangles_cmd;
 [[vk::binding(9)]] StructuredBuffer<Material> materials;
+[[vk::binding(10)]] Sampler hiz_sampler;
 
 [[shader("compute")]]
 [[numthreads(CULLING_MESHLET_COUNT, 1, 1)]]
@@ -71,9 +72,9 @@ func cs_main(
     visible = visible && (skinned || is_double_sided || cone_cutoff >= 1.0 || !test_cone(world_center, world_radius, cone_axis, cone_cutoff, camera.position));
     visible = visible && (skinned || test_frustum(mvp, aabb_center, aabb_extent));
 
-    if ((HAS_FLAG(CULL_FLAGS, CullFlag.TestOcclusion | CullFlag.LatePass) || is_transparent) && visible && !skinned) {
+    if ((HAS_FLAG(CULL_FLAGS, CullFlag.LatePass) || is_transparent) && visible && !skinned) {
         if (let screen_aabb = project_aabb(mvp, camera.near_clip, aabb_center, aabb_extent)) {
-            visible = !test_occlusion(screen_aabb, hiz_image);
+            visible = !test_occlusion(screen_aabb, hiz_image, hiz_sampler);
         }
     }
 
