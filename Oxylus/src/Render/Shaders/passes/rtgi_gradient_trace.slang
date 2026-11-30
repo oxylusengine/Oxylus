@@ -37,7 +37,7 @@ func rgs_main() -> void {
 
     let radiance = rtgi_retrace_radiance(
         record.origin,
-        com::decompress_normal_32(record.packed_dir),
+        record.direction,
         record.t_min,
         record.hit_seed
     );

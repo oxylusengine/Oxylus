@@ -675,10 +675,11 @@ struct RTGIHashGridCounters {
   u32 trace_rotation = 0;
 };
 
+// the direction is kept at full precision, a quantized one hits a different texel or shadow edge and reads as a change
 struct RTGIHashGridGradient {
   f32x3 origin = {};
-  u32 packed_dir = 0;
   f32 t_min = 0.0f;
+  f32x3 direction = {};
   u32 hit_seed = 0;
   f32 y = 0.0f;
   u32 checksum = 0;
@@ -686,8 +687,8 @@ struct RTGIHashGridGradient {
 
 struct RTGIGradientRecord {
   f32x3 origin = {};
-  u32 packed_dir = 0;
   f32 t_min = 0.0f;
+  f32x3 direction = {};
   u32 hit_seed = 0;
   f32 y = 0.0f;
   u32 is_valid = 0;

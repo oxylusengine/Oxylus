@@ -52,7 +52,7 @@ func rgs_main() -> void {
     if (record.checksum == hash_grid_keys[cell]) {
         let old_radiance = rtgi_retrace_radiance(
             record.origin,
-            com::decompress_normal_32(record.packed_dir),
+            record.direction,
             record.t_min,
             record.hit_seed
         );
@@ -64,7 +64,7 @@ func rgs_main() -> void {
 
     RTGIHashGridGradient new_record;
     new_record.origin = origin;
-    new_record.packed_dir = com::compress_normal_32(direction);
+    new_record.direction = direction;
     new_record.t_min = t_min;
     new_record.hit_seed = hit_seed;
     new_record.y = com::rgb_to_ycocg(radiance).x;
@@ -73,7 +73,7 @@ func rgs_main() -> void {
 
     RTGIHashGridTraceResult result;
     result.radiance = radiance;
-    result.packed_dir = new_record.packed_dir;
+    result.packed_dir = com::compress_normal_32(direction);
     result.cell = cell;
     result.gradient = gradient;
     trace_results[trace_index] = result;

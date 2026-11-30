@@ -512,6 +512,11 @@ entry_points = ["rgs_pioneer", "miss_main", "shadow_miss_main", "closesthit_main
 requires = ["ray_tracing", "ray_tracing_pipeline", "bindless"]
 
 [[shader_sessions.programs]]
+name = "rtgi_anti_firefly"
+path = "passes/rtgi_anti_firefly.slang"
+entry_points = ["cs_main"]
+
+[[shader_sessions.programs]]
 name = "rtgi_gradient_trace"
 path = "passes/rtgi_gradient_trace.slang"
 entry_points = ["rgs_main", "miss_main", "shadow_miss_main", "closesthit_main", "anyhit_main"]

@@ -28,6 +28,7 @@ import rtgi_common;
 
 static const f32 RTGI_FAST_CLAMP_MIN_RELATIVE_STD = 0.25;
 static const f32 RTGI_FAST_CLAMP_SPATIAL_TOLERANCE = 1.0;
+static const f32 RTGI_YOUNG_SPATIAL_TOLERANCE = 2.0;
 
 [[shader("compute")]]
 [numthreads(16, 16, 1)]
@@ -163,18 +164,25 @@ func cs_main(u32x2 half_pixel : SV_DispatchThreadID, uniform RTGISettings settin
     // fast history age counts frames, not ray samples, a stretched pixel resets it with the same penalty
     let accumulated_fast_frames = select(is_disocclusion, 0.0, (reprojected_fast_frames + 1.0) * (1.0 - parallax_penalty));
 
-    let new_diffuse = pre_filtered_diffuse_image.Load(load);
-    let new_diffuse2 = pre_filtered_diffuse2_image.Load(load);
+    let raw_perceptual_radiance = perceptual_radiance_image.Load(load);
+    let is_new_perceptual_radiance_invalid = isinf(raw_perceptual_radiance);
+    let new_perceptual_radiance = select(is_new_perceptual_radiance_invalid, 0.0, raw_perceptual_radiance);
+
+    // a young pixel has too little history to average a firefly away, so its new value is held to the neighbourhood
+    // and the hold fades out as the history grows
+    let raw_new_diffuse = pre_filtered_diffuse_image.Load(load);
+    let youth = saturate(1.0 - accumulated_sample_count / max(settings.fast_convergence_samples, 1.0));
+    let young_ceiling = exp(new_perceptual_radiance + RTGI_YOUNG_SPATIAL_TOLERANCE);
+    let young_scale = select(is_new_perceptual_radiance_invalid, 1.0, min(1.0, young_ceiling / max(raw_new_diffuse.w, 1.0e-8)));
+    let new_scale = lerp(1.0, young_scale, youth);
+    let new_diffuse = raw_new_diffuse * new_scale;
+    let new_diffuse2 = pre_filtered_diffuse2_image.Load(load) * new_scale;
     let new_ao_guide = ao_guide_image.Load(load);
 
     let fast_history_frames = clamp(f32(settings.temporal_fast_history_frames), 1.0, 15.0);
     let fast_blend_factor = 1.0 / (1.0 + min(accumulated_fast_frames, fast_history_frames));
     let reprojected_fast_mean = reprojected_fast.x;
     let reprojected_fast_variance = reprojected_fast.y;
-
-    let raw_perceptual_radiance = perceptual_radiance_image.Load(load);
-    let is_new_perceptual_radiance_invalid = isinf(raw_perceptual_radiance);
-    let new_perceptual_radiance = select(is_new_perceptual_radiance_invalid, 0.0, raw_perceptual_radiance);
 
     // temporal firefly clamp on the fast brightness only, skipped on disocclusion where there is no valid mean. the
     // current neighbourhood also lifts the ceiling, so an area that brightens as a whole is not held back by a dark

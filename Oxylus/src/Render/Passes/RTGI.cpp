@@ -1680,6 +1680,45 @@ auto RendererInstance::record_rtgi(
     context.hash_grid_gradients_buffer = grid_gradients;
   }
 
+  auto anti_firefly_diffuse = module.transient_image(
+    {.extent = half_extent, .format = vir::Format::RGBA16Sfloat, .name = "rtgi anti firefly diffuse"}
+  );
+  auto anti_firefly_diffuse2 = module.transient_image(
+    {.extent = half_extent, .format = vir::Format::RG16Sfloat, .name = "rtgi anti firefly diffuse2"}
+  );
+  std::tie(
+    values.camera,
+    context.half_res_depth,
+    context.half_res_face_normal,
+    context.half_res_diffuse,
+    context.half_res_diffuse2,
+    anti_firefly_diffuse,
+    anti_firefly_diffuse2
+  ) = std::tuple_cat( //
+    module
+      .begin_compute(
+        {{values.camera, vir::Access::ComputeUniformRead},
+         {context.half_res_depth, vir::Access::ComputeSampled},
+         {context.half_res_face_normal, vir::Access::ComputeSampled},
+         {context.half_res_diffuse, vir::Access::ComputeSampled},
+         {context.half_res_diffuse2, vir::Access::ComputeSampled},
+         {anti_firefly_diffuse, vir::Access::ComputeWrite},
+         {anti_firefly_diffuse2, vir::Access::ComputeWrite}}
+      )
+      .with_name("rtgi anti firefly")
+      .bind_compute_pipeline(render_context.pipeline("rtgi_anti_firefly"))
+      .bind_buffer(0, 0, values.camera)
+      .bind_image(0, 1, context.half_res_depth)
+      .bind_image(0, 2, context.half_res_face_normal)
+      .bind_image(0, 3, context.half_res_diffuse)
+      .bind_image(0, 4, context.half_res_diffuse2)
+      .bind_image(0, 5, anti_firefly_diffuse)
+      .bind_image(0, 6, anti_firefly_diffuse2)
+      .push_constants_from(variables.settings)
+      .dispatch_invocations(half_extent.width, half_extent.height, 1)
+      .end_compute()
+  );
+
   auto horizontal_diffuse = module.transient_image(
     {.extent = half_extent, .format = vir::Format::RGBA16Sfloat, .name = "rtgi post blur horizontal diffuse"}
   );
@@ -1693,8 +1732,8 @@ auto RendererInstance::record_rtgi(
     context.half_res_sample_count,
     context.half_res_ao_guide,
     context.temporal_perceptual_radiance,
-    context.half_res_diffuse,
-    context.half_res_diffuse2,
+    anti_firefly_diffuse,
+    anti_firefly_diffuse2,
     horizontal_diffuse,
     horizontal_diffuse2
   ) = std::tuple_cat( //
@@ -1706,8 +1745,8 @@ auto RendererInstance::record_rtgi(
          {context.half_res_sample_count, vir::Access::ComputeSampled},
          {context.half_res_ao_guide, vir::Access::ComputeSampled},
          {context.temporal_perceptual_radiance, vir::Access::ComputeSampled},
-         {context.half_res_diffuse, vir::Access::ComputeSampled},
-         {context.half_res_diffuse2, vir::Access::ComputeSampled},
+         {anti_firefly_diffuse, vir::Access::ComputeSampled},
+         {anti_firefly_diffuse2, vir::Access::ComputeSampled},
          {horizontal_diffuse, vir::Access::ComputeWrite},
          {horizontal_diffuse2, vir::Access::ComputeWrite}}
       )
@@ -1719,8 +1758,8 @@ auto RendererInstance::record_rtgi(
       .bind_image(0, 3, context.half_res_sample_count)
       .bind_image(0, 4, context.half_res_ao_guide)
       .bind_image(0, 5, context.temporal_perceptual_radiance)
-      .bind_image(0, 6, context.half_res_diffuse)
-      .bind_image(0, 7, context.half_res_diffuse2)
+      .bind_image(0, 6, anti_firefly_diffuse)
+      .bind_image(0, 7, anti_firefly_diffuse2)
       .bind_image(0, 8, horizontal_diffuse)
       .bind_image(0, 9, horizontal_diffuse2)
       .push_constants_from(variables.settings)

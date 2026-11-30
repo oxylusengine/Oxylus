@@ -211,10 +211,19 @@ func cs_blend(u32 segment : SV_DispatchThreadID, uniform RTGISettings settings) 
 
     let cell = cells[slot];
     let frame_lambda = saturate(lambda_sum / valid_pixels);
+
+    // the frame mean is clamped like a traced sample, so one bright frame cannot spike a cell every ray reads
+    var frame_sh_y = sh_y_sum / valid_pixels;
+    var frame_co_cg = co_cg_sum / valid_pixels;
+    let has_reference = or(cell.sample_count > 0.0, cell.sh_y.w > 0.0);
+    let max_y = RTGI_HASH_GRID_FIREFLY_RATIO * max(cell.sh_y.w, 1.0e-3);
+    let frame_scale = select(and(has_reference, frame_sh_y.w > max_y), max_y / max(frame_sh_y.w, 1.0e-6), 1.0);
+    frame_sh_y *= frame_scale;
+    frame_co_cg *= frame_scale;
     let n_old = min(cell.sample_count, RTGI_HASH_GRID_SCREEN_HISTORY) * (1.0 - frame_lambda);
     let w = 1.0 / (n_old + 1.0);
-    let sh_y = lerp(cell.sh_y, sh_y_sum / valid_pixels, w);
-    let co_cg = lerp(cell.co_cg, co_cg_sum / valid_pixels, w);
+    let sh_y = lerp(cell.sh_y, frame_sh_y, w);
+    let co_cg = lerp(cell.co_cg, frame_co_cg, w);
     let sample_count = max(min(n_old + 1.0, RTGI_HASH_GRID_SCREEN_HISTORY), RTGI_HASH_GRID_MIN_STORED_SAMPLE_COUNT);
 
     let is_finite = and(all(isfinite(sh_y)), all(isfinite(co_cg)));

@@ -201,7 +201,7 @@ func rgs_main() -> void {
 
         RTGIGradientRecord record;
         record.origin = ray.Origin;
-        record.packed_dir = result.packed_dir;
+        record.direction = direction;
         record.t_min = ray.TMin;
         record.hit_seed = hit_seed;
         record.y = com::rgb_to_ycocg(unguided_radiance).x;
