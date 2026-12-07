@@ -41,6 +41,7 @@
 #include "Core/App.hpp"
 #include "Core/JobManager.hpp"
 #include "Core/Option.hpp"
+#include "Core/ProjectSettings.hpp"
 #include "Core/VFS.hpp"
 #include "Memory/Stack.hpp"
 #include "OS/File.hpp"
@@ -1225,7 +1226,12 @@ auto Scene::init(this Scene& self, const std::string& name) -> void {
         return;
       }
 
-      c.material = AssetHandle<Material>::acquire(App::mod<AssetManager>().create_asset(AssetType::Material, {}));
+      auto& asset_man = App::mod<AssetManager>();
+      const auto material_uuid = asset_man.create_asset(AssetType::Material, {});
+      auto default_material = Material{};
+      default_material.sampling_mode = App::get_project_settings().default_sampling_mode;
+      asset_man.set_pending_load_info(material_uuid, std::move(default_material));
+      c.material = AssetHandle<Material>::acquire(material_uuid);
     });
 
   self.world.observer<AudioListenerComponent>()

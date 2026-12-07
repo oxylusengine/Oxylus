@@ -160,6 +160,16 @@ auto Session::push_error(std::string msg) -> void {
   impl->errors.push_back(std::move(msg));
 }
 
+auto Session::set_import_defaults(const ImportDefaults& defaults) -> void {
+  auto lock = std::unique_lock(impl->import_defaults_mutex);
+  impl->import_defaults = defaults;
+}
+
+auto Session::get_import_defaults() const -> ImportDefaults {
+  auto lock = std::shared_lock(impl->import_defaults_mutex);
+  return impl->import_defaults;
+}
+
 auto Session::push_message(std::string msg) -> void {
   auto lock = std::unique_lock(impl->messages_mutex);
   impl->messages.push_back(std::move(msg));

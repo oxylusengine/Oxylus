@@ -29,6 +29,7 @@
 #include "Panels/LoadingPanel.hpp"
 #include "Panels/ParticleEditorPanel.hpp"
 #include "Panels/ProjectPanel.hpp"
+#include "Panels/ProjectSettingsPanel.hpp"
 #include "Panels/SceneHierarchyPanel.hpp"
 #include "Panels/TextEditorPanel.hpp"
 #include "Render/RenderContext.hpp"
@@ -125,6 +126,7 @@ auto Editor::init(this Editor& self) -> std::expected<void, std::string> {
   self.editor_panel_registry.add<ContentPanel>();
   self.editor_panel_registry.add<InspectorPanel>();
   self.editor_panel_registry.add<EditorSettingsPanel>();
+  self.editor_panel_registry.add<ProjectSettingsPanel>();
   self.editor_panel_registry.add<ProjectPanel>();
   // after ProjectPanel so its modal renders on top when a project hands off to it
   self.editor_panel_registry.add<LoadingPanel>();
@@ -694,6 +696,9 @@ void Editor::draw_menubar(this Editor& self) {
       ImGui::EndDisabled();
       if (ImGui::MenuItem("Settings")) {
         self.editor_panel_registry.get<EditorSettingsPanel>().visible = true;
+      }
+      if (ImGui::MenuItem("Project Settings")) {
+        self.editor_panel_registry.get<ProjectSettingsPanel>().visible = true;
       }
       ImGui::EndMenu();
     }

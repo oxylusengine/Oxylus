@@ -1,0 +1,5 @@
+[game]
+start_scene = "Scenes/Main.oxscene"
+
+[import]
+default_sampler = "LinearRepeated"

@@ -16,6 +16,7 @@
 #include <utility>
 
 #include "Asset/AssetManifest.hpp"
+#include "Core/ProjectSettings.hpp"
 #include "Core/VFS.hpp"
 #include "Memory/Hasher.hpp"
 #include "Memory/Stack.hpp"
@@ -765,7 +766,13 @@ static auto write_texture_meta(
 static auto compile_model(Importer& importer, const std::filesystem::path& path, ImportedModelMeta& meta) -> bool {
   ZoneScoped;
 
-  auto compiled = importer.session.process(ModelCompileRequest{.path = path, .name = path.filename().string()});
+  auto compiled = importer.session.process(
+    ModelCompileRequest{
+      .path = path,
+      .name = path.filename().string(),
+      .default_sampling_mode = importer.session.get_import_defaults().sampling_mode,
+    }
+  );
   if (!compiled.has_value()) {
     importer.session.push_error(fmt::format("Failed to compile model '{}'.", path));
     return false;
@@ -1411,6 +1418,17 @@ auto cook_assets(
   Session& session, const std::filesystem::path& assets_dir, const std::filesystem::path& output_dir, bool is_forced
 ) -> bool {
   ZoneScoped;
+
+  const auto settings_path = assets_dir / ProjectSettings::FILE_NAME;
+  if (std::filesystem::exists(settings_path)) {
+    const auto settings = ProjectSettings::read(settings_path);
+    if (!settings.has_value()) {
+      session.push_error(fmt::format("{}: {}", settings_path, settings.error()));
+      return false;
+    }
+
+    session.set_import_defaults({.sampling_mode = settings->default_sampling_mode});
+  }
 
   auto error = std::error_code{};
   std::filesystem::create_directories(output_dir, error);

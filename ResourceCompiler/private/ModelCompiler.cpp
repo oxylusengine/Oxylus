@@ -85,8 +85,35 @@ auto texture_index_of(const fastgltf::TextureInfo& info, usize texture_count) ->
   return static_cast<u32>(info.textureIndex);
 }
 
-auto gltf_material_to_material(Session& session, const fastgltf::Material& gltf_material, usize texture_count)
-  -> ModelData::Material {
+// only an explicit nearest filter counts as a choice, exporters write linear samplers by default
+static auto resolve_sampling_mode(
+  const fastgltf::Asset& asset, const fastgltf::Material& gltf_material, SamplingMode default_sampling_mode
+) -> SamplingMode {
+  const auto& base_color = gltf_material.pbrData.baseColorTexture;
+  if (!base_color.has_value() || base_color->textureIndex >= asset.textures.size()) {
+    return default_sampling_mode;
+  }
+
+  const auto& sampler_index = asset.textures[base_color->textureIndex].samplerIndex;
+  if (!sampler_index.has_value() || *sampler_index >= asset.samplers.size()) {
+    return default_sampling_mode;
+  }
+
+  const auto& sampler = asset.samplers[*sampler_index];
+  if (!sampler.magFilter.has_value() || *sampler.magFilter != fastgltf::Filter::Nearest) {
+    return default_sampling_mode;
+  }
+
+  return sampler.wrapS == fastgltf::Wrap::ClampToEdge ? SamplingMode::NearestClamped : SamplingMode::NearestRepeated;
+}
+
+auto gltf_material_to_material(
+  Session& session,
+  const fastgltf::Asset& asset,
+  const fastgltf::Material& gltf_material,
+  SamplingMode default_sampling_mode
+) -> ModelData::Material {
+  const auto texture_count = asset.textures.size();
   auto material = ModelData::Material{};
   material.name = std::string(gltf_material.name);
 
@@ -97,6 +124,8 @@ auto gltf_material_to_material(Session& session, const fastgltf::Material& gltf_
   material.albedo_color[3] = pbr.baseColorFactor.w();
   material.roughness_factor = pbr.roughnessFactor;
   material.metallic_factor = pbr.metallicFactor;
+
+  material.sampling_mode = resolve_sampling_mode(asset, gltf_material, default_sampling_mode);
 
   material.alpha_mode = gltf_alpha_mode_to_alpha_mode(gltf_material.alphaMode);
   material.alpha_cutoff = gltf_material.alphaCutoff;
@@ -599,7 +628,7 @@ auto compile_model(Session& session, const ModelCompileRequest& request) -> opti
 
   model.materials.reserve(asset.materials.size());
   for (const auto& gltf_material : asset.materials) {
-    model.materials.push_back(gltf_material_to_material(session, gltf_material, asset.textures.size()));
+    model.materials.push_back(gltf_material_to_material(session, asset, gltf_material, request.default_sampling_mode));
   }
 
   compile_gltf_lights(asset, model);

@@ -9,6 +9,7 @@
 #include "Asset/AssetMeta.hpp"
 #include "Core/App.hpp"
 #include "Core/JobManager.hpp"
+#include "Core/ProjectSettings.hpp"
 #include "Core/UUID.hpp"
 #include "Core/VFS.hpp"
 #include "Project/ProjectSerializer.hpp"
@@ -258,6 +259,15 @@ auto AssetDirectory::add_subdir(this AssetDirectory& self, std::unique_ptr<Asset
 
 auto AssetDirectory::refresh(this AssetDirectory& self) -> void { populate_directory(&self, {}); }
 
+static auto apply_project_settings(const ProjectSettings& settings) -> void {
+  App::set_project_settings(settings);
+  App::mod<rc::ResourceCompiler>().set_import_defaults({.sampling_mode = settings.default_sampling_mode});
+}
+
+auto Project::settings_path(this const Project& self) -> std::filesystem::path {
+  return self.project_directory / self.project_config.asset_directory / ProjectSettings::FILE_NAME;
+}
+
 auto Project::register_assets(const std::filesystem::path& path) -> void {
   // a scan still in flight holds `AssetDirectory*` slots into the tree we are about to replace
   wait_for_asset_scans();
@@ -309,6 +319,13 @@ auto Project::new_project(
   wait_for_asset_scans();
   self.asset_directory.reset();
 
+  const auto settings = ProjectSettings{};
+  if (const auto written = settings.write(self.settings_path()); !written.has_value()) {
+    OX_LOG_ERROR("Couldn't write project settings: {}", written.error());
+  }
+
+  apply_project_settings(settings);
+
   auto& vfs = App::get_vfs();
   vfs.mount_dir(VFS::ASSETS_DIR, asset_dir_path);
   vfs.mount_dir(VFS::COOKED_DIR, project_cache_dir(project_dir));
@@ -329,6 +346,25 @@ auto Project::load(this Project& self, const std::filesystem::path& path) -> boo
     // the old project's scans have to land, and its assets go, while its paths still resolve
     wait_for_asset_scans();
     self.asset_directory.reset();
+
+    auto settings = ProjectSettings{};
+    const auto settings_file = self.settings_path();
+    if (std::filesystem::exists(settings_file)) {
+      auto read = ProjectSettings::read(settings_file);
+      if (read.has_value()) {
+        settings = std::move(*read);
+      } else {
+        OX_LOG_ERROR("Couldn't read {}: {}", settings_file, read.error());
+      }
+    } else {
+      settings.start_scene = self.project_config.legacy_start_scene;
+      if (const auto written = settings.write(settings_file); !written.has_value()) {
+        OX_LOG_ERROR("Couldn't write project settings: {}", written.error());
+      }
+    }
+
+    // before the scan, which imports models with these defaults
+    apply_project_settings(settings);
 
     // the cache follows the project too, a pack in it is only ever this project's
     auto& vfs = App::get_vfs();

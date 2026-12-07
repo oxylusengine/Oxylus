@@ -22,6 +22,7 @@
 #include "Asset/ParticleSystem.hpp"
 #include "CinematicEditorPanel.hpp"
 #include "Core/App.hpp"
+#include "Core/ProjectSettings.hpp"
 #include "Core/VFS.hpp"
 #include "Editor.hpp"
 #include "Memory/Stack.hpp"
@@ -1716,6 +1717,12 @@ void ContentPanel::render_body(this ContentPanel& self, bool grid) {
         }
 
         auto asset = asset_man.create_asset(self.new_asset_type, asset_path);
+        if (self.new_asset_type == AssetType::Material) {
+          auto material = Material{};
+          material.sampling_mode = App::get_project_settings().default_sampling_mode;
+          asset_man.set_pending_load_info(asset, std::move(material));
+        }
+
         asset_man.load_asset(asset);
         if (export_asset(asset_man, asset, asset_path)) {
           OX_LOG_INFO(

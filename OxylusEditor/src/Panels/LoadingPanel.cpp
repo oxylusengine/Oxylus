@@ -6,6 +6,7 @@
 #include <system_error>
 
 #include "Core/App.hpp"
+#include "Core/ProjectSettings.hpp"
 #include "Core/VFS.hpp"
 #include "Editor.hpp"
 #include "Memory/Stack.hpp"
@@ -116,7 +117,7 @@ auto LoadingPanel::load_project(this LoadingPanel& self) -> void {
   }
 
   auto& vfs = App::get_vfs();
-  const auto start_scene = vfs.resolve_physical_dir(VFS::ASSETS_DIR, active_project->get_config().start_scene);
+  const auto start_scene = vfs.resolve_physical_dir(VFS::ASSETS_DIR, App::get_project_settings().start_scene);
   editor.reset();
   // The project's assets are still cooking; `Editor::update` opens this once they are in.
   editor.pending_start_scene = start_scene;

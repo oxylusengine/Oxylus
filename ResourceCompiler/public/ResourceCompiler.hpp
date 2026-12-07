@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "Asset/AssetFile.hpp"
+#include "Asset/Material.hpp"
 #include "Asset/ShaderFeature.hpp"
 #include "Core/Handle.hpp"
 #include "Core/Option.hpp"
@@ -78,6 +79,7 @@ struct TextureCompileRequest {
 struct ModelCompileRequest {
   std::filesystem::path path = {};
   std::string name = {};
+  SamplingMode default_sampling_mode = SamplingMode::LinearRepeated;
 };
 
 struct ModelVertex {
@@ -109,6 +111,10 @@ struct CompiledTexture {
 struct ModelCompileResult {
   ModelData model = {};
   std::vector<CompiledTexture> textures = {};
+};
+
+struct ImportDefaults {
+  SamplingMode sampling_mode = SamplingMode::LinearRepeated;
 };
 
 struct SessionDiagnostics {
@@ -150,6 +156,9 @@ struct OXRC_API Session : Handle<Session> {
   auto process(const TextureCompileRequest& request) -> option<TextureData>;
   auto process(const ModelCompileRequest& request) -> option<ModelCompileResult>;
   auto process(const ProceduralMeshRequest& request) -> option<ModelData>;
+
+  auto set_import_defaults(const ImportDefaults& defaults) -> void;
+  auto get_import_defaults() const -> ImportDefaults;
 
   auto push_error(std::string msg) -> void;
   auto push_message(std::string msg) -> void;

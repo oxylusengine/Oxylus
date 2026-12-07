@@ -16,6 +16,9 @@ struct Handle<rc::Session>::Impl {
   std::vector<std::string> errors = {};
   std::vector<std::string> messages = {};
 
+  mutable std::shared_mutex import_defaults_mutex = {};
+  rc::ImportDefaults import_defaults = {};
+
   Slang::ComPtr<slang::IGlobalSession> slang_global_session = {};
 
   std::vector<rc::ShaderCompileRequest> shader_requests = {};

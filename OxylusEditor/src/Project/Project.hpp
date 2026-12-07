@@ -25,7 +25,8 @@ struct AssetDirectoryCallbacks {
 struct ProjectConfig {
   std::string name = "Untitled";
 
-  std::string start_scene = {};
+  // only read from projects saved before ProjectSettings.toml, to migrate into it
+  std::string legacy_start_scene = {};
   std::filesystem::path asset_directory = {};
   // the C# project relative to the project directory, empty when the project has no C# scripts
   std::filesystem::path scripts_project = {};
@@ -99,6 +100,8 @@ public:
   auto get_project_directory() const -> const std::filesystem::path& { return project_directory; }
   auto set_project_dir(const std::filesystem::path& dir) -> void { project_directory = dir; }
   auto get_project_file_path() const -> const std::filesystem::path& { return project_file_path; }
+
+  auto settings_path(this const Project& self) -> std::filesystem::path;
 
   auto get_asset_directory() -> const std::unique_ptr<AssetDirectory>& { return asset_directory; }
 

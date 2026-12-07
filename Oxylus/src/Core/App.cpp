@@ -9,6 +9,7 @@
 #include "Core/EventSystem.hpp"
 #include "Core/Input.hpp"
 #include "Core/JobManager.hpp"
+#include "Core/ProjectSettings.hpp"
 #include "Core/VFS.hpp"
 #include "Core/Version.hpp"
 #include "Render/RenderContext.hpp"
@@ -73,6 +74,17 @@ auto App::init(this App& self) -> void {
   self.vfs.mount_dir(VFS::APP_DIR, self.assets_path);
   self.vfs.mount_dir(VFS::ASSETS_DIR, self.assets_path);
   self.vfs.mount_dir(VFS::COOKED_DIR, self.assets_path / VFS::COOKED_SUBDIR);
+
+  self.project_settings = std::make_unique<ProjectSettings>();
+  const auto settings_path = self.vfs.resolve_physical_dir(VFS::ASSETS_DIR, ProjectSettings::FILE_NAME);
+  if (!settings_path.empty() && std::filesystem::exists(settings_path)) {
+    auto settings = ProjectSettings::read(settings_path);
+    if (settings.has_value()) {
+      *self.project_settings = std::move(*settings);
+    } else {
+      OX_LOG_ERROR("Couldn't read {}: {}", settings_path, settings.error());
+    }
+  }
 
   if (self.window_info.has_value()) {
     self.window = Window::create(*self.window_info);
@@ -372,6 +384,10 @@ auto App::set_max_step_millis(f64 millis) -> void { instance_->timestep.max_step
 auto App::get_vfs() -> VFS& {
   return instance_->vfs; //
 }
+
+auto App::get_project_settings() -> const ProjectSettings& { return *instance_->project_settings; }
+
+auto App::set_project_settings(ProjectSettings settings) -> void { *instance_->project_settings = std::move(settings); }
 
 auto App::get_job_manager() -> JobManager& {
   return instance_->job_manager; //

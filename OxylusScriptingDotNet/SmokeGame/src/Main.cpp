@@ -6,13 +6,13 @@
 #include "Asset/AssetManager.hpp"
 #include "Core/App.hpp"
 #include "Core/DefaultModules.hpp"
+#include "Core/ProjectSettings.hpp"
 #include "Core/VFS.hpp"
 #include "Scene/Scene.hpp"
 #include "Scripting/DotNetScripting.hpp"
 #include "Utils/Log.hpp"
 
 namespace ox {
-constexpr auto START_SCENE = "Scenes/Main.oxscene";
 // `--ui-showcase` starts here instead, a page for trying everything the engine's RmlUi does
 constexpr auto UI_SHOWCASE_SCENE = "Scenes/UiShowcase.oxscene";
 constexpr auto SMOKE_TEST_FRAMES = 120;
@@ -46,7 +46,12 @@ struct SmokeGame {
       return std::unexpected(std::string("The game's C# scripts didn't load"));
     }
 
-    const auto* start_scene = self.is_ui_showcase ? UI_SHOWCASE_SCENE : START_SCENE;
+    const auto start_scene = self.is_ui_showcase ? std::string(UI_SHOWCASE_SCENE)
+                                                 : App::get_project_settings().start_scene;
+    if (start_scene.empty()) {
+      return std::unexpected(std::string("ProjectSettings.toml doesn't name a start scene"));
+    }
+
     const auto scene_path = App::get_vfs().resolve_physical_dir(VFS::ASSETS_DIR, start_scene);
     const auto scene_uuid = App::mod<AssetManager>().find_asset(scene_path);
     if (!scene_uuid) {

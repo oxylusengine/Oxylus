@@ -14,6 +14,7 @@ class ImGuiLayer;
 class RenderContext;
 class Scene;
 struct GameFrame;
+struct ProjectSettings;
 
 struct WindowResizeEvent {
   u32 width = 0;
@@ -102,6 +103,8 @@ public:
   static auto get_timestep() -> const Timestep&;
   static auto set_max_step_millis(f64 millis) -> void;
   static auto get_vfs() -> VFS&;
+  static auto get_project_settings() -> const ProjectSettings&;
+  static auto set_project_settings(ProjectSettings settings) -> void;
   static auto get_job_manager() -> JobManager&;
   static auto get_event_system() -> EventSystem&;
 
@@ -119,6 +122,7 @@ private:
   AppCommandLineArgs command_line_args = {};
   option<WindowInfo> window_info = nullopt;
 
+  std::unique_ptr<ProjectSettings> project_settings;
   std::unique_ptr<RenderContext> render_context;
   std::unique_ptr<GameFrame> game_frame;
   option<Window> window = nullopt;
