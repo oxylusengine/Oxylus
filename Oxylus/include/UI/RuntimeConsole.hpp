@@ -62,11 +62,15 @@ public:
   auto register_command(
     const std::string& command,
     const std::string& on_succes_log,
-    const std::function<void(const ParsedCommandValue& value)>& action
+    const std::function<void(const ParsedCommandValue& value)>& action,
+    const std::string& description = {}
   ) -> void;
   auto register_command(const std::string& command, const std::string& on_succes_log, i32* value) -> void;
   auto register_command(const std::string& command, const std::string& on_succes_log, std::string* value) -> void;
   auto register_command(const std::string& command, const std::string& on_succes_log, bool* value) -> void;
+
+  auto unregister_command(const std::string& command) -> void;
+  auto has_command(const std::string& command) const -> bool;
 
   auto add_log(const char* fmt, loguru::Verbosity verb) -> void;
   auto clear_log() -> void;
@@ -91,6 +95,7 @@ private:
     bool* bool_value = nullptr;
     std::function<void(const ParsedCommandValue& value)> action = nullptr;
     std::string on_succes_log = {};
+    std::string description = {};
   };
 
   CVarSystem* scene_cvar_system = nullptr;

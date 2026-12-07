@@ -5,6 +5,7 @@
 #include "Memory/Stack.hpp"
 #include "Render/RenderContext.hpp"
 #include "Render/RendererInstance.hpp"
+#include "Render/Utils/Samplers.hpp"
 
 namespace ox {
 static constexpr auto VISBUFFER_RASTERIZATION = vir::RasterizationState{.cull_mode = VK_CULL_MODE_NONE};
@@ -80,6 +81,7 @@ auto RendererInstance::draw_for_visbuffer_ms(
       .bind_buffer(0, 6, values.meshlet_instance_visibility_mask)
       .bind_buffer(0, 7, values.materials)
       .bind_image(0, 8, context.overdraw_attachment)
+      .bind_sampler(0, 9, render_context.cached_sampler_handle(MinReductionSamplerClamped))
       .specialize_constant(0, std::to_underlying(context.cull_flags))
       .specialize_constant(1, context.draw_overdraw)
       .push_constants_from(prepared.cull.camera)

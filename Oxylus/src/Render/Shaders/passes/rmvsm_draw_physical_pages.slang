@@ -13,12 +13,21 @@ import rmvsm;
 [[vk::binding(6)]] Texture2DArray<u32> page_tables;
 [[vk::binding(7)]] RWTexture2D<u32, 1, ImageFormat::R32UI> physical_pages;
 [[vk::binding(8)]] StructuredBuffer<u32> draw_clipmaps;
+[[vk::binding(9)]] StructuredBuffer<u32> dirty_tiles;
 
 [[vk::push_constant]] VSMContext ctx;
 
 struct VertexOutput {
     f32x4 position : SV_Position;
-    f32x2 tex_coord : TEXCOORD;
+    f32x2 tex_coord;
+    nointerpolation u32 material_index;
+    nointerpolation u32 clipmap_index;
+    f32 clip_distance[4] : SV_ClipDistance;
+};
+
+struct FragmentInput {
+    f32x4 position : SV_Position;
+    f32x2 tex_coord;
     nointerpolation u32 material_index;
     nointerpolation u32 clipmap_index;
 };
@@ -43,17 +52,26 @@ func vs_main(u32 vertex_index : SV_VertexID, u32 draw_id : SV_DrawIndex) -> Vert
     let projection_view_mat = clipmaps[clipmap_index].projection_view_mat;
     let clip_pos = mul(projection_view_mat, f32x4(world_pos.xyz, 1.0));
 
+    // a vertex is shared between triangles, so it can only be clipped to the dirty bounds of its whole clipmap
+    let region_bounds = vsm_load_dirty_region_bounds(dirty_tiles, clipmap_index, VSM_DIRTY_REGION_CLIPMAP, ctx.last_virtual_texel());
+    let region_uv = f32x4(f32x2(region_bounds.xy), f32x2(region_bounds.zw + 1)) / ctx.virtual_extent;
+    let region_ndc = region_uv * 2.0 - 1.0;
+
     VertexOutput output;
     output.position = clip_pos;
     output.tex_coord = tex_coord;
     output.material_index = mesh_instance.material_index;
     output.clipmap_index = clipmap_index;
+    output.clip_distance[0] = clip_pos.x - region_ndc.x * clip_pos.w;
+    output.clip_distance[1] = region_ndc.z * clip_pos.w - clip_pos.x;
+    output.clip_distance[2] = clip_pos.y - region_ndc.y * clip_pos.w;
+    output.clip_distance[3] = region_ndc.w * clip_pos.w - clip_pos.y;
 
     return output;
 }
 
 [[shader("fragment")]]
-func fs_main(VertexOutput input) -> void {
+func fs_main(FragmentInput input) -> void {
     let clipmap_index = input.clipmap_index;
     let clipmap = clipmaps[clipmap_index];
     let page_offset = clipmap.page_offset;

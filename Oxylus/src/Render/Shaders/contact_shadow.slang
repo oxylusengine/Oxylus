@@ -112,21 +112,41 @@ public f32 trace_contact_ray<T : IContactLine>(
     if (ray.depth_step < dot(slope, ray.pixel_step)) return 1.0;
     let minor_step = ray.vertical ? ray.pixel_step.x : ray.pixel_step.y;
     let minor_slope = ray.vertical ? slope.x : slope.y;
+    let fade_scale = 1.0 / (ray.reach + 0.5);
     var contact = 0.0;
     var distant = f32x4(0.0);
-    for (uint i = 1; i <= ray.steps; ++i) {
-        let minor = f32(start_row) + minor_step * f32(i);
-        let ray_depth = depth + ray.depth_step * f32(i);
-        if (ray_depth <= 0.0 || ray_depth > 1.0) break;
-        let taps = line.load_pair(i, int(floor(minor)));
-        var hit = tap_coverage(taps.x, taps.y, frac(minor), ray_depth, minor_slope, settings);
-        hit *= 1.0 - smoothstep(0.75, 1.0, f32(i) / (ray.reach + 0.5));
+    for (uint first = 1; first <= ray.steps && contact < 1.0; first += 32) {
+        // a tap behind every ray depth it is compared against cannot cover the step, which rules out
+        // most steps for a few compares. the interpolated tap lies between the other two tests, so it
+        // needs none of its own. ray depth is monotonic, so the steps in range are a prefix
+        let count = min(ray.steps - first + 1, 32u);
+        var candidates = 0u;
+        for (uint k = 0; k < count; ++k) {
+            let i = first + k;
+            let minor = f32(start_row) + minor_step * f32(i);
+            let ray_depth = depth + ray.depth_step * f32(i);
+            let fraction = frac(minor);
+            let taps = line.load_pair(i, int(floor(minor)));
+            let is_in_range = ray_depth > 0.0 && ray_depth <= 1.0;
+            let is_covering = max(taps.x + fraction * minor_slope, taps.y - (1.0 - fraction) * minor_slope) > ray_depth;
+            candidates |= is_in_range && is_covering ? 1u << k : 0u;
+        }
 
-        // Bend's hard contact taps and four interleaved sets suppress streaks from
-        // isolated depth samples while retaining fine detail next to the caster
-        contact = max(contact, hit * (1.0 - smoothstep(3.0, 8.0, f32(i))));
-        distant[i & 3] = max(distant[i & 3], hit);
-        if (contact >= 1.0) break;
+        while (candidates != 0u) {
+            let i = first + firstbitlow(candidates);
+            candidates &= candidates - 1u;
+            let minor = f32(start_row) + minor_step * f32(i);
+            let ray_depth = depth + ray.depth_step * f32(i);
+            let taps = line.load_pair(i, int(floor(minor)));
+            var hit = tap_coverage(taps.x, taps.y, frac(minor), ray_depth, minor_slope, settings);
+            hit *= 1.0 - smoothstep(0.75, 1.0, f32(i) * fade_scale);
+
+            // Bend's hard contact taps and four interleaved sets suppress streaks from
+            // isolated depth samples while retaining fine detail next to the caster
+            contact = max(contact, hit * (1.0 - smoothstep(3.0, 8.0, f32(i))));
+            distant[i & 3] = max(distant[i & 3], hit);
+            if (contact >= 1.0) break;
+        }
     }
     return 1.0 - max(contact, dot(distant, 0.25));
 }

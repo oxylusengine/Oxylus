@@ -104,7 +104,8 @@ public func decode_refractor(
 
     result.material = geometry.materials[result.tri.material_index];
     let sample_uv = pixel_uv - camera.temporalaa_jitter / camera.resolution;
-    result.decoded = decode_triangle_surface(result.tri, result.material, sample_uv * 2.0 - 1.0, camera);
+    let triangle = sample_triangle(result.tri, result.material, sample_uv * 2.0 - 1.0, camera);
+    result.decoded = decode_triangle_surface(result.tri, result.material, triangle, camera);
     result.world_position = result.tri.interpolate_position(result.decoded.triangle.deriv.lambda);
     result.is_water = HAS_FLAG(result.material.flags, MaterialFlag::Water);
     result.surface = result.decoded.surface;

@@ -96,7 +96,7 @@ auto RendererInstance::generate_hiz(vir::Module& module, RenderContext& render_c
       .specialize_constant(1, extent.width)
       .specialize_constant(2, extent.height)
       .bind_buffer(0, 0, counter)
-      .bind_sampler(0, 1, render_context.cached_sampler_handle(NearestSamplerClamped))
+      .bind_sampler(0, 1, render_context.cached_sampler_handle(MinReductionSamplerClamped))
       .bind_image(0, 2, context.depth_attachment);
   for (auto mip = 0_u32; mip < 13; mip++) {
     module.bind_image(0, 3 + mip, module.mip(context.hiz_attachment, std::min(mip, level_count - 1)));
@@ -249,8 +249,9 @@ auto RendererInstance::cull_geometry(
     const auto is_routing = static_cast<bool>(
       cull_flags & (GPU::CullFlag::RouteBlend | GPU::CullFlag::RouteRefractors)
     );
+    const auto is_vsm_mesh_cull = context.use_hpb && recording.shape.use_mesh_shaders;
     context.transparent_meshlet_instances = is_routing ? values.transparent_meshlet_instances : vir::ValueID::Invalid;
-    if (context.transparent_meshlet_instances == vir::ValueID::Invalid) {
+    if (context.transparent_meshlet_instances == vir::ValueID::Invalid && !is_vsm_mesh_cull) {
       context.transparent_meshlet_instances = module.transient_buffer({
         .size = 16,
         .usage = TRANSIENT_BUFFER_USAGE,
@@ -259,48 +260,96 @@ auto RendererInstance::cull_geometry(
       });
     }
 
-    std::tie(
-      values.meshes,
-      values.transforms_world,
-      values.mesh_instances,
-      values.meshlet_instances,
-      context.visibility_buffer,
-      context.cull_meshlets_cmd_buffer,
-      values.materials,
-      context.transparent_meshlet_instances,
-      context.blend_cull_meshlets_cmd_buffer,
-      context.refractor_cull_meshlets_cmd_buffer
-    ) = std::tuple_cat( //
-      module
-        .begin_compute(
-          {{values.meshes, vir::Access::ComputeRead},
-           {values.transforms_world, vir::Access::ComputeRead},
-           {values.mesh_instances, vir::Access::ComputeRW},
-           {values.meshlet_instances, vir::Access::ComputeRW},
-           {context.visibility_buffer, vir::Access::ComputeRW},
-           {context.cull_meshlets_cmd_buffer, vir::Access::ComputeRW},
-           {values.materials, vir::Access::ComputeRead},
-           {context.transparent_meshlet_instances, vir::Access::ComputeWrite},
-           {context.blend_cull_meshlets_cmd_buffer, vir::Access::ComputeRW},
-           {context.refractor_cull_meshlets_cmd_buffer, vir::Access::ComputeRW}}
-        )
-        .with_name(context.use_hiz ? "vis cull meshes" : "cull meshes")
-        .bind_compute_pipeline(render_context.pipeline("cull_meshes"))
-        .bind_buffer(0, 0, values.meshes)
-        .bind_buffer(0, 1, values.transforms_world)
-        .bind_buffer(0, 2, values.mesh_instances)
-        .bind_buffer(0, 3, values.meshlet_instances)
-        .bind_buffer(0, 4, context.visibility_buffer)
-        .bind_buffer(0, 5, context.cull_meshlets_cmd_buffer)
-        .bind_buffer(0, 6, values.materials)
-        .bind_buffer(0, 7, context.transparent_meshlet_instances)
-        .bind_buffer(0, 8, context.blend_cull_meshlets_cmd_buffer)
-        .bind_buffer(0, 9, context.refractor_cull_meshlets_cmd_buffer)
-        .specialize_constant(0, std::to_underlying(cull_flags))
-        .push_constants_from(cull_camera)
-        .dispatch_invocations(prepared.cull.mesh_instance_count, 1, 1)
-        .end_compute()
-    );
+    if (is_vsm_mesh_cull) {
+      std::tie(
+        values.meshes,
+        values.transforms_world,
+        values.mesh_instances,
+        values.meshlet_instances,
+        context.visibility_buffer,
+        context.cull_meshlets_cmd_buffer,
+        values.materials,
+        context.hpb_attachment,
+        context.vsm_clipmaps_buffer,
+        context.vsm_clipmap_dirty_flags_buffer,
+        context.vsm_mesh_clipmap_masks_buffer
+      ) = std::tuple_cat( //
+        module
+          .begin_compute(
+            {{values.meshes, vir::Access::ComputeRead},
+             {values.transforms_world, vir::Access::ComputeRead},
+             {values.mesh_instances, vir::Access::ComputeRead},
+             {values.meshlet_instances, vir::Access::ComputeWrite},
+             {context.visibility_buffer, vir::Access::ComputeRW},
+             {context.cull_meshlets_cmd_buffer, vir::Access::ComputeRW},
+             {values.materials, vir::Access::ComputeRead},
+             {context.hpb_attachment, vir::Access::ComputeSampled},
+             {context.vsm_clipmaps_buffer, vir::Access::ComputeRead},
+             {context.vsm_clipmap_dirty_flags_buffer, vir::Access::ComputeRead},
+             {context.vsm_mesh_clipmap_masks_buffer, vir::Access::ComputeWrite}}
+          )
+          .with_name("rmvsm cull meshes")
+          .bind_compute_pipeline(render_context.pipeline("rmvsm_cull_meshes"))
+          .bind_buffer(0, 0, values.meshes)
+          .bind_buffer(0, 1, values.transforms_world)
+          .bind_buffer(0, 2, values.mesh_instances)
+          .bind_buffer(0, 3, values.meshlet_instances)
+          .bind_buffer(0, 4, context.visibility_buffer)
+          .bind_buffer(0, 5, context.cull_meshlets_cmd_buffer)
+          .bind_buffer(0, 6, values.materials)
+          .bind_image(0, 7, context.hpb_attachment)
+          .bind_sampler(0, 8, render_context.cached_sampler_handle(NearestSamplerClamped))
+          .bind_buffer(0, 9, context.vsm_clipmaps_buffer)
+          .bind_buffer(0, 10, context.vsm_clipmap_dirty_flags_buffer)
+          .bind_buffer(0, 11, context.vsm_mesh_clipmap_masks_buffer)
+          .push_constants_from(prepared.cull.clipmap_push)
+          .dispatch_invocations(prepared.cull.mesh_instance_count, 1, 1)
+          .end_compute()
+      );
+    } else {
+      std::tie(
+        values.meshes,
+        values.transforms_world,
+        values.mesh_instances,
+        values.meshlet_instances,
+        context.visibility_buffer,
+        context.cull_meshlets_cmd_buffer,
+        values.materials,
+        context.transparent_meshlet_instances,
+        context.blend_cull_meshlets_cmd_buffer,
+        context.refractor_cull_meshlets_cmd_buffer
+      ) = std::tuple_cat( //
+        module
+          .begin_compute(
+            {{values.meshes, vir::Access::ComputeRead},
+             {values.transforms_world, vir::Access::ComputeRead},
+             {values.mesh_instances, vir::Access::ComputeRW},
+             {values.meshlet_instances, vir::Access::ComputeRW},
+             {context.visibility_buffer, vir::Access::ComputeRW},
+             {context.cull_meshlets_cmd_buffer, vir::Access::ComputeRW},
+             {values.materials, vir::Access::ComputeRead},
+             {context.transparent_meshlet_instances, vir::Access::ComputeWrite},
+             {context.blend_cull_meshlets_cmd_buffer, vir::Access::ComputeRW},
+             {context.refractor_cull_meshlets_cmd_buffer, vir::Access::ComputeRW}}
+          )
+          .with_name(context.use_hiz ? "vis cull meshes" : "cull meshes")
+          .bind_compute_pipeline(render_context.pipeline("cull_meshes"))
+          .bind_buffer(0, 0, values.meshes)
+          .bind_buffer(0, 1, values.transforms_world)
+          .bind_buffer(0, 2, values.mesh_instances)
+          .bind_buffer(0, 3, values.meshlet_instances)
+          .bind_buffer(0, 4, context.visibility_buffer)
+          .bind_buffer(0, 5, context.cull_meshlets_cmd_buffer)
+          .bind_buffer(0, 6, values.materials)
+          .bind_buffer(0, 7, context.transparent_meshlet_instances)
+          .bind_buffer(0, 8, context.blend_cull_meshlets_cmd_buffer)
+          .bind_buffer(0, 9, context.refractor_cull_meshlets_cmd_buffer)
+          .specialize_constant(0, std::to_underlying(cull_flags))
+          .push_constants_from(cull_camera)
+          .dispatch_invocations(prepared.cull.mesh_instance_count, 1, 1)
+          .end_compute()
+      );
+    }
 
     if (is_routing) {
       values.transparent_meshlet_instances = context.transparent_meshlet_instances;
@@ -365,6 +414,7 @@ auto RendererInstance::cull_geometry(
         .bind_buffer(0, 7, values.meshlet_instance_visibility_mask)
         .bind_buffer(0, 8, cull_triangles_cmd_buffer)
         .bind_buffer(0, 9, values.materials)
+        .bind_sampler(0, 10, render_context.cached_sampler_handle(MinReductionSamplerClamped))
         .specialize_constant(0, std::to_underlying(cull_flags))
         .push_constants_from(cull_camera)
         .dispatch_indirect(context.cull_meshlets_cmd_buffer)

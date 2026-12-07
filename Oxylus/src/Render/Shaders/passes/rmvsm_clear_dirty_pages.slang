@@ -18,6 +18,11 @@ func cs_main(
         return;
     }
 
+    let rect = vsm_unpack_page_rect(params.allocator.dirty_physical_page_rects[thread_id.z]);
+    if (any(thread_id.xy < rect.xy) || any(thread_id.xy > rect.zw)) {
+        return;
+    }
+
     let physical_page_coords = params.allocator.dirty_physical_page_coords[thread_id.z];
     let physical_page_offset = physical_page_coords * ctx.page_size;
     let physical_texel = physical_page_offset + thread_id.xy;

@@ -100,10 +100,8 @@ func load(u32x2 texel) -> f32 {
         return src_image.Load(u32x3(texel, 0));
     }
 
-    u32x2 src_extent = u32x2(src_width, src_height);
-    f32x2 inv_src_extent = 1.0 / f32x2(src_extent);
-
-    let uv = f32x2(texel) * inv_src_extent + inv_src_extent;
+    // the sampler is a min reduction, so one tap at the texel's center reduces the 2x2 depth pixels around it
+    let uv = (f32x2(texel) + 0.5) * inv_src_extent;
     return src_image.SampleLevel(sampler, uv, 0);
 }
 

@@ -44,18 +44,12 @@ struct DepthStrip : IContactDepth {
     }
 };
 
-struct SunContactLine : IContactLine {
-    ScreenContactLine screen;
-    bool cached;
+struct StripContactLine : IContactLine {
     int column;
-    int start_row;
 
     f32x2 load_pair(uint step, int row) {
-        if (cached) {
-            let index = (column + step) * STRIP_WIDTH;
-            return f32x2(strip[index + (row & (STRIP_WIDTH - 1))], strip[index + ((row + 1) & (STRIP_WIDTH - 1))]);
-        }
-        return screen.load_pair(step, row - start_row);
+        let index = (column + step) * STRIP_WIDTH;
+        return f32x2(strip[index + (row & (STRIP_WIDTH - 1))], strip[index + ((row + 1) & (STRIP_WIDTH - 1))]);
     }
 };
 
@@ -139,7 +133,10 @@ func cs_main(uint3 thread : SV_DispatchThreadID, uint lane : SV_GroupIndex, unif
     let slope = f32x2(
         receiver_slope(cache, pixel, int2(1, 0), extent, depth),
         receiver_slope(cache, pixel, int2(0, 1), extent, depth));
-    let screen = ScreenContactLine({scene_depth}, pixel, extent, vertical, major_sign);
-    let line = SunContactLine(screen, cached, column, local.y);
-    visibility[pixel] = trace_contact_ray(line, ray, local.y, depth, slope, settings.trace);
+    if (cached) {
+        visibility[pixel] = trace_contact_ray(StripContactLine(column), ray, local.y, depth, slope, settings.trace);
+    } else {
+        let screen = ScreenContactLine({scene_depth}, pixel, extent, vertical, major_sign);
+        visibility[pixel] = trace_contact_ray(screen, ray, 0, depth, slope, settings.trace);
+    }
 }

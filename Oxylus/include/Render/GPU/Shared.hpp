@@ -712,6 +712,15 @@ enum class TonemapType : u32 {
 
 // --- Virtual shadow maps ---
 
+// evictable pages are sorted into this many age buckets, oldest handed out first
+OX_CONST u32 VSM_EVICTION_BUCKET_COUNT = 8;
+
+OX_CONST u32 VSM_MAX_DIRECTIONAL_CLIPMAP_COUNT = 10;
+
+OX_CONST u32 VSM_DIRTY_TILE_PAGES = 8;
+
+OX_CONST u32 VSM_DIRTY_TILES_PER_SIDE = 8;
+
 struct VSMAllocRequest {
   i32x3 page_table_address = {};
   // -1 for directional pages
@@ -724,10 +733,14 @@ struct VSMPageAllocator {
   u32 free_page_count = 0;
   u32 alloc_cursor = 0;
   u32 request_capacity = 0;
-  u32 pad = 0;
+  u32 evictable_page_count = 0;
   OX_PTR(VSMAllocRequest) requests = {};
   OX_PTR(u32x2) dirty_physical_page_coords = {};
   OX_PTR(u32) free_page_list = {};
+  // backed pages nothing sees this frame, oldest first, taken once the free pages run out
+  OX_PTR(u32) evictable_page_list = {};
+  // page-local texel rect per dirty physical page, packed x0 | y0 << 8 | x1 << 16 | y1 << 24
+  OX_PTR(u32) dirty_physical_page_rects = {};
 };
 
 // point layer = light * 6 + face, spot layers follow all point layers
