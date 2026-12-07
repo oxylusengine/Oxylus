@@ -66,25 +66,21 @@ auto to_gpu_material(AssetManager& asset_man, RenderContext& render_context, con
   const auto occlusion_image_index = uuid_to_image_index(material.occlusion_texture);
   const auto transmission_image_index = uuid_to_image_index(material.transmission_texture);
   const auto thickness_image_index = uuid_to_image_index(material.thickness_texture);
-  auto sampler_index = 0_u32;
+
+  auto sampler_info = LinearSamplerRepeated;
+  switch (material.sampling_mode) {
+    case SamplingMode::LinearRepeated          : sampler_info = LinearSamplerRepeated; break;
+    case SamplingMode::LinearClamped           : sampler_info = LinearSamplerClamped; break;
+    case SamplingMode::NearestRepeated         : sampler_info = NearestSamplerRepeated; break;
+    case SamplingMode::NearestClamped          : sampler_info = NearestSamplerClamped; break;
+    case SamplingMode::LinearRepeatedAnisotropy: sampler_info = LinearSamplerRepeatedAnisotropy; break;
+  }
+
+  const auto sampler_index = SlotMap_decode_id(render_context.cached_sampler(sampler_info)).index;
 
   auto flags = GPU::MaterialFlag::None;
   if (albedo_image_index.has_value()) {
     flags |= GPU::MaterialFlag::HasAlbedoImage;
-
-    auto texture = asset_man.get_texture(material.albedo_texture);
-    sampler_index = texture->get_sampler_index();
-
-    auto sampler_info = vir::SamplerInfo{};
-    switch (material.sampling_mode) {
-      case SamplingMode::LinearRepeated          : sampler_info = LinearSamplerRepeated; break;
-      case SamplingMode::LinearClamped           : sampler_info = LinearSamplerClamped; break;
-      case SamplingMode::NearestRepeated         : sampler_info = NearestSamplerRepeated; break;
-      case SamplingMode::NearestClamped          : sampler_info = NearestSamplerClamped; break;
-      case SamplingMode::LinearRepeatedAnisotropy: sampler_info = LinearSamplerRepeatedAnisotropy; break;
-    }
-    const auto material_sampler = render_context.cached_sampler(sampler_info);
-    sampler_index = SlotMap_decode_id(material_sampler).index;
   }
 
   if (normal_image_index.has_value()) {
