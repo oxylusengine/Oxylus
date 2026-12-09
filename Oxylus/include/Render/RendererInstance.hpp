@@ -660,6 +660,8 @@ struct PBRContext {
   vir::ValueID emissive_attachment = vir::ValueID::Invalid;
   vir::ValueID metallic_roughness_occlusion_attachment = vir::ValueID::Invalid;
   vir::ValueID ambient_occlusion_attachment = vir::ValueID::Invalid;
+  // only with contact shadows
+  vir::ValueID contact_visibility_attachment = vir::ValueID::Invalid;
 
   vir::ValueID light_grid_buffer = vir::ValueID::Invalid;
 
@@ -1406,6 +1408,10 @@ public:
   auto tlas_has_consumer(this const RendererInstance& self, const RendererCVar& cvar) -> bool;
   // baked into the program, so it is part of the frame shape
   auto tlas_handle(this const RendererInstance& self) -> VkAccelerationStructureKHR;
+  // traced on async compute, so the earlier it is recorded the sooner lighting finds it done
+  auto draw_contact_shadows(
+    this RendererInstance& self, vir::Module& module, FrameRecording& recording, vir::ValueID& depth
+  ) -> vir::ValueID;
   auto apply_pbr(
     this RendererInstance& self, vir::Module& module, FrameRecording& recording, PBRContext& context, vir::ValueID dst
   ) -> vir::ValueID;

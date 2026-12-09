@@ -652,6 +652,7 @@ RendererInstance::RendererInstance(Scene& owner_scene, Renderer& parent_renderer
     .format = vir::Format::RGBA16Sfloat,
     .extent = {.width = 256, .height = 64, .depth = 1},
     .usage = vir::ImageUsageFlags::Sampled | vir::ImageUsageFlags::Storage,
+    .is_concurrent = true,
   });
   OX_ASSERT(sky_transmittance_lut);
 
@@ -659,6 +660,7 @@ RendererInstance::RendererInstance(Scene& owner_scene, Renderer& parent_renderer
     .format = vir::Format::RGBA16Sfloat,
     .extent = {.width = 32, .height = 32, .depth = 1},
     .usage = vir::ImageUsageFlags::Sampled | vir::ImageUsageFlags::Storage,
+    .is_concurrent = true,
   });
   OX_ASSERT(sky_multiscatter_lut);
 
@@ -705,6 +707,7 @@ RendererInstance::RendererInstance(Scene& owner_scene, Renderer& parent_renderer
     .layer_count = 6,
     .image_flags = vir::ImageCreateFlags::CubeCompatible,
     .usage = vir::ImageUsageFlags::Sampled | vir::ImageUsageFlags::Storage,
+    .is_concurrent = true,
     .view_type = vir::ImageViewType::Cube,
   });
   OX_ASSERT(sky_cubemap);
@@ -2066,7 +2069,6 @@ auto RendererInstance::record_frame(
     .format = vir::Format::RGBA16Sfloat,
     .name = "sky view lut",
   });
-  sky_view_lut_attachment = module.clear(sky_view_lut_attachment, black);
   auto sky_aerial_perspective_attachment = module.transient_image({
     .extent = self.sky_aerial_perspective_lut_extent,
     .format = vir::Format::RGBA16Sfloat,
@@ -2075,7 +2077,26 @@ auto RendererInstance::record_frame(
     .name = "sky aerial perspective",
   });
 
-  sky_aerial_perspective_attachment = module.clear(sky_aerial_perspective_attachment, black);
+  // the sky runs on async compute ahead of the visbuffer, and its passes write every texel of both
+  // luts, so they are cleared only when no atmosphere fills them
+  if (shape.has_atmosphere && shape.has_directional_light) {
+    auto atmosphere_context = AtmosphereContext{
+      .sky_transmittance_lut_attachment = sky_transmittance_lut_attachment,
+      .sky_multiscatter_lut_attachment = sky_multiscatter_lut_attachment,
+      .sky_view_lut_attachment = sky_view_lut_attachment,
+      .sky_cubemap_attachment = sky_cubemap_attachment,
+      .sky_aerial_perspective_lut_attachment = sky_aerial_perspective_attachment,
+    };
+    self.draw_atmosphere(module, recording, atmosphere_context);
+    sky_transmittance_lut_attachment = atmosphere_context.sky_transmittance_lut_attachment;
+    sky_multiscatter_lut_attachment = atmosphere_context.sky_multiscatter_lut_attachment;
+    sky_view_lut_attachment = atmosphere_context.sky_view_lut_attachment;
+    sky_cubemap_attachment = atmosphere_context.sky_cubemap_attachment;
+    sky_aerial_perspective_attachment = atmosphere_context.sky_aerial_perspective_lut_attachment;
+  } else {
+    sky_view_lut_attachment = module.clear(sky_view_lut_attachment, black);
+    sky_aerial_perspective_attachment = module.clear(sky_aerial_perspective_attachment, black);
+  }
 
   auto visbuffer_attachment = module.transient_image(
     {.extent = render_extent, .format = vir::Format::R32Uint, .name = "visbuffer"}
@@ -2215,6 +2236,7 @@ auto RendererInstance::record_frame(
     cull_geometry_context.cull_flags |= GPU::CullFlag::RouteRefractors;
   }
 
+  auto contact_visibility_attachment = vir::ValueID::Invalid;
   auto refractor_visbuffer_attachment = vir::ValueID::Invalid;
   auto refractor_depth_attachment = vir::ValueID::Invalid;
   auto blend_visbuffer_attachment = vir::ValueID::Invalid;
@@ -2350,6 +2372,15 @@ auto RendererInstance::record_frame(
         refractor_visbuffer_attachment
       );
 
+    // the opaque depth is final here, recorded any later the trace would not be done by the time lighting waits on it
+    if (shape.has_contact_shadows) {
+      contact_visibility_attachment = self.draw_contact_shadows(
+        module,
+        recording,
+        main_geometry_context.depth_attachment
+      );
+    }
+
     if (shape.has_decals) {
       auto decal_cull_context = DecalCullContext{.depth_attachment = main_geometry_context.depth_attachment};
       self.cull_decals(module, recording, decal_cull_context);
@@ -2449,22 +2480,9 @@ auto RendererInstance::record_frame(
       depth_attachment,
       vir::ValueID::Invalid
     );
-  }
-
-  if (shape.has_atmosphere && shape.has_directional_light) {
-    auto atmosphere_context = AtmosphereContext{
-      .sky_transmittance_lut_attachment = sky_transmittance_lut_attachment,
-      .sky_multiscatter_lut_attachment = sky_multiscatter_lut_attachment,
-      .sky_view_lut_attachment = sky_view_lut_attachment,
-      .sky_cubemap_attachment = sky_cubemap_attachment,
-      .sky_aerial_perspective_lut_attachment = sky_aerial_perspective_attachment,
-    };
-    self.draw_atmosphere(module, recording, atmosphere_context);
-    sky_transmittance_lut_attachment = atmosphere_context.sky_transmittance_lut_attachment;
-    sky_multiscatter_lut_attachment = atmosphere_context.sky_multiscatter_lut_attachment;
-    sky_view_lut_attachment = atmosphere_context.sky_view_lut_attachment;
-    sky_cubemap_attachment = atmosphere_context.sky_cubemap_attachment;
-    sky_aerial_perspective_attachment = atmosphere_context.sky_aerial_perspective_lut_attachment;
+    if (shape.has_contact_shadows) {
+      contact_visibility_attachment = self.draw_contact_shadows(module, recording, depth_attachment);
+    }
   }
 
   if (shape.has_rtao) {
@@ -2607,6 +2625,7 @@ auto RendererInstance::record_frame(
     .emissive_attachment = emissive_attachment,
     .metallic_roughness_occlusion_attachment = metallic_roughness_occlusion_attachment,
     .ambient_occlusion_attachment = ambient_occlusion_attachment,
+    .contact_visibility_attachment = contact_visibility_attachment,
     .light_grid_buffer = light_grid_buffer,
     .pointspot_views_buffer = pointspot_views_buffer,
     .pointspot_page_table_attachment = vsm_pointspot_page_table_attachment,

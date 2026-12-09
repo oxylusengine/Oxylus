@@ -61,6 +61,7 @@ func cs_main(
     uniform f32 sun_intensity,
     uniform f32 sun_ambient_strength,
     uniform u32 frame_index,
+    uniform u32 reset_history,
 ) -> void {
     let face = thread_id.z;
     let pixel = thread_id.xy;
@@ -74,7 +75,7 @@ func cs_main(
     let bitangent = cross(output_dir, tangent);
 
     let history = params.ibl_cube.Load(i32x3(pixel, face));
-    let has_history = history.a > 0.0 && all(isfinite(history.rgb));
+    let has_history = reset_history == 0 && history.a > 0.0 && all(isfinite(history.rgb));
 
     let base_rotation = interleaved_gradient_noise(f32x2(pixel) + f32(face) * f32x2(37.0, 17.0));
     let rotation = has_history
