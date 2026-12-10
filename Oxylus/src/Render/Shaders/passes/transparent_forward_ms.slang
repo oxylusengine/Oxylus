@@ -15,6 +15,7 @@ import meshlet;
 [[vk::binding(17, 0)]] StructuredBuffer<TransformWorld> transforms;
 [[vk::binding(18, 0)]] Image2D<f32> hiz_image;
 [[vk::binding(19, 0)]] StructuredBuffer<MeshletInstanceVisibility> visibility;
+[[vk::binding(25, 0)]] Sampler hiz_sampler;
 
 struct MeshForwardPush {
     CullCamera *cull_camera;
@@ -49,6 +50,7 @@ func ts_main(
     if (dispatch_thread_id < list.count) {
         MeshletCullResources cull_resources;
         cull_resources.hiz_image = hiz_image;
+        cull_resources.hiz_sampler = hiz_sampler;
         cull_resources.meshes = meshes;
         cull_resources.mesh_instances = mesh_instances;
         cull_resources.meshlet_instances = meshlet_instances;

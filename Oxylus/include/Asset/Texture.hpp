@@ -37,6 +37,8 @@ struct TextureCreateInfo {
   vir::ImageCreateFlags image_flags = vir::ImageCreateFlags::None;
   vir::ImageType image_type = vir::ImageType::e2D;
   vir::ImageUsageFlags usage = vir::ImageUsageFlags::None;
+  // shared by every queue family, so async compute reads it without an ownership transfer
+  bool is_concurrent = false;
   vir::ImageViewType view_type = vir::ImageViewType::e2D;
   vir::ComponentMapping components = {};
   vir::SamplerInfo sampler_info = default_texture_sampler();

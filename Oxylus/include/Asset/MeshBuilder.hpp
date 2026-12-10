@@ -6,7 +6,7 @@
 #include <glm/vec4.hpp>
 #include <span>
 
-#include "Animation/Fwd.hpp"
+#include "Animation/BoneTransform.hpp"
 #include "Asset/AssetFile.hpp"
 #include "Core/UUID.hpp"
 

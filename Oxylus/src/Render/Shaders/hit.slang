@@ -274,10 +274,10 @@ public struct DecodedSurface {
 };
 
 public func decode_triangle_surface(
-    in TriangleHit tri, in Material material, f32x2 ndc, in Camera camera
+    in TriangleHit tri, in Material material, in TriangleSample triangle, in Camera camera
 ) -> DecodedSurface {
     DecodedSurface result;
-    result.triangle = sample_triangle(tri, material, ndc, camera);
+    result.triangle = triangle;
     let deriv = result.triangle.deriv;
     let normal_sign = result.triangle.normal_sign;
     let world_normal = result.triangle.world_normal;
@@ -297,20 +297,27 @@ public func decode_triangle_surface(
     let uv_dy = tex_coord_grad.ddy;
     const TangentFrame frame = build_tangent_frame(world_normal, position_dx, position_dy, uv_dx, uv_dy);
 
+    // evaluate this triangle's footprint explicitly: screen quad derivatives can cross unrelated triangles or
+    // discarded pixels in a visibility buffer decoder. the neighbor normals are built before any texture is sampled,
+    // so the vertex normals and barycentric derivatives are dead by then
+    f32x3 neighbor_normals[2];
+    [ForceUnroll]
+    for (i32 axis = 0; axis < 2; axis++) {
+        let bary_offset = axis == 0 ? deriv.ddx : deriv.ddy;
+        let interpolated_normal = normal_sign * mul(deriv.lambda + bary_offset, tri.world_normals);
+        let normal_length_sq = dot(interpolated_normal, interpolated_normal);
+        neighbor_normals[axis] = normal_length_sq > 1e-8 ? interpolated_normal * rsqrt(normal_length_sq) : world_normal;
+    }
+
     // biased after the tangent frame, which needs the true uv derivatives
     tex_coord_grad.apply_mip_bias(camera.texture_mip_bias);
     var surface = shade_surface(material, frame, tex_coord_grad);
 
     if (surface.roughness < 1.0) {
-        // evaluate this triangle's footprint explicitly: screen quad derivatives can cross
-        // unrelated triangles or discarded pixels in a visibility buffer decoder
         f32x3 normal_derivatives[2];
         [ForceUnroll]
         for (i32 axis = 0; axis < 2; axis++) {
-            let bary_offset = axis == 0 ? deriv.ddx : deriv.ddy;
-            let interpolated_normal = normal_sign * mul(deriv.lambda + bary_offset, tri.world_normals);
-            let normal_length_sq = dot(interpolated_normal, interpolated_normal);
-            let vertex_normal = normal_length_sq > 1e-8 ? interpolated_normal * rsqrt(normal_length_sq) : world_normal;
+            let vertex_normal = neighbor_normals[axis];
             var sample_normal = vertex_normal;
             if (material.flags & MaterialFlag::HasNormalImage) {
                 var normal_sample = tex_coord_grad;

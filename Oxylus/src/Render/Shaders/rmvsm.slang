@@ -109,7 +109,157 @@ public struct VSMPageMetadata {
     public func set_physical_address(u32 new_physical_address) -> void {
         this.data = (this.data & VSM_PAGE_PHYSICAL_ADDRESS_MASK) | ((new_physical_address & VSM_PAGE_PHYSICAL_ADDRESS_MASK) << 16u);
     }
+
+    public func get_age() -> u32 {
+        return (this.data >> VSM_PAGE_AGE_SHIFT) & VSM_PAGE_AGE_MAX;
+    }
+
+    // frames since the page was last visible, saturating
+    [mutating]
+    public func advance_age(bool was_visible) -> void {
+        let age = select(was_visible, 0u, min(this.get_age() + 1u, VSM_PAGE_AGE_MAX));
+        this.data = (this.data & ~(VSM_PAGE_AGE_MAX << VSM_PAGE_AGE_SHIFT)) | (age << VSM_PAGE_AGE_SHIFT);
+    }
 };
+
+// the state flags use bits 0 to 4 and the physical address the top 16
+public constexpr static u32 VSM_PAGE_AGE_SHIFT = 8u;
+public constexpr static u32 VSM_PAGE_AGE_MAX = 0xffu;
+
+public func vsm_eviction_bucket(u32 age) -> u32 {
+    let high_bit = select(age == 0u, 0u, u32(firstbithigh(age)));
+    return VSM_EVICTION_BUCKET_COUNT - 1u - min(high_bit, VSM_EVICTION_BUCKET_COUNT - 1u);
+}
+
+// the page table entry a physical page was last given to. It only counts while that entry is still backed
+// and points back at the page, so whatever resets an entry frees its physical page without touching this
+public constexpr static u32 VSM_PAGE_OWNER_NONE = ~0u;
+public constexpr static u32 VSM_PAGE_OWNER_POINT_SPOT = 1u << 31u;
+
+public struct VSMPageOwner {
+    public i32x3 address;
+    // -1 for directional pages
+    public i32 mip;
+    public bool is_valid;
+};
+
+public func vsm_pack_page_owner(in VSMAllocRequest request) -> u32 {
+    let address = u32x3(request.page_table_address);
+    if (request.mip < 0) {
+        return (address.z << 12u) | ((address.y & 0x3fu) << 6u) | (address.x & 0x3fu);
+    }
+
+    return VSM_PAGE_OWNER_POINT_SPOT | (u32(request.mip) << 28u) | (address.z << 10u) | ((address.y & 0x1fu) << 5u) |
+           (address.x & 0x1fu);
+}
+
+public func vsm_unpack_page_owner(u32 packed) -> VSMPageOwner {
+    VSMPageOwner owner;
+    owner.is_valid = packed != VSM_PAGE_OWNER_NONE;
+    if ((packed & VSM_PAGE_OWNER_POINT_SPOT) != 0u) {
+        owner.address = i32x3(i32(packed & 0x1fu), i32((packed >> 5u) & 0x1fu), i32((packed >> 10u) & 0x3ffffu));
+        owner.mip = i32((packed >> 28u) & 0x7u);
+    } else {
+        owner.address = i32x3(i32(packed & 0x3fu), i32((packed >> 6u) & 0x3fu), i32((packed >> 12u) & 0xfffffu));
+        owner.mip = -1;
+    }
+
+    return owner;
+}
+
+public constexpr static u32 VSM_DIRTY_TILE_COUNT = VSM_DIRTY_TILES_PER_SIDE * VSM_DIRTY_TILES_PER_SIDE;
+public constexpr static u32 VSM_DIRTY_REGION_CLIPMAP = VSM_DIRTY_TILE_COUNT;
+public constexpr static u32 VSM_DIRTY_CLIPMAP_BOUNDS_WORD = 2u;
+public constexpr static u32 VSM_DIRTY_TILE_BOUNDS_WORD = 6u;
+public constexpr static u32 VSM_DIRTY_CLIPMAP_STRIDE = VSM_DIRTY_TILE_BOUNDS_WORD + VSM_DIRTY_TILE_COUNT * 4u;
+public constexpr static u32 VSM_DIRTY_MAX_PAGE = VSM_DIRTY_TILE_PAGES * VSM_DIRTY_TILES_PER_SIDE - 1u;
+
+public constexpr static u32 VSM_PAGE_RECT_WORD_COUNT = 4u;
+
+// page-local texel rects are stored as (last_texel - min_x, last_texel - min_y, max_x, max_y) so zero means empty and atomic max grows them
+public func vsm_mark_page_rect(RWStructuredBuffer<u32> rects, u32 rect_word, u32x4 rect, u32 last_texel) -> void {
+    __atomic_max(rects[rect_word + 0u], last_texel - rect.x, MemoryOrder::Relaxed);
+    __atomic_max(rects[rect_word + 1u], last_texel - rect.y, MemoryOrder::Relaxed);
+    __atomic_max(rects[rect_word + 2u], rect.z, MemoryOrder::Relaxed);
+    __atomic_max(rects[rect_word + 3u], rect.w, MemoryOrder::Relaxed);
+}
+
+public func vsm_load_page_rect(StructuredBuffer<u32> rects, u32 rect_word, u32 last_texel) -> u32x4 {
+    return u32x4(
+        last_texel - rects[rect_word + 0u],
+        last_texel - rects[rect_word + 1u],
+        rects[rect_word + 2u],
+        rects[rect_word + 3u]
+    );
+}
+
+// inclusive page-local rect as x0 | y0 << 8 | x1 << 16 | y1 << 24
+public func vsm_pack_page_rect(u32x4 rect) -> u32 {
+    return rect.x | (rect.y << 8u) | (rect.z << 16u) | (rect.w << 24u);
+}
+
+public func vsm_unpack_page_rect(u32 packed) -> u32x4 {
+    return (u32x4(packed) >> u32x4(0u, 8u, 16u, 24u)) & 0xffu;
+}
+
+// bounds are texel units in the virtual image, stored as (max_texel - min_x, max_texel - min_y, max_x, max_y) so zero means empty and atomic max grows them
+public func vsm_dirty_tile_word(u32 clipmap_index, u32 tile_index, u32 component) -> u32 {
+    return clipmap_index * VSM_DIRTY_CLIPMAP_STRIDE + VSM_DIRTY_TILE_BOUNDS_WORD + tile_index * 4u + component;
+}
+
+public func vsm_dirty_clipmap_word(u32 clipmap_index, u32 component) -> u32 {
+    return clipmap_index * VSM_DIRTY_CLIPMAP_STRIDE + VSM_DIRTY_CLIPMAP_BOUNDS_WORD + component;
+}
+
+public func vsm_dirty_mask_word(u32 clipmap_index, u32 half_index) -> u32 {
+    return clipmap_index * VSM_DIRTY_CLIPMAP_STRIDE + half_index;
+}
+
+public func vsm_dirty_region_word(u32 clipmap_index, u32 region, u32 component) -> u32 {
+    return select(
+        region == VSM_DIRTY_REGION_CLIPMAP,
+        vsm_dirty_clipmap_word(clipmap_index, component),
+        vsm_dirty_tile_word(clipmap_index, region, component)
+    );
+}
+
+public func vsm_load_dirty_region_bounds(
+    StructuredBuffer<u32> dirty_tiles,
+    u32 clipmap_index,
+    u32 region,
+    u32 max_texel
+) -> i32x4 {
+    let raw = i32x4(
+        i32(dirty_tiles[vsm_dirty_region_word(clipmap_index, region, 0u)]),
+        i32(dirty_tiles[vsm_dirty_region_word(clipmap_index, region, 1u)]),
+        i32(dirty_tiles[vsm_dirty_region_word(clipmap_index, region, 2u)]),
+        i32(dirty_tiles[vsm_dirty_region_word(clipmap_index, region, 3u)])
+    );
+    return i32x4(i32(max_texel) - raw.x, i32(max_texel) - raw.y, raw.z, raw.w);
+}
+
+public func vsm_mark_dirty_virtual_texels(
+    RWStructuredBuffer<u32> dirty_tiles,
+    u32 clipmap_index,
+    u32x2 virtual_page,
+    u32x4 texel_rect,
+    u32 max_texel
+) -> void {
+    let tile = virtual_page / VSM_DIRTY_TILE_PAGES;
+    let tile_index = tile.y * VSM_DIRTY_TILES_PER_SIDE + tile.x;
+    let mask_word = vsm_dirty_mask_word(clipmap_index, tile_index / 32u);
+    __atomic_or(dirty_tiles[mask_word], 1u << (tile_index % 32u), MemoryOrder::Relaxed);
+
+    let inverted_min = max_texel - texel_rect.xy;
+    __atomic_max(dirty_tiles[vsm_dirty_tile_word(clipmap_index, tile_index, 0u)], inverted_min.x, MemoryOrder::Relaxed);
+    __atomic_max(dirty_tiles[vsm_dirty_tile_word(clipmap_index, tile_index, 1u)], inverted_min.y, MemoryOrder::Relaxed);
+    __atomic_max(dirty_tiles[vsm_dirty_tile_word(clipmap_index, tile_index, 2u)], texel_rect.z, MemoryOrder::Relaxed);
+    __atomic_max(dirty_tiles[vsm_dirty_tile_word(clipmap_index, tile_index, 3u)], texel_rect.w, MemoryOrder::Relaxed);
+    __atomic_max(dirty_tiles[vsm_dirty_clipmap_word(clipmap_index, 0u)], inverted_min.x, MemoryOrder::Relaxed);
+    __atomic_max(dirty_tiles[vsm_dirty_clipmap_word(clipmap_index, 1u)], inverted_min.y, MemoryOrder::Relaxed);
+    __atomic_max(dirty_tiles[vsm_dirty_clipmap_word(clipmap_index, 2u)], texel_rect.z, MemoryOrder::Relaxed);
+    __atomic_max(dirty_tiles[vsm_dirty_clipmap_word(clipmap_index, 3u)], texel_rect.w, MemoryOrder::Relaxed);
+}
 
 public constexpr static f32 VSM_CLIPMAP_TRANSITION_WIDTH = 0.25;
 // fog needs little shadow detail, and every page it marks comes out of the budget surfaces share
@@ -139,6 +289,19 @@ public extension VSMContext {
         let offset_coords = virt_coords + clipmap_offset;
         let wrapped_coords = com::mod(offset_coords, this.page_table_size);
         return i32x2(wrapped_coords);
+    }
+
+    public func page_rect_word(u32 clipmap_index, u32x2 wrapped_page) -> u32 {
+        let table_size = u32(this.page_table_size);
+        return ((clipmap_index * table_size + wrapped_page.y) * table_size + wrapped_page.x) * VSM_PAGE_RECT_WORD_COUNT;
+    }
+
+    public func last_page_texel() -> u32 {
+        return u32(this.page_size) - 1u;
+    }
+
+    public func last_virtual_texel() -> u32 {
+        return u32(this.virtual_extent) - 1u;
     }
 
     public func get_page_table_extent() -> u32x3 {
@@ -334,9 +497,14 @@ public func push_page_alloc_request(__ref VSMPageAllocator allocator, in VSMAllo
     allocator.requests[index] = request;
 }
 
-public func push_dirty_physical_page(__ref VSMPageAllocator allocator, u32x2 physical_page_address) -> void {
+public func push_dirty_physical_page(
+    __ref VSMPageAllocator allocator,
+    u32x2 physical_page_address,
+    u32 packed_rect
+) -> void {
     let index = __atomic_add(allocator.dirty_physical_page_count, 1, MemoryOrder::AcquireRelease);
     allocator.dirty_physical_page_coords[index] = physical_page_address;
+    allocator.dirty_physical_page_rects[index] = packed_rect;
 }
 
 public func reserve_free_page_slots(__ref VSMPageAllocator allocator, u32 count) -> u32 {

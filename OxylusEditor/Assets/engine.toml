@@ -14,8 +14,39 @@ entry_points = ["vs_main", "fs_main"]
 requires = ["bindless"]
 
 [[shader_sessions.programs]]
+name = "rmlui_clip"
+path = "passes/rmlui.slang"
+entry_points = ["vs_main", "fs_clip"]
+requires = ["bindless"]
+
+[[shader_sessions.programs]]
 name = "rmlui_composite"
 path = "passes/rmlui_composite.slang"
+entry_points = ["vs_main", "fs_main"]
+
+[[shader_sessions.programs]]
+name = "rmlui_passthrough"
+path = "passes/rmlui_passthrough.slang"
+entry_points = ["vs_main", "fs_main"]
+
+[[shader_sessions.programs]]
+name = "rmlui_color_matrix"
+path = "passes/rmlui_color_matrix.slang"
+entry_points = ["vs_main", "fs_main"]
+
+[[shader_sessions.programs]]
+name = "rmlui_blur"
+path = "passes/rmlui_blur.slang"
+entry_points = ["vs_main", "fs_main"]
+
+[[shader_sessions.programs]]
+name = "rmlui_drop_shadow"
+path = "passes/rmlui_drop_shadow.slang"
+entry_points = ["vs_main", "fs_main"]
+
+[[shader_sessions.programs]]
+name = "rmlui_mask"
+path = "passes/rmlui_mask.slang"
 entry_points = ["vs_main", "fs_main"]
 
 [[shader_sessions.programs]]
@@ -229,6 +260,11 @@ path = "passes/rmvsm_clear_dirty_pages.slang"
 entry_points = ["cs_main"]
 
 [[shader_sessions.programs]]
+name = "rmvsm_cull_meshes"
+path = "passes/rmvsm_cull_meshes.slang"
+entry_points = ["cs_main"]
+
+[[shader_sessions.programs]]
 name = "rmvsm_debug"
 path = "passes/rmvsm_debug.slang"
 entry_points = ["vs_main", "fs_main"]
@@ -254,11 +290,6 @@ name = "rmvsm_draw_physical_pages_ms"
 path = "passes/rmvsm_draw_physical_pages_ms.slang"
 entry_points = ["ts_main", "ms_main", "fs_main"]
 requires = ["bindless", "mesh_shaders"]
-
-[[shader_sessions.programs]]
-name = "rmvsm_free_invisible_pages"
-path = "passes/rmvsm_free_invisible_pages.slang"
-entry_points = ["cs_main"]
 
 [[shader_sessions.programs]]
 name = "rmvsm_invalidate_pages"
@@ -288,11 +319,6 @@ entry_points = ["cs_main"]
 [[shader_sessions.programs]]
 name = "rmvsm_pointspot_reset_page_visibility"
 path = "passes/rmvsm_pointspot_reset_page_visibility.slang"
-entry_points = ["cs_main"]
-
-[[shader_sessions.programs]]
-name = "rmvsm_pointspot_free_invisible_pages"
-path = "passes/rmvsm_pointspot_free_invisible_pages.slang"
 entry_points = ["cs_main"]
 
 [[shader_sessions.programs]]

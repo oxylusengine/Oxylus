@@ -85,6 +85,7 @@ public func meshlet_task_list(
 
 public struct MeshletCullResources {
     public Image2D<f32> hiz_image;
+    public Sampler hiz_sampler;
     public StructuredBuffer<Mesh> meshes;
     public StructuredBuffer<MeshInstance> mesh_instances;
     public StructuredBuffer<MeshletInstance> meshlet_instances;
@@ -126,9 +127,9 @@ public func is_task_meshlet_visible(
     visible = visible && (skinned || is_double_sided || cone_cutoff >= 1.0 || !test_cone(world_center, world_radius, cone_axis, cone_cutoff, res.camera.position));
     visible = visible && (skinned || test_frustum(mvp, aabb_center, aabb_extent));
 
-    if ((HAS_FLAG(cull_flags, CullFlag.TestOcclusion | CullFlag.LatePass) || is_transparent) && visible && !skinned) {
+    if ((HAS_FLAG(cull_flags, CullFlag.LatePass) || is_transparent) && visible && !skinned) {
         if (let screen_aabb = project_aabb(mvp, res.camera.near_clip, aabb_center, aabb_extent)) {
-            visible = !test_occlusion(screen_aabb, res.hiz_image);
+            visible = !test_occlusion(screen_aabb, res.hiz_image, res.hiz_sampler);
         }
     }
 

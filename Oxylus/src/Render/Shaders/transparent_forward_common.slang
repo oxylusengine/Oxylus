@@ -95,7 +95,8 @@ func light_surface(
         vsm_physical_pages,
         nearest_clamp_sampler,
         opaque_depth,
-        (scene_flags & SceneFlags::HasLocalContactShadows) != 0,
+        // no contact traces on transparents, a full screen space march per layer was most of this pass's cost
+        false,
         false,
         camera,
         push.lighting,
@@ -125,11 +126,6 @@ func light_surface(
             world_position,
             has_directional_light
         );
-        if ((scene_flags & SceneFlags::HasContactShadows) != 0 && visibility > 0.0) {
-            ContactReceiver receiver = {};
-            visibility = min(visibility, lighting_contact_visibility(lighting_resources, uv, depth, world_position,
-                smooth_normal, L, push.lighting.contact_shadows.length_ws, push.lighting.sun_contact_shadow_strength, receiver));
-        }
     }
 
     let sun_cos_theta = dot(L, f32x3(0.0, 1.0, 0.0));

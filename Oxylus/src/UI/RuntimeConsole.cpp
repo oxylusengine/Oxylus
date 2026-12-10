@@ -59,10 +59,15 @@ RuntimeConsole::~RuntimeConsole() { Log::remove_callback(id.c_str()); }
 void RuntimeConsole::register_command(
   const std::string& command,
   const std::string& on_succes_log,
-  const std::function<void(const ParsedCommandValue& value)>& action
+  const std::function<void(const ParsedCommandValue& value)>& action,
+  const std::string& description
 ) {
-  command_map.emplace(command, ConsoleCommand{nullptr, nullptr, nullptr, action, on_succes_log});
+  command_map.emplace(command, ConsoleCommand{nullptr, nullptr, nullptr, action, on_succes_log, description});
 }
+
+void RuntimeConsole::unregister_command(const std::string& command) { command_map.erase(command); }
+
+bool RuntimeConsole::has_command(const std::string& command) const { return command_map.contains(command); }
 
 void RuntimeConsole::register_command(const std::string& command, const std::string& on_succes_log, int32_t* value) {
   command_map.emplace(command, ConsoleCommand{value, nullptr, nullptr, nullptr, on_succes_log});
@@ -334,7 +339,8 @@ auto RuntimeConsole::process_command(this RuntimeConsole& self, const std::strin
 
   // commands registered with register_command()
   if (self.command_map.contains(parsed_command)) {
-    const auto& c = self.command_map[parsed_command];
+    // the action may register or unregister commands, which invalidates a reference into the map
+    const auto c = self.command_map[parsed_command];
     if (c.action != nullptr) {
       c.action(value);
     }
@@ -492,6 +498,11 @@ auto RuntimeConsole::help_command(this RuntimeConsole& self, const ParsedCommand
     if (cvar) {
       const auto cvar_description = fmt::format("CVar Description: {}", cvar->description);
       self.add_log(cvar_description.c_str(), loguru::Verbosity_INFO);
+    }
+
+    const auto it = self.command_map.find(value.as_string());
+    if (it != self.command_map.end() && !it->second.description.empty()) {
+      self.add_log(it->second.description.c_str(), loguru::Verbosity_INFO);
     }
   } else {
     const auto available_commands = self.get_available_commands();

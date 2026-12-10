@@ -27,6 +27,7 @@ func cs_main(
                                    all(previous_virtual_coords < ctx.page_table_size);
 
     if (was_in_previous_clipmap) {
+        page.advance_age(page.is_visible());
         page.set_visible(false);
         page.set_dirty(false);
         page.set_invalidated(false);

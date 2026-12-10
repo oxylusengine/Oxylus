@@ -39,15 +39,10 @@ struct FragmentOutput {
 // screen space motion in render resolution pixels, pointing from this pixel back to where the
 // surface was last frame. built from the unjittered matrices so the upscaler gets jitter free
 // vectors, and oxylus ndc already runs +y down like texel space so neither axis is flipped
-func compute_velocity(in TriangleHit tri, in f32x3 bary, in TransformPrevious transform_previous) -> f32x2 {
-    const f32x3x3 previous_world_positions = {
-        mul(transform_previous.previous_world, f32x4(tri.object_positions[0], 1.0)).xyz,
-        mul(transform_previous.previous_world, f32x4(tri.object_positions[1], 1.0)).xyz,
-        mul(transform_previous.previous_world, f32x4(tri.object_positions[2], 1.0)).xyz,
-    };
-
-    let current_clip = mul(params.camera.projection_view, f32x4(tri.interpolate_position(bary), 1.0));
-    let previous_clip = mul(params.camera.previous_projection_view, f32x4(mul(bary, previous_world_positions), 1.0));
+func compute_velocity(f32x3 world_position, f32x3 object_position, in TransformPrevious transform_previous) -> f32x2 {
+    let previous_world_position = mul(transform_previous.previous_world, f32x4(object_position, 1.0)).xyz;
+    let current_clip = mul(params.camera.projection_view, f32x4(world_position, 1.0));
+    let previous_clip = mul(params.camera.previous_projection_view, f32x4(previous_world_position, 1.0));
     if (current_clip.w <= 0.0 || previous_clip.w <= 0.0) {
         return f32x2(0.0);
     }
@@ -77,8 +72,13 @@ func fs_main(VertexOutput input) -> FragmentOutput {
     // evaluate attributes at the same subpixel position used by visibility rasterization
     let sample_uv = input.tex_coord - params.camera.temporalaa_jitter / params.camera.resolution;
     let NDC = f32x3(sample_uv * 2.0 - 1.0, 1.0);
-    let decoded = decode_triangle_surface(tri, material, NDC.xy, params.camera);
-    let deriv = decoded.triangle.deriv;
+    let triangle = sample_triangle(tri, material, NDC.xy, params.camera);
+    let deriv = triangle.deriv;
+    // interpolated up front so the vertex positions are dead while the material samples. the transform is affine and
+    // the weights sum to one, so the interpolated point moves like the three vertices
+    let world_position = tri.interpolate_position(deriv.lambda);
+    let object_position = mul(deriv.lambda, tri.object_positions);
+    let decoded = decode_triangle_surface(tri, material, triangle, params.camera);
     let world_normal = decoded.triangle.world_normal;
     let surface = decoded.surface;
 
@@ -96,7 +96,7 @@ func fs_main(VertexOutput input) -> FragmentOutput {
         u32x2(input.position.xy),
         params.camera.resolution,
         params.materials,
-        tri.interpolate_position(deriv.lambda),
+        world_position,
         decoded.position_dx,
         decoded.position_dy,
         world_normal,
@@ -109,7 +109,8 @@ func fs_main(VertexOutput input) -> FragmentOutput {
     output.normal_color.zw = com::vec3_to_oct(world_normal);
     output.emission_color = target.emissive;
     output.metallic_roughness_color = f32x2(target.metallic, target.roughness);
-    output.velocity = compute_velocity(tri, deriv.lambda, params.transforms_previous[tri.transform_index]);
+    let transform_previous = params.transforms_previous[tri.transform_index];
+    output.velocity = compute_velocity(world_position, object_position, transform_previous);
 
     return output;
 }

@@ -226,12 +226,22 @@ struct SkinningTransform {
   f32x4 translation_scale = f32x4(0.0f, 0.0f, 0.0f, 1.0f);
 };
 
+OX_CONST u32 SKIN_GROUP_SIZE = 64;
+
 struct SkinJob {
   u32 mesh_instance_index = 0;
   u32 vertex_offset = 0;
   u32 bone_offset = 0;
   u32 vertex_count = 0;
   u32 bone_count = 0;
+  // every job's workgroups follow the previous job's in the one skinning dispatch
+  u32 first_group = 0;
+};
+
+struct SkinPush {
+  u32 job_count = 0;
+  // the dispatch wraps into rows past the per-dimension workgroup limit
+  u32 groups_x = 0;
 };
 
 enum class MeshInstanceFlag : u32 {
@@ -827,6 +837,15 @@ enum class TonemapType : u32 {
 
 // --- Virtual shadow maps ---
 
+// evictable pages are sorted into this many age buckets, oldest handed out first
+OX_CONST u32 VSM_EVICTION_BUCKET_COUNT = 8;
+
+OX_CONST u32 VSM_MAX_DIRECTIONAL_CLIPMAP_COUNT = 10;
+
+OX_CONST u32 VSM_DIRTY_TILE_PAGES = 8;
+
+OX_CONST u32 VSM_DIRTY_TILES_PER_SIDE = 8;
+
 struct VSMAllocRequest {
   i32x3 page_table_address = {};
   // -1 for directional pages
@@ -839,10 +858,14 @@ struct VSMPageAllocator {
   u32 free_page_count = 0;
   u32 alloc_cursor = 0;
   u32 request_capacity = 0;
-  u32 pad = 0;
+  u32 evictable_page_count = 0;
   OX_PTR(VSMAllocRequest) requests = {};
   OX_PTR(u32x2) dirty_physical_page_coords = {};
   OX_PTR(u32) free_page_list = {};
+  // backed pages nothing sees this frame, oldest first, taken once the free pages run out
+  OX_PTR(u32) evictable_page_list = {};
+  // page-local texel rect per dirty physical page, packed x0 | y0 << 8 | x1 << 16 | y1 << 24
+  OX_PTR(u32) dirty_physical_page_rects = {};
 };
 
 // point layer = light * 6 + face, spot layers follow all point layers
@@ -1080,6 +1103,10 @@ struct SpriteGPUData {
   u32 material_id16_ypos16 = 0;
   u32 flags16_distance16 = 0;
   u32 transform_id = 0;
+  // half2 each: an animated sprite's frame rect in texture uv, applied before the material's own uv
+  // transform. 0x3c003c00 is (1.0, 1.0), the whole texture
+  u32 frame_uv_size16x2 = 0x3c003c00;
+  u32 frame_uv_offset16x2 = 0;
 };
 
 // --- Particles ---
@@ -1235,6 +1262,33 @@ struct ParticleCounters {
   u32 alive_count_next = 0;
   u32 draw_count = 0;
   u32 pad = 0;
+};
+
+// --- RmlUi ---
+
+OX_CONST u32 RML_GRADIENT_MAX_STOPS = 16;
+
+enum class RmlGradientFunction : u32 {
+  Linear = 0,
+  Radial,
+  Conic,
+  RepeatingLinear,
+  RepeatingRadial,
+  RepeatingConic,
+};
+
+struct RmlGradient {
+  RmlGradientFunction function = RmlGradientFunction::Linear;
+  u32 stop_count = 0;
+  // linear: start point, radial and conic: center
+  f32x2 p = {};
+  // linear: start to end, radial: inverse radius, conic: unit vector at the start angle
+  f32x2 v = {};
+  f32x2 pad = {};
+  // premultiplied
+  f32x4 stop_colors[RML_GRADIENT_MAX_STOPS] = {};
+  // 0 at the start point, 1 at the end
+  f32 stop_positions[RML_GRADIENT_MAX_STOPS] = {};
 };
 
 OX_GPU_END

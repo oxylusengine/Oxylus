@@ -141,6 +141,7 @@ auto Texture::create(const TextureCreateInfo& info, OX_CALLSTACK) -> Texture {
     .flags = info.image_flags,
     .mip_levels = info.level_count,
     .array_layers = info.layer_count,
+    .is_concurrent = info.is_concurrent,
     .name = std::string(debug_name),
   });
   if (!image_id) {
