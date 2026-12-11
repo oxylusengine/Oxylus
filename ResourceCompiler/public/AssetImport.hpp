@@ -20,7 +20,7 @@ namespace ox::rc {
 // Bumped whenever a compiled payload's meaning changes, so every cooked pack everywhere goes stale at once.
 // `AssetFileHeader::VERSION` covers layout; this covers everything else the compiler decides (sRGB choices, LOD
 // thresholds, meshlet limits).
-constexpr static auto ASSET_COMPILER_VERSION = 8_u32;
+constexpr static auto ASSET_COMPILER_VERSION = 12_u32;
 
 // Project file formats the importer knows how to turn into assets.
 enum class AssetFileType : u32 {

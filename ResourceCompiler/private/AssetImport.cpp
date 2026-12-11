@@ -11,12 +11,14 @@
 #include <memory>
 #include <mutex>
 #include <ranges>
+#include <shared_mutex>
 #include <simdjson.h>
 #include <span>
 #include <utility>
 
 #include "Asset/AssetManifest.hpp"
 #include "Core/VFS.hpp"
+#include "GltfUri.hpp"
 #include "Memory/Hasher.hpp"
 #include "Memory/Stack.hpp"
 #include "OS/File.hpp"
@@ -332,6 +334,86 @@ auto owns_meta_file(const std::filesystem::path& path) -> bool {
   return file_type == AssetFileType::None || file_type == AssetFileType::Meta;
 }
 
+struct ExternalBufferKey {
+  std::filesystem::path path = {};
+  usize size = 0;
+  i64 mtime = 0;
+
+  auto operator==(const ExternalBufferKey&) const -> bool = default;
+};
+
+struct ExternalBufferKeyHash {
+  using is_avalanching = void;
+
+  auto operator()(const ExternalBufferKey& key) const -> u64 {
+    auto hash = std::hash<std::filesystem::path>{}(key.path);
+    hash = ankerl::unordered_dense::detail::wyhash::mix(hash, key.size);
+
+    return ankerl::unordered_dense::detail::wyhash::mix(hash, static_cast<u64>(key.mtime));
+  }
+};
+
+static auto external_buffer_hashes = ankerl::unordered_dense::map<ExternalBufferKey, u64, ExternalBufferKeyHash>();
+static auto external_buffer_mutex = std::shared_mutex();
+
+// hashes one file a glTF points at. A file that is missing or can't be read hashes to a fixed value, so the model still
+// cooks and reports the problem itself, and fixing the file changes the hash
+static auto external_buffer_hash(const std::filesystem::path& path) -> u64 {
+  auto error = std::error_code{};
+  const auto size = std::filesystem::file_size(path, error);
+  if (error) {
+    return 0_u64;
+  }
+
+  const auto mtime = std::filesystem::last_write_time(path, error).time_since_epoch().count();
+  if (error) {
+    return 0_u64;
+  }
+
+  const auto key = ExternalBufferKey{.path = path, .size = static_cast<usize>(size), .mtime = static_cast<i64>(mtime)};
+  {
+    auto lock = std::shared_lock(external_buffer_mutex);
+    if (const auto it = external_buffer_hashes.find(key); it != external_buffer_hashes.end()) {
+      return it->second;
+    }
+  }
+
+  auto hash = 0_u64;
+  if (auto file = File(path, FileAccess::Read); file && file.size != 0) {
+    hash = ankerl::unordered_dense::detail::wyhash::hash(file.map(), file.size);
+  }
+
+  auto lock = std::unique_lock(external_buffer_mutex);
+  external_buffer_hashes.insert_or_assign(key, hash);
+
+  return hash;
+}
+
+// mixes the bytes of every external buffer a .gltf names, in buffer order, without loading any of them through fastgltf
+static auto mix_external_buffers(u64 hash, const std::filesystem::path& path, std::string_view gltf_json) -> u64 {
+  auto contents = simdjson::padded_string(gltf_json);
+  auto parser = simdjson::ondemand::parser();
+  auto doc = parser.iterate(contents);
+  auto buffers = doc["buffers"].get_array();
+  if (buffers.error()) {
+    return hash;
+  }
+
+  for (auto buffer : buffers) {
+    auto uri = buffer["uri"].get_string();
+    if (uri.error() || uri.value_unsafe().starts_with("data:")) {
+      continue;
+    }
+
+    const auto file_path = gltf_uri_path(path.parent_path(), uri.value_unsafe());
+    // mixing a zero would zero the whole hash, so a missing or empty file stands in as a fixed odd value
+    const auto buffer_hash = external_buffer_hash(file_path);
+    hash = ankerl::unordered_dense::detail::wyhash::mix(hash, buffer_hash != 0 ? buffer_hash : 0x9E3779B97F4A7C15_u64);
+  }
+
+  return hash;
+}
+
 auto source_hash(const std::filesystem::path& path) -> u64 {
   ZoneScoped;
 
@@ -341,6 +423,10 @@ auto source_hash(const std::filesystem::path& path) -> u64 {
   }
 
   auto hash = file.size == 0 ? 0_u64 : ankerl::unordered_dense::detail::wyhash::hash(file.map(), file.size);
+  if (file.size != 0 && path.extension() == ".gltf") {
+    hash = mix_external_buffers(hash, path, std::string_view(static_cast<const c8*>(file.map()), file.size));
+  }
+
   hash = ankerl::unordered_dense::detail::wyhash::mix(hash, ASSET_COMPILER_VERSION);
   hash = ankerl::unordered_dense::detail::wyhash::mix(hash, AssetFileHeader::VERSION);
 
@@ -765,8 +851,21 @@ static auto write_texture_meta(
 static auto compile_model(Importer& importer, const std::filesystem::path& path, ImportedModelMeta& meta) -> bool {
   ZoneScoped;
 
-  auto compiled = importer.session.process(ModelCompileRequest{.path = path, .name = path.filename().string()});
+  // opened before the compile, which hands every mesh to it as soon as it is built, so the model is never in memory
+  // whole. Nothing reaches the pack at `pack_path` until `finish`: every way out of here before then, a failed compile
+  // included, drops the writer, which removes its temp file and leaves the pack that was there
+  const auto pack_path = cooked_path(importer, meta.uuid);
+  auto writer = AssetFileWriter();
+  if (auto begun = writer.begin(pack_path); !begun) {
+    importer.session.push_error(fmt::format("Couldn't write the model pack for '{}': {}", path, begun.error()));
+    return false;
+  }
+
+  auto compiled = importer.session.process(
+    ModelCompileRequest{.path = path, .name = path.filename().string(), .mesh_writer = &writer}
+  );
   if (!compiled.has_value()) {
+    writer.abort();
     importer.session.push_error(fmt::format("Failed to compile model '{}'.", path));
     return false;
   }
@@ -888,8 +987,8 @@ static auto compile_model(Importer& importer, const std::filesystem::path& path,
 
   auto file = AssetFile{.source_hash = meta.source_hash};
   file.add_entry(std::move(model), PackedUUID::pack(meta.uuid));
-  if (!file.pack(cooked_path(importer, meta.uuid))) {
-    importer.session.push_error(fmt::format("Couldn't write the model pack for '{}'.", path));
+  if (auto finished = writer.finish(file.entries, file.source_hash); !finished) {
+    importer.session.push_error(fmt::format("Couldn't write the model pack for '{}': {}", path, finished.error()));
     return false;
   }
 

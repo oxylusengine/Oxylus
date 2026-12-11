@@ -19,6 +19,10 @@ class RenderContext;
 // LOD0 of mesh only
 struct BLASBuildInfo {
   u64 vertex_positions = 0;
+  // RGBA16Sfloat positions are used as they are. RGBA16Snorm ones need `transform` to decode them
+  vir::Format vertex_format = vir::Format::RGBA16Sfloat;
+  // device address of a 16 byte aligned VkTransformMatrixKHR applied to every vertex, zero for none
+  u64 transform = 0;
   u64 indices = 0;
   u32 vertex_count = 0;
   u32 index_count = 0;

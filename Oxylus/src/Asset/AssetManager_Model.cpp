@@ -1,6 +1,8 @@
 #include <atomic>
+#include <cstring>
 #include <glm/gtc/type_ptr.hpp>
 #include <glm/gtx/quaternion.hpp>
+#include <memory>
 #include <ranges>
 #include <vir/Allocator.hpp>
 #include <vir/Module.hpp>
@@ -22,19 +24,52 @@ struct UploadedMesh {
   GPU::Mesh gpu_mesh = {};
   std::array<GPU::MeshLOD, GPU::Mesh::MAX_LODS> lods = {};
   BufferID buffer = BufferID::Invalid;
+  u64 blas_transform = 0;
 };
+
+// the bytes of a mesh's blob: what its vector holds, or for a mesh that only has chunk refs what they expand to
+static auto mesh_blob_size(const ModelData::Mesh& mesh) -> u64 {
+  return mesh.blob.empty() ? mesh.blob_chunk.size + mesh.lod0_indices_chunk.size : mesh.blob.size();
+}
 
 // `is_host_visible` puts the mesh in memory the CPU writes straight into: nothing is staged, copied or
 // submitted, which is what a small mesh made at runtime wants. The GPU may read it slower than device
-// memory, so it is not for meshes of any size
+// memory, so it is not for meshes of any size.
+// A mesh with chunk refs and no blob is decoded from `reader` here, so only the meshes being uploaded at this moment
+// sit decompressed in memory. It goes through a buffer of its own rather than straight into the staging allocation:
+// staging is write combined memory, and zstd reads its own output back for matches when it decodes a whole chunk at
+// once
 auto upload_mesh(
-  RenderContext& render_context, const ModelData::Mesh& mesh, UploadBatch* batch, bool is_host_visible = false
+  RenderContext& render_context,
+  const ModelData::Mesh& mesh,
+  const AssetPackReader* reader,
+  UploadBatch* batch,
+  bool is_host_visible = false
 ) -> UploadedMesh {
   ZoneScoped;
 
   auto result = UploadedMesh();
-  if (mesh.lod_count == 0 || mesh.blob.empty()) {
+  const auto blob_size = mesh_blob_size(mesh);
+  if (mesh.lod_count == 0 || blob_size == 0) {
     return result;
+  }
+
+  auto decoded = std::unique_ptr<u8[]>();
+  auto blob = std::span<const u8>(mesh.blob);
+  if (mesh.blob.empty()) {
+    if (!reader) {
+      OX_LOG_ERROR("Mesh '{}' has no data and no pack to read it from.", mesh.name);
+      return result;
+    }
+
+    decoded = std::make_unique_for_overwrite<u8[]>(blob_size);
+    const auto bytes = std::span(decoded.get(), blob_size);
+    if (const auto read = reader->read_mesh_blob(mesh, bytes); !read) {
+      OX_LOG_ERROR("Failed to read mesh '{}': {}", mesh.name, read.error());
+      return result;
+    }
+
+    blob = bytes;
   }
 
   auto usage = VkBufferUsageFlags{
@@ -46,7 +81,7 @@ auto upload_mesh(
   }
 
   const auto buffer_id = render_context.allocate_buffer({
-    .size = mesh.blob.size(),
+    .size = blob.size(),
     .usage = usage,
     .location = is_host_visible ? vir::MemoryLocation::CpuToGpu : vir::MemoryLocation::GpuOnly,
     .alignment = 16,
@@ -66,6 +101,10 @@ auto upload_mesh(
   gpu_mesh.bounds.aabb_center = glm::make_vec3(mesh.bounds_center.data());
   gpu_mesh.bounds.aabb_extent = glm::make_vec3(mesh.bounds_extent.data());
   gpu_mesh.vertex_positions = gpu_mesh_bda + mesh.vertex_positions_offset;
+  if (mesh.blas_transform_offset != 0) {
+    result.blas_transform = gpu_mesh_bda + mesh.blas_transform_offset;
+  }
+
   gpu_mesh.vertex_normals = gpu_mesh_bda + mesh.vertex_normals_offset;
   if (mesh.has_texture_coords) {
     gpu_mesh.texture_coords = gpu_mesh_bda + mesh.texture_coords_offset;
@@ -79,7 +118,11 @@ auto upload_mesh(
   result.lods = mesh.lods;
   for (auto lod_index = 0_u32; lod_index < gpu_mesh.lod_count; lod_index++) {
     auto& lod = result.lods[lod_index];
-    lod.indices += gpu_mesh_bda;
+    // only LOD0 stores an index list
+    if (lod.indices_count != 0) {
+      lod.indices += gpu_mesh_bda;
+    }
+
     lod.meshlets += gpu_mesh_bda;
     lod.meshlet_bounds += gpu_mesh_bda;
     lod.local_triangle_indices += gpu_mesh_bda;
@@ -94,7 +137,7 @@ auto upload_mesh(
   };
 
   if (is_host_visible) {
-    const auto is_written = gpu_buffer.write_bytes(0, mesh.blob) &&
+    const auto is_written = gpu_buffer.write_bytes(0, blob) &&
                             gpu_buffer.write_bytes(mesh.lod_metadata_offset, lod_table) &&
                             render_context.persistent->flush_buffer(gpu_buffer);
     if (!is_written) {
@@ -107,7 +150,7 @@ auto upload_mesh(
     return result;
   }
 
-  auto staging = render_context.allocate_staging(mesh.blob);
+  auto staging = render_context.allocate_staging(blob);
   if (!staging) {
     OX_LOG_ERROR("Failed to allocate mesh staging ({}).", std::to_underlying(staging.error()));
     render_context.destroy_buffer(*buffer_id);
@@ -122,6 +165,9 @@ auto upload_mesh(
     render_context.destroy_buffer(*buffer_id);
     return result;
   }
+
+  // the staging allocation holds the bytes now
+  decoded.reset();
 
   auto module = vir::Module{};
   const auto uploaded = module.copy_buffer(
@@ -160,6 +206,9 @@ auto AssetManager::resolve_mesh_blas(
   if (budget && is_unbuilt && has_gpu_mesh) {
     const auto& gpu_mesh = model.gpu_meshes[mesh_index];
     const auto& lod0_indices = model.lod0_index_ranges[mesh_index];
+    // a static mesh's positions are snorm16 and its transform brings them back to mesh space, a skinned mesh's bind
+    // pose is half floats
+    const auto blas_transform = mesh_index < model.blas_transforms.size() ? model.blas_transforms[mesh_index] : 0_u64;
     const auto triangles = lod0_indices.count / 3;
     if (gpu_mesh.vertex_count != 0 && triangles != 0 && budget->admits(triangles)) {
       budget->spent += triangles;
@@ -169,6 +218,8 @@ auto AssetManager::resolve_mesh_blas(
         MESH_BUFFER_ACCESS,
         BLASBuildInfo{
           .vertex_positions = gpu_mesh.vertex_positions,
+          .vertex_format = blas_transform != 0 ? vir::Format::RGBA16Snorm : vir::Format::RGBA16Sfloat,
+          .transform = blas_transform,
           .indices = lod0_indices.device_address,
           .vertex_count = gpu_mesh.vertex_count,
           .index_count = lod0_indices.count,
@@ -196,13 +247,24 @@ auto to_collision_mesh(const ModelData::Mesh& mesh) -> Model::CollisionMesh {
     collision.positions
       .emplace_back(mesh.collision_positions[i], mesh.collision_positions[i + 1], mesh.collision_positions[i + 2]);
   }
-  collision.indices = mesh.collision_indices;
+
+  // the LOD0 index list lives in the blob, and `lods` still holds an offset into it before upload
+  const auto& lod0 = mesh.lods[0];
+  const auto index_bytes = static_cast<usize>(lod0.indices_count) * sizeof(u32);
+  if (mesh.lod_count != 0 && lod0.indices_count != 0 && lod0.indices + index_bytes <= mesh.blob.size()) {
+    collision.indices.resize(lod0.indices_count);
+    std::memcpy(collision.indices.data(), mesh.blob.data() + lod0.indices, index_bytes);
+  }
 
   return collision;
 }
 
 auto AssetManager::load_model(
-  this AssetManager& self, ModelData&& model_data, const std::filesystem::path& model_path, bool async
+  this AssetManager& self,
+  ModelData&& model_data,
+  const std::filesystem::path& model_path,
+  bool async,
+  std::shared_ptr<AssetPackReader> reader
 ) -> ModelID {
   ZoneScoped;
 
@@ -217,7 +279,7 @@ auto AssetManager::load_model(
   constexpr static auto INLINE_UPLOAD_BYTES = 256_sz * 1024_sz;
   auto blob_bytes = 0_sz;
   for (const auto& mesh : data->meshes) {
-    blob_bytes += mesh.blob.size();
+    blob_bytes += mesh_blob_size(mesh);
   }
   const auto is_inline = !async && data->textures.empty() && blob_bytes <= INLINE_UPLOAD_BYTES;
 
@@ -272,6 +334,7 @@ auto AssetManager::load_model(
   model.textures = std::move(textures);
   model.materials = std::move(materials);
   model.default_scene_index = data->default_scene_index;
+  model.legacy_mesh_indices = data->legacy_mesh_indices;
   model.max_bone_influence_radius = data->skeleton.max_bone_influence_radius;
 
   // the skeleton and the clips have no file of their own: the model pack is where they live, so
@@ -333,8 +396,15 @@ auto AssetManager::load_model(
   model.lod0_meshlet_counts.assign(mesh_count, 0_u32);
   model.lod0_index_ranges.resize(mesh_count);
   model.gpu_mesh_buffers.assign(mesh_count, BufferID::Invalid);
+  model.blas_transforms.assign(mesh_count, 0_u64);
   model.mesh_blases.assign(mesh_count, AccelerationStructureID::Invalid);
-  model.collision_meshes.resize(mesh_count);
+  // a pack's meshes decode their collision when something asks for it, the rest give it up as they upload
+  if (reader) {
+    model.use_pack_collision(*data, model_path, reader->header().source_hash);
+  } else {
+    model.use_in_memory_collision(mesh_count);
+  }
+
   model.mesh_ready = std::vector<std::atomic_flag>(mesh_count);
   model.pending_meshes = static_cast<u32>(mesh_count);
 
@@ -344,41 +414,48 @@ auto AssetManager::load_model(
   auto mesh_barrier = Barrier::create();
   auto mesh_batch = UploadBatch::create();
   for (auto mesh_index = 0_sz; mesh_index < mesh_count; mesh_index++) {
-    dispatch(mesh_barrier, [&asset_man = self, model_id, data, &render_context, mesh_index, mesh_batch, is_inline]() {
-      ZoneScopedN("Mesh Upload");
+    dispatch(
+      mesh_barrier,
+      [&asset_man = self, model_id, data, reader, &render_context, mesh_index, mesh_batch, is_inline]() {
+        ZoneScopedN("Mesh Upload");
 
-      const auto& mesh_data = data->meshes[mesh_index];
-      auto uploaded = upload_mesh(render_context, mesh_data, mesh_batch.get(), is_inline);
+        const auto& mesh_data = data->meshes[mesh_index];
+        auto uploaded = upload_mesh(render_context, mesh_data, reader.get(), mesh_batch.get(), is_inline);
 
-      auto loaded_model = asset_man.get_model(model_id);
-      if (!loaded_model) {
-        // Still notify, or every waiter on this id blocks forever.
-        mesh_batch->flush(render_context);
-        asset_man.notify_model_loaded();
-        return;
+        auto loaded_model = asset_man.get_model(model_id);
+        if (!loaded_model) {
+          // Still notify, or every waiter on this id blocks forever.
+          mesh_batch->flush(render_context);
+          asset_man.notify_model_loaded();
+          return;
+        }
+
+        if (uploaded.buffer != BufferID::Invalid) {
+          loaded_model->gpu_mesh_buffers[mesh_index] = uploaded.buffer;
+          loaded_model->gpu_meshes[mesh_index] = uploaded.gpu_mesh;
+          loaded_model->blas_transforms[mesh_index] = uploaded.blas_transform;
+          if (!reader) {
+            loaded_model->set_collision_mesh(mesh_index, to_collision_mesh(mesh_data));
+          }
+
+          loaded_model->lod0_meshlet_counts[mesh_index] = uploaded.lods[0].meshlet_count;
+          loaded_model->lod0_index_ranges[mesh_index] = {uploaded.lods[0].indices, uploaded.lods[0].indices_count};
+
+          loaded_model->mesh_ready[mesh_index].test_and_set(std::memory_order_release);
+        }
+
+        auto pending = std::atomic_ref(loaded_model->pending_meshes);
+        const auto was_last = pending.fetch_sub(1, std::memory_order_acq_rel) == 1;
+        loaded_model.reset();
+
+        if (was_last) {
+          // Nothing waits on `mesh_barrier` when async, so the last mesh in has to settle the batch
+          // before the model is announced as loaded.
+          mesh_batch->flush(render_context);
+          asset_man.notify_model_loaded();
+        }
       }
-
-      if (uploaded.buffer != BufferID::Invalid) {
-        loaded_model->gpu_mesh_buffers[mesh_index] = uploaded.buffer;
-        loaded_model->gpu_meshes[mesh_index] = uploaded.gpu_mesh;
-        loaded_model->collision_meshes[mesh_index] = to_collision_mesh(mesh_data);
-        loaded_model->lod0_meshlet_counts[mesh_index] = uploaded.lods[0].meshlet_count;
-        loaded_model->lod0_index_ranges[mesh_index] = {uploaded.lods[0].indices, uploaded.lods[0].indices_count};
-
-        loaded_model->mesh_ready[mesh_index].test_and_set(std::memory_order_release);
-      }
-
-      auto pending = std::atomic_ref(loaded_model->pending_meshes);
-      const auto was_last = pending.fetch_sub(1, std::memory_order_acq_rel) == 1;
-      loaded_model.reset();
-
-      if (was_last) {
-        // Nothing waits on `mesh_barrier` when async, so the last mesh in has to settle the batch
-        // before the model is announced as loaded.
-        mesh_batch->flush(render_context);
-        asset_man.notify_model_loaded();
-      }
-    });
+    );
   }
 
   if (!async) {
@@ -391,14 +468,14 @@ auto AssetManager::load_model(
 auto AssetManager::load_model(this AssetManager& self, const std::filesystem::path& path, bool async) -> ModelID {
   ZoneScoped;
 
-  auto pack = AssetFile::unpack(path);
+  auto pack = AssetFile::open_deferred(path);
   if (!pack) {
     return ModelID::Invalid;
   }
 
-  for (auto& entry : pack->entries) {
+  for (auto& entry : pack->file.entries) {
     if (auto* model_data = std::get_if<ModelData>(&entry.data)) {
-      return self.load_model(std::move(*model_data), path, async);
+      return self.load_model(std::move(*model_data), path, async, std::move(pack->reader));
     }
   }
 

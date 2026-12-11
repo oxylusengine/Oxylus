@@ -110,8 +110,8 @@ public func is_task_meshlet_visible(
     mesh.apply_skin(mesh_instance);
     let mesh_lod = mesh.lods[mesh_instance.lod_index];
     let meshlet_bounds = mesh_lod.meshlet_bounds[meshlet_instance.meshlet_index];
-    let aabb_center = meshlet_bounds.get_aabb_center();
-    let aabb_extent = meshlet_bounds.get_aabb_extent();
+    let aabb_center = meshlet_bounds.get_aabb_center(mesh);
+    let aabb_extent = meshlet_bounds.get_aabb_extent(mesh);
     let cone_cutoff = meshlet_bounds.get_cone_cutoff();
 
     let cone_axis = normalize(transform.to_world_normal(meshlet_bounds.get_cone_axis()));

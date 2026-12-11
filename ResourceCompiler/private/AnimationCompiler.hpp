@@ -4,6 +4,7 @@
 
 #include "Animation/BoneTransform.hpp"
 #include "Animation/Skeleton.hpp"
+#include "GltfBufferReader.hpp"
 #include "ResourceCompiler.hpp"
 
 namespace ox::rc {
@@ -19,10 +20,18 @@ struct SkinBuildData {
   BoneTransform root_prefix = {};
 };
 
-auto build_gltf_skeleton(Session& session, const fastgltf::Asset& gltf_asset, const fastgltf::Skin& gltf_skin)
-  -> option<SkinBuildData>;
+// both read accessor bytes, which for a URI buffer live in `buffer_files`
+auto build_gltf_skeleton(
+  Session& session,
+  const fastgltf::Asset& gltf_asset,
+  const GltfBufferFiles& buffer_files,
+  const fastgltf::Skin& gltf_skin
+) -> option<SkinBuildData>;
 
 auto build_gltf_animation(
-  const fastgltf::Asset& gltf_asset, const fastgltf::Animation& gltf_animation, const SkinBuildData& skin
+  const fastgltf::Asset& gltf_asset,
+  const GltfBufferFiles& buffer_files,
+  const fastgltf::Animation& gltf_animation,
+  const SkinBuildData& skin
 ) -> option<ModelData::Animation>;
 } // namespace ox::rc

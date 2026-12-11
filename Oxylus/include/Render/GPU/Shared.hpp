@@ -40,6 +40,9 @@ struct AccelerationStructureInstance {
 
 // --- Mesh ---
 
+// on a static mesh the box is snorm16 relative to `Mesh::bounds`: `aabb_center` holds the centre as a signed value in
+// units of half the mesh extent / 32767, and `aabb_extent` the box's half extent in the same unit, rounded outwards.
+// On a skinned mesh, whose bounds change per instance, both are half floats in mesh space (a full extent)
 struct MeshletBounds {
   u16x3 aabb_center = {};
   i8x2 cone_axis_xy = {};

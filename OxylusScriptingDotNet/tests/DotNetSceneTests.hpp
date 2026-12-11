@@ -796,7 +796,9 @@ TEST_F(DotNetSceneTest, HullsEveryMeshOfAModelRoot) {
     };
   };
   auto model = ox::Model{};
-  model.collision_meshes = {face(-0.25f), face(0.25f)};
+  model.use_in_memory_collision(2);
+  model.set_collision_mesh(0, face(-0.25f));
+  model.set_collision_mesh(1, face(0.25f));
   model.mesh_ready = std::vector<std::atomic_flag>(2);
   model.mesh_ready[0].test_and_set();
   model.mesh_ready[1].test_and_set();

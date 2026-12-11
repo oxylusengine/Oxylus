@@ -24,6 +24,18 @@ auto os::mem_page_size() -> u64 {
   return sys_info.dwPageSize;
 }
 
+auto os::mem_physical_total() -> u64 {
+  ZoneScoped;
+
+  auto status = MEMORYSTATUSEX{};
+  status.dwLength = sizeof(MEMORYSTATUSEX);
+  if (!GlobalMemoryStatusEx(&status)) {
+    return 0;
+  }
+
+  return status.ullTotalPhys;
+}
+
 auto os::mem_reserve(u64 size) -> void* {
   ZoneScoped;
 

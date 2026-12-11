@@ -78,6 +78,14 @@ struct TextureCompileRequest {
 struct ModelCompileRequest {
   std::filesystem::path path = {};
   std::string name = {};
+  // the pack the model is being cooked into. When set, each mesh is compressed and appended to it as soon as it is
+  // built instead of being kept, so the cook's memory follows `SessionCreateInfo::memory_budget` and not the size of
+  // the model. Meshes reach the file in a fixed order whatever the thread count or the budget, so the pack comes out
+  // the same every time. `ModelCompileResult::model.meshes` then hold only metadata and their chunk refs (`blob` and
+  // `collision_positions` are empty), and the caller finishes the writer with the entries. The writer has to be begun
+  // already and outlive the call. A failure leaves the writer unfinished, the caller aborts it. Unset keeps every mesh
+  // in memory
+  AssetFileWriter* mesh_writer = nullptr;
 };
 
 struct ModelVertex {
@@ -134,6 +142,9 @@ struct SessionCreateInfo {
   u32 thread_count = 0;
   // debug CRT asserts go to stderr instead of a dialog, for build steps nobody can click through
   bool unattended = false;
+  // what the meshes of a streaming model cook may hold in memory at once, in bytes, estimated from their index counts.
+  // 0 takes half of the machine's physical memory. A single mesh larger than this still cooks, on its own
+  u64 memory_budget = 0;
 };
 
 struct OXRC_API Session : Handle<Session> {

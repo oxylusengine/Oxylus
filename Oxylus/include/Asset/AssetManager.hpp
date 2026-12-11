@@ -254,9 +254,16 @@ private:
 
   // `model_path` is the pack the data came from, which is what the skeleton and the clips it
   // publishes get registered against, since neither has a file of its own
-  auto load_model(this AssetManager& self, ModelData&& model_data, const std::filesystem::path& model_path, bool async)
-    -> ModelID;
-  // Unpacks the compiled model out of the `.oxpack` at `path`.
+  // a mesh of `model_data` that only has chunk refs (see `AssetFile::open_deferred`) is decoded from `reader` by its
+  // own upload job, so the reader has to be the pack's. The jobs share it and the last one lets it go
+  auto load_model(
+    this AssetManager& self,
+    ModelData&& model_data,
+    const std::filesystem::path& model_path,
+    bool async,
+    std::shared_ptr<AssetPackReader> reader = {}
+  ) -> ModelID;
+  // Opens the compiled model out of the `.oxpack` at `path`, its meshes are read as their jobs run.
   auto load_model(this AssetManager& self, const std::filesystem::path& path, bool async) -> ModelID;
   auto unload_model(this AssetManager& self, ModelID model_id) -> bool;
   // Blocks until every mesh job of the model has finished.

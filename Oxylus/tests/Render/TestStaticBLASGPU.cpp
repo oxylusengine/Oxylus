@@ -52,12 +52,13 @@ TEST(StaticBLASBudget, AdmitsUpToTheBudgetAndAlwaysTheFirstBuild) {
   EXPECT_FALSE(budget.admits(41));
 }
 
-// a mesh buffer laid out the way the loader leaves one: half4 positions first, then LOD0's indices. Host
-// visible, so the test can fill it without an upload
+// a mesh buffer laid out the way the loader leaves one: positions first, then on a static mesh the 3x4 affine its BLAS
+// decodes them with, then LOD0's indices. Host visible, so the test can fill it without an upload
 struct TestMesh {
   BufferID buffer = BufferID::Invalid;
   GPU::Mesh gpu_mesh = {};
   Model::IndexRange lod0 = {};
+  u64 blas_transform = 0;
 };
 
 class StaticBLASGPUTest : public ::testing::Test {
@@ -138,7 +139,16 @@ protected:
     }
   }
 
-  auto create_mesh(u32 triangle_count) -> TestMesh {
+  // a static mesh keeps snorm16 positions relative to these bounds and a skinned one half floats, which is what the
+  // build takes either way. The centre and half extent are not trivial, so a transform that was dropped would show
+  static constexpr auto BOUNDS_CENTER = glm::vec3(0.5f, 0.0f, 0.0f);
+  static constexpr auto BOUNDS_HALF_EXTENT = glm::vec3(1.5f, 1.0f, 0.5f);
+
+  static auto snorm(f32 value) -> u16 {
+    return static_cast<u16>(static_cast<i16>(std::lround(std::clamp(value, -1.0f, 1.0f) * 32767.0f)));
+  }
+
+  auto create_mesh(u32 triangle_count, bool is_skinned = false) -> TestMesh {
     // a fan around the origin, so every triangle is distinct and non-degenerate
     const auto vertex_count = triangle_count + 2;
     auto positions = std::vector<u16>();
@@ -146,10 +156,19 @@ protected:
     for (auto vertex = 0_u32; vertex < vertex_count; vertex++) {
       const auto angle = vertex == 0 ? 0.0f : static_cast<f32>(vertex - 1) * 0.1f;
       const auto radius = vertex == 0 ? 0.0f : 1.0f;
-      positions.push_back(glm::packHalf1x16(radius * std::cos(angle)));
-      positions.push_back(glm::packHalf1x16(radius * std::sin(angle)));
-      positions.push_back(glm::packHalf1x16(0.0f));
-      positions.push_back(glm::packHalf1x16(1.0f));
+      const auto position = glm::vec3(radius * std::cos(angle), radius * std::sin(angle), 0.0f);
+      if (is_skinned) {
+        positions.push_back(glm::packHalf1x16(position.x));
+        positions.push_back(glm::packHalf1x16(position.y));
+        positions.push_back(glm::packHalf1x16(position.z));
+        positions.push_back(glm::packHalf1x16(1.0f));
+      } else {
+        const auto normalized = (position - BOUNDS_CENTER) / BOUNDS_HALF_EXTENT;
+        positions.push_back(snorm(normalized.x));
+        positions.push_back(snorm(normalized.y));
+        positions.push_back(snorm(normalized.z));
+        positions.push_back(snorm(1.0f));
+      }
     }
 
     auto indices = std::vector<u32>();
@@ -159,7 +178,23 @@ protected:
     }
 
     const auto positions_size = positions.size() * sizeof(u16);
-    const auto indices_offset = (positions_size + 15) & ~15_u64;
+    const auto transform_offset = (positions_size + 15) & ~15_u64;
+    // row major VkTransformMatrixKHR, 48 bytes
+    const auto transform = std::array<f32, 12>{
+      BOUNDS_HALF_EXTENT.x,
+      0.0f,
+      0.0f,
+      BOUNDS_CENTER.x,
+      0.0f,
+      BOUNDS_HALF_EXTENT.y,
+      0.0f,
+      BOUNDS_CENTER.y,
+      0.0f,
+      0.0f,
+      BOUNDS_HALF_EXTENT.z,
+      BOUNDS_CENTER.z,
+    };
+    const auto indices_offset = (transform_offset + sizeof(transform) + 15) & ~15_u64;
     const auto size = indices_offset + indices.size() * sizeof(u32);
     const auto buffer_id = render->allocate_buffer({
       .size = size,
@@ -176,28 +211,32 @@ protected:
 
     const auto buffer = render->buffer(*buffer_id);
     EXPECT_TRUE(buffer.write<u16>(0, positions));
+    EXPECT_TRUE(buffer.write<f32>(transform_offset, transform));
     EXPECT_TRUE(buffer.write<u32>(indices_offset, indices));
     EXPECT_TRUE(render->persistent->flush_buffer(buffer));
 
     auto mesh = TestMesh{.buffer = *buffer_id};
     mesh.gpu_mesh.vertex_count = vertex_count;
     mesh.gpu_mesh.vertex_positions = buffer.device_address;
+    mesh.blas_transform = is_skinned ? 0_u64 : buffer.device_address + transform_offset;
     mesh.lod0 = {.device_address = buffer.device_address + indices_offset, .count = triangle_count * 3};
     return mesh;
   }
 
   // what `load_model` leaves behind once every mesh is in: a buffer per mesh and no structure for any
-  auto create_model(std::span<const u32> triangle_counts) -> Model& {
+  auto create_model(std::span<const u32> triangle_counts, bool is_skinned = false) -> Model& {
     auto& model = *models.emplace_back(std::make_unique<Model>());
     const auto mesh_count = triangle_counts.size();
     model.gpu_meshes.resize(mesh_count);
     model.lod0_index_ranges.resize(mesh_count);
     model.gpu_mesh_buffers.assign(mesh_count, BufferID::Invalid);
+    model.blas_transforms.assign(mesh_count, 0_u64);
     model.mesh_blases.assign(mesh_count, AccelerationStructureID::Invalid);
     model.mesh_ready = std::vector<std::atomic_flag>(mesh_count);
     for (auto mesh_index = 0_sz; mesh_index < mesh_count; mesh_index++) {
-      const auto mesh = create_mesh(triangle_counts[mesh_index]);
+      const auto mesh = create_mesh(triangle_counts[mesh_index], is_skinned);
       model.gpu_mesh_buffers[mesh_index] = mesh.buffer;
+      model.blas_transforms[mesh_index] = mesh.blas_transform;
       model.gpu_meshes[mesh_index] = mesh.gpu_mesh;
       model.lod0_index_ranges[mesh_index] = mesh.lod0;
       model.mesh_ready[mesh_index].test_and_set(std::memory_order_release);
@@ -227,6 +266,38 @@ protected:
   std::unique_ptr<RenderContext> render = nullptr;
   std::vector<std::unique_ptr<Model>> models = {};
 };
+
+TEST_F(StaticBLASGPUTest, BuildsSnormMeshesThroughTheirTransform) {
+  const auto triangle_counts = std::array{4_u32, 8_u32};
+  auto& model = create_model(triangle_counts);
+  for (const auto transform : model.blas_transforms) {
+    ASSERT_NE(transform, 0_u64);
+    // transformData has to sit on 16 bytes
+    ASSERT_EQ(transform % 16, 0_u64);
+  }
+
+  auto budget = StaticBLASBudget{};
+  const auto addresses = resolve_frame(model, &budget);
+  ASSERT_EQ(built_count(model), 2_sz);
+  for (const auto address : addresses) {
+    EXPECT_NE(address, 0_u64);
+  }
+}
+
+TEST_F(StaticBLASGPUTest, BuildsHalfFloatMeshesWithoutATransform) {
+  const auto triangle_counts = std::array{4_u32, 8_u32};
+  auto& model = create_model(triangle_counts, true);
+  for (const auto transform : model.blas_transforms) {
+    ASSERT_EQ(transform, 0_u64);
+  }
+
+  auto budget = StaticBLASBudget{};
+  const auto addresses = resolve_frame(model, &budget);
+  ASSERT_EQ(built_count(model), 2_sz);
+  for (const auto address : addresses) {
+    EXPECT_NE(address, 0_u64);
+  }
+}
 
 TEST_F(StaticBLASGPUTest, BuildsNothingWithoutABudget) {
   const auto triangle_counts = std::array{4_u32, 8_u32};

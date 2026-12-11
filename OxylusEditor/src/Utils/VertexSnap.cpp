@@ -81,11 +81,17 @@ static auto is_box_near_cursor(
 template <typename Func>
 static auto for_each_mesh_vertex(const MeshComponent& mesh, const glm::mat4& world, Func&& func) -> void {
   auto model = mesh.model_uuid.get();
-  if (!model || mesh.mesh_index >= model->collision_meshes.size() || !model->is_mesh_ready(mesh.mesh_index)) {
+  if (!model || !model->is_mesh_ready(mesh.mesh_index)) {
     return;
   }
 
-  for (const auto& position : model->collision_meshes[mesh.mesh_index].positions) {
+  // null when the mesh has no triangles to give. The first call for a pack's mesh decodes it
+  const auto collision = model->collision_mesh(mesh.mesh_index);
+  if (!collision) {
+    return;
+  }
+
+  for (const auto& position : collision->positions) {
     func(glm::vec3(world * glm::vec4(position, 1.0f)));
   }
 }

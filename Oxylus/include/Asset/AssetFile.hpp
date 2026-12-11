@@ -1,8 +1,11 @@
 #pragma once
 
 #include <array>
+#include <expected>
 #include <filesystem>
+#include <memory>
 #include <span>
+#include <string>
 #include <vir/ShaderLayout.hpp>
 #include <zpp_bits.h>
 
@@ -16,6 +19,50 @@
 namespace ox {
 struct Skeleton;
 struct AnimationClip;
+
+// one independently compressed block of a pack, stored as its own zstd frame when the pack is compressed. `offset` is
+// from the start of the file, `stored_size` is what sits on disk and `size` what it expands to. A zero `size` is an
+// empty chunk and has nothing on disk
+struct AssetChunk {
+  u64 offset = 0;
+  u64 stored_size = 0;
+  u64 size = 0;
+
+  auto operator==(const AssetChunk&) const -> bool = default;
+};
+
+// how a mesh blob falls apart into its pack chunks. The blob is [head | LOD0 indices | tail]: the indices are the u32
+// list at `lods[0].indices`, `indices_count` long, and head and tail are everything before and after it. The blob chunk
+// holds head then tail back to back, the indices have a chunk of their own, and putting them back between the two gives
+// the original blob byte for byte, so every offset stored in the mesh stays valid
+struct MeshBlobLayout {
+  u64 head_size = 0;
+  u64 indices_size = 0;
+  u64 tail_size = 0;
+
+  constexpr auto blob_size(this const MeshBlobLayout& self) -> u64 {
+    return self.head_size + self.indices_size + self.tail_size;
+  }
+};
+
+// a chunk that is compressed but not written yet. `stored` is the zstd frame (or the plain bytes when the writer
+// doesn't compress), `size` is what it expands to, and a zero `size` is an empty chunk with nothing stored
+struct CompressedChunk {
+  std::vector<u8> stored = {};
+  u64 size = 0;
+};
+
+// the three chunks of one mesh, compressed and waiting for their turn in the file
+struct CompressedMesh {
+  CompressedChunk blob = {};
+  CompressedChunk lod0_indices = {};
+  CompressedChunk collision_positions = {};
+
+  // what the chunks hold in memory right now
+  auto stored_bytes(this const CompressedMesh& self) -> u64 {
+    return self.blob.stored.size() + self.lod0_indices.stored.size() + self.collision_positions.stored.size();
+  }
+};
 
 struct PackedUUID {
   std::array<u8, 16> bytes = {};
@@ -138,7 +185,11 @@ struct ModelData {
 
   struct Mesh {
     std::string name = {};
+    // static meshes store positions as snorm16 relative to `bounds_center` and half of `bounds_extent`, skinned ones
+    // keep half floats. `blas_transform_offset` is the 3x4 row major affine that turns the snorm values back into
+    // positions for the BLAS build, 16 byte aligned, zero on a skinned mesh
     u64 vertex_positions_offset = 0;
+    u64 blas_transform_offset = 0;
     u64 vertex_normals_offset = 0;
     u64 texture_coords_offset = 0;
     u32 vertex_count = 0;
@@ -156,10 +207,70 @@ struct ModelData {
     std::array<f32, 3> bounds_extent = {};
     std::array<GPU::MeshLOD, GPU::Mesh::MAX_LODS> lods = {};
     std::vector<u8> blob = {};
-    // LOD0 triangles, un-quantized, so physics can build a shape. Positions are xyz triples.
+    // LOD0 vertices, un-quantized, so physics can build a shape. Positions are xyz triples in the
+    // order the LOD0 index list in the blob refers to, and only LOD0 stores an index list
     std::vector<f32> collision_positions = {};
-    std::vector<u32> collision_indices = {};
     u32 material_index = INVALID_INDEX;
+    // where the three big arrays sit in a pack, and all a mesh carries of them while it is only opened (`blob` and
+    // `collision_positions` are empty then). They stay empty on a mesh built in memory until it is packed. See
+    // `MeshBlobLayout` for what the blob chunk holds
+    AssetChunk blob_chunk = {};
+    AssetChunk lod0_indices_chunk = {};
+    AssetChunk collision_positions_chunk = {};
+
+    // the layout of a blob of `total_size` bytes, nullopt when the LOD0 index list doesn't fit inside it
+    auto blob_layout(this const Mesh& self, u64 total_size) -> option<MeshBlobLayout> {
+      const auto indices_size = static_cast<u64>(self.lods[0].indices_count) * sizeof(u32);
+      if (indices_size == 0) {
+        return MeshBlobLayout{.head_size = total_size};
+      }
+
+      const auto head_size = static_cast<u64>(self.lods[0].indices);
+      if (head_size > total_size || indices_size > total_size - head_size) {
+        return nullopt;
+      }
+
+      return MeshBlobLayout{
+        .head_size = head_size,
+        .indices_size = indices_size,
+        .tail_size = total_size - head_size - indices_size,
+      };
+    }
+
+    // the layout of a mesh that lives in a pack, nullopt when its chunk refs don't agree with its LOD0 indices
+    auto chunked_layout(this const Mesh& self) -> option<MeshBlobLayout> {
+      auto layout = self.blob_layout(self.blob_chunk.size + self.lod0_indices_chunk.size);
+      if (!layout || layout->indices_size != self.lod0_indices_chunk.size) {
+        return nullopt;
+      }
+
+      return layout;
+    }
+
+    constexpr static auto serialize(auto& archive, auto& self) -> zpp::bits::errc {
+      return archive(
+        self.name,
+        self.vertex_positions_offset,
+        self.blas_transform_offset,
+        self.vertex_normals_offset,
+        self.texture_coords_offset,
+        self.vertex_count,
+        self.lod_count,
+        self.lod_metadata_offset,
+        self.skin_joint_indices_offset,
+        self.skin_weights_offset,
+        self.has_skin,
+        self.max_bone_influence_radius,
+        self.has_texture_coords,
+        self.bounds_center,
+        self.bounds_extent,
+        self.lods,
+        self.material_index,
+        self.blob_chunk,
+        self.lod0_indices_chunk,
+        self.collision_positions_chunk
+      );
+    }
   };
 
   struct Material {
@@ -274,6 +385,10 @@ struct ModelData {
   Skeleton skeleton = {};
   std::vector<Animation> animations = {};
   u32 default_scene_index = 0;
+  // cooks before this field built one mesh per node primitive, so a glTF mesh shared by several nodes got a copy each.
+  // Scenes saved then still name meshes by that numbering, and this maps each old index to the mesh it is now. Empty
+  // when no primitive repeats, which leaves the numbering unchanged
+  std::vector<u32> legacy_mesh_indices = {};
 };
 
 // Resolves a compiled material's texture indices against the model's texture table. Shared, so the
@@ -312,15 +427,17 @@ struct AssetFileEntry {
 
 enum class AssetFileFlags : u32 {
   None = 0,
-  // everything after the header is a single zstd frame. Block-compressed textures are fixed rate, so a mostly flat
-  // image is many times its PNG until this squeezes it back down
+  // the metadata and every chunk are zstd frames. Block-compressed textures are fixed rate, so a mostly flat image is
+  // many times its PNG until this squeezes it back down. Without it they are stored as they are
   Zstd = 1 << 0,
 };
 consteval void enable_bitmask(AssetFileFlags);
 
 struct AssetFileHeader {
   static constexpr auto SIGNATURE = 0x4352584F_u32;
-  static constexpr auto VERSION = 8_u16;
+  static constexpr auto VERSION = 12_u16;
+  // what the header takes on disk, which never changes: every field is fixed width
+  static constexpr auto SERIALIZED_SIZE = sizeof(u32) + sizeof(u16) + sizeof(u32) + 3 * sizeof(u64);
 
   u32 magic = SIGNATURE; // "OXRC"
   u16 version = VERSION;
@@ -328,6 +445,47 @@ struct AssetFileHeader {
   // what the cook made the pack from, so each output can tell whether its own pack is current. The sidecar's hash is
   // shared by every output that cooks the asset. 0 for a pack no source file produced, like a shader pack
   u64 source_hash = 0;
+  // the metadata frame, the entries, closes the file: [header | chunks | metadata]. Chunks sit in between with no
+  // table of their own, the entries refer to them
+  u64 metadata_offset = 0;
+  u64 metadata_size = 0;
+};
+
+struct AssetFile;
+struct DeferredAssetFile;
+
+// an open pack, shared by whoever still has chunks to read from it. Every method may be called from several threads at
+// once, a read touches nothing but the mapping and its own decompression state. Offsets and sizes come from the file,
+// so they are checked and a bad one is an error, never a bad access
+class AssetPackReader {
+public:
+  ~AssetPackReader();
+  AssetPackReader(const AssetPackReader&) = delete;
+  auto operator=(const AssetPackReader&) -> AssetPackReader& = delete;
+
+  static auto open(const std::filesystem::path& path) -> std::expected<std::shared_ptr<AssetPackReader>, std::string>;
+
+  // decompresses `chunk` into `dst`, which has to be exactly `chunk.size` bytes
+  auto read_chunk(this const AssetPackReader& self, const AssetChunk& chunk, std::span<u8> dst)
+    -> std::expected<void, std::string>;
+  // rebuilds the whole blob of a chunked mesh into `dst`, `blob_layout.blob_size()` bytes. It is written front to
+  // back with no gap, head, then LOD0 indices, then tail, so `dst` can be a staging allocation
+  auto read_mesh_blob(this const AssetPackReader& self, const ModelData::Mesh& mesh, std::span<u8> dst)
+    -> std::expected<void, std::string>;
+  auto read_mesh_collision_positions(this const AssetPackReader& self, const ModelData::Mesh& mesh)
+    -> std::expected<std::vector<f32>, std::string>;
+  auto is_valid_chunk(this const AssetPackReader& self, const AssetChunk& chunk) -> bool;
+
+  // the stored metadata frame, which is what `AssetFile::open_deferred` parses
+  auto metadata(this const AssetPackReader& self) -> std::span<const u8>;
+  auto header(this const AssetPackReader& self) -> const AssetFileHeader&;
+  auto file_size(this const AssetPackReader& self) -> u64;
+
+private:
+  struct Impl;
+  explicit AssetPackReader(std::unique_ptr<Impl> state);
+
+  std::unique_ptr<Impl> impl;
 };
 
 struct AssetFile {
@@ -335,9 +493,15 @@ struct AssetFile {
   u64 source_hash = 0;
   std::vector<AssetFileEntry> entries = {};
 
+  // reads the whole pack, chunks included: every mesh comes back with `blob` and `collision_positions` filled and its
+  // chunk refs cleared
   static auto unpack(const std::filesystem::path& path) -> option<AssetFile>;
+  // reads the metadata only. Meshes keep their chunk refs and their big vectors stay empty, `reader` fetches them.
+  // Every ref is checked against the file here, nullopt when one is out of bounds
+  static auto open_deferred(const std::filesystem::path& path) -> option<DeferredAssetFile>;
   // the header's source_hash without unpacking the rest, nullopt for a file that isn't a pack of this version
   static auto read_source_hash(const std::filesystem::path& path) -> option<u64>;
+  // writes through an `AssetFileWriter`. Every mesh needs its vectors, and its chunk refs are rewritten
   auto pack(this AssetFile& self, const std::filesystem::path& path) -> bool;
   auto add_entry(this AssetFile& self, ShaderPipelineData&& entry, const PackedUUID& uuid = {}) -> void;
   auto add_entry(this AssetFile& self, TextureData&& entry, const PackedUUID& uuid = {}) -> void;
@@ -345,5 +509,67 @@ struct AssetFile {
   auto add_entry(this AssetFile& self, SceneData&& entry, const PackedUUID& uuid = {}) -> void;
   auto add_entry(this AssetFile& self, UIData&& entry, const PackedUUID& uuid = {}) -> void;
   auto add_entry(this AssetFile& self, FontData&& entry, const PackedUUID& uuid = {}) -> void;
+};
+
+struct DeferredAssetFile {
+  AssetFile file = {};
+  std::shared_ptr<AssetPackReader> reader = {};
+};
+
+// writes a pack as it is made: `begin`, any number of `append_chunk` calls (from any number of threads at once), then
+// `finish` with the entries that refer to them. Everything goes to `<path>.tmp` and is renamed over `path` by `finish`,
+// so a failure anywhere, or a writer that is dropped before `finish`, removes the temp file and leaves the pack that
+// was there alone. `append_chunk` lands chunks in whatever order the threads arrive in. A caller that needs the same
+// file every run compresses on its threads (`compress_chunk`, `compress_mesh`) and then appends the results itself in
+// an order of its own (`append_compressed`, `append_compressed_mesh`), which is what `AssetFile::pack` and the model
+// cook do
+class AssetFileWriter {
+public:
+  AssetFileWriter();
+  ~AssetFileWriter();
+  AssetFileWriter(const AssetFileWriter&) = delete;
+  auto operator=(const AssetFileWriter&) -> AssetFileWriter& = delete;
+  AssetFileWriter(AssetFileWriter&& other) noexcept;
+  auto operator=(AssetFileWriter&& other) noexcept -> AssetFileWriter&;
+
+  // `flags` decides whether chunks and the metadata are compressed
+  auto begin(this AssetFileWriter& self, const std::filesystem::path& path, AssetFileFlags flags = AssetFileFlags::Zstd)
+    -> std::expected<void, std::string>;
+  // thread safe. Compresses outside the lock, only the append holds it. Empty input gives an empty chunk
+  auto append_chunk(this AssetFileWriter& self, std::span<const u8> bytes) -> std::expected<AssetChunk, std::string>;
+  // the same chunk from two pieces that are joined end to end, with no copy
+  auto append_chunk(this AssetFileWriter& self, std::span<const u8> first, std::span<const u8> second)
+    -> std::expected<AssetChunk, std::string>;
+  // thread safe, and touches nothing the writer shares between threads. Compresses two pieces joined end to end the way
+  // `append_chunk` does, without writing them. `begin` has to have run
+  auto compress_chunk(this const AssetFileWriter& self, std::span<const u8> first, std::span<const u8> second = {})
+    -> std::expected<CompressedChunk, std::string>;
+  // thread safe. Appends a chunk made by `compress_chunk` of a writer with the same flags, and says where it landed
+  auto append_compressed(this AssetFileWriter& self, const CompressedChunk& chunk)
+    -> std::expected<AssetChunk, std::string>;
+  // thread safe. Splits the mesh's `blob` and `collision_positions` into chunks (see `MeshBlobLayout`) and sets the
+  // three chunk refs. `release_memory` frees the vectors once they are written, which is what a cook that is short on
+  // memory wants
+  auto append_mesh(this AssetFileWriter& self, ModelData::Mesh& mesh, bool release_memory)
+    -> std::expected<void, std::string>;
+  // thread safe, and writes nothing. The compression half of `append_mesh`, the mesh's refs are untouched.
+  // `release_memory` frees `blob` and `collision_positions` once they are compressed
+  auto compress_mesh(this const AssetFileWriter& self, ModelData::Mesh& mesh, bool release_memory)
+    -> std::expected<CompressedMesh, std::string>;
+  // thread safe. The writing half: appends the three chunks in the order `append_mesh` does (blob, LOD0 indices,
+  // collision positions) and sets the mesh's refs to where they landed
+  auto append_compressed_mesh(this AssetFileWriter& self, const CompressedMesh& compressed, ModelData::Mesh& mesh)
+    -> std::expected<void, std::string>;
+  // writes the metadata frame, patches the header and moves the file into place. Chunk refs inside `entries` have to
+  // come from this writer. The writer is spent afterwards, whatever the result
+  auto finish(this AssetFileWriter& self, std::span<const AssetFileEntry> entries, u64 source_hash = 0)
+    -> std::expected<void, std::string>;
+  // drops the temp file now, what the destructor does for a writer that was never finished
+  auto abort(this AssetFileWriter& self) -> void;
+
+private:
+  struct Impl;
+
+  std::unique_ptr<Impl> impl;
 };
 } // namespace ox

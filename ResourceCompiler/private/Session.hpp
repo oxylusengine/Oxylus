@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <shared_mutex>
 #include <slang-com-ptr.h>
 #include <string>
@@ -22,5 +23,10 @@ struct Handle<rc::Session>::Impl {
   AssetFile asset_file = {};
 
   JobManager job_manager = {};
+
+  // the memory a streaming model cook may keep in flight, and what its meshes hold right now. Shared by every cook of
+  // the session, so models cooked side by side stay inside one budget
+  u64 memory_budget = 0;
+  std::atomic<u64> mesh_bytes_in_flight = 0;
 };
 } // namespace ox

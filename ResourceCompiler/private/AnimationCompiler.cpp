@@ -11,6 +11,7 @@
 #include <ranges>
 
 #include "Animation/AnimationClip.hpp"
+#include "GltfBufferReader.hpp"
 #include "GltfElementTraits.hpp"
 
 namespace ox::rc {
@@ -42,8 +43,12 @@ auto build_gltf_node_parents(const fastgltf::Asset& gltf_asset) -> std::vector<u
   return parents;
 }
 
-auto build_gltf_skeleton(Session& session, const fastgltf::Asset& gltf_asset, const fastgltf::Skin& gltf_skin)
-  -> option<SkinBuildData> {
+auto build_gltf_skeleton(
+  Session& session,
+  const fastgltf::Asset& gltf_asset,
+  const GltfBufferFiles& buffer_files,
+  const fastgltf::Skin& gltf_skin
+) -> option<SkinBuildData> {
   ZoneScoped;
 
   const auto joint_count = gltf_skin.joints.size();
@@ -145,6 +150,12 @@ auto build_gltf_skeleton(Session& session, const fastgltf::Asset& gltf_asset, co
 
   if (gltf_skin.inverseBindMatrices.has_value()) {
     const auto& accessor = gltf_asset.accessors[gltf_skin.inverseBindMatrices.value()];
+    const auto reader = GltfBufferReader{.files = &buffer_files};
+    if (!reader.can_read(gltf_asset, accessor)) {
+      session.push_error(fmt::format("Skin '{}' has unreadable inverse bind matrices.", gltf_skin.name));
+      return nullopt;
+    }
+
     fastgltf::iterateAccessorWithIndex<fastgltf::math::fmat4x4>(
       gltf_asset,
       accessor,
@@ -154,7 +165,8 @@ auto build_gltf_skeleton(Session& session, const fastgltf::Asset& gltf_asset, co
             glm::make_mat4(matrix.data())
           );
         }
-      }
+      },
+      reader
     );
   }
 
@@ -231,26 +243,44 @@ auto GltfAnimationSampler::sample(
   }
 }
 
-auto read_gltf_animation_sampler(const fastgltf::Asset& gltf_asset, const fastgltf::AnimationSampler& gltf_sampler)
-  -> GltfAnimationSampler {
+auto read_gltf_animation_sampler(
+  const fastgltf::Asset& gltf_asset, const GltfBufferFiles& buffer_files, const fastgltf::AnimationSampler& gltf_sampler
+) -> GltfAnimationSampler {
   ZoneScoped;
 
   auto sampler = GltfAnimationSampler{.interpolation = gltf_sampler.interpolation};
 
+  // an unreadable sampler stays empty, which `sample` already treats as no keys
+  const auto reader = GltfBufferReader{.files = &buffer_files};
   const auto& input = gltf_asset.accessors[gltf_sampler.inputAccessor];
-  sampler.times.resize(input.count);
-  fastgltf::iterateAccessorWithIndex<f32>(gltf_asset, input, [&](const f32 t, const usize i) { sampler.times[i] = t; });
-
   const auto& output = gltf_asset.accessors[gltf_sampler.outputAccessor];
+  if (!reader.can_read(gltf_asset, input) || !reader.can_read(gltf_asset, output)) {
+    return sampler;
+  }
+
+  sampler.times.resize(input.count);
+  fastgltf::iterateAccessorWithIndex<f32>(
+    gltf_asset,
+    input,
+    [&](const f32 t, const usize i) { sampler.times[i] = t; },
+    reader
+  );
+
   sampler.values.resize(output.count);
   if (output.type == fastgltf::AccessorType::Vec4) {
-    fastgltf::iterateAccessorWithIndex<glm::vec4>(gltf_asset, output, [&](const glm::vec4 v, const usize i) {
-      sampler.values[i] = v;
-    });
+    fastgltf::iterateAccessorWithIndex<glm::vec4>(
+      gltf_asset,
+      output,
+      [&](const glm::vec4 v, const usize i) { sampler.values[i] = v; },
+      reader
+    );
   } else if (output.type == fastgltf::AccessorType::Vec3) {
-    fastgltf::iterateAccessorWithIndex<glm::vec3>(gltf_asset, output, [&](const glm::vec3 v, const usize i) {
-      sampler.values[i] = glm::vec4(v, 0.0f);
-    });
+    fastgltf::iterateAccessorWithIndex<glm::vec3>(
+      gltf_asset,
+      output,
+      [&](const glm::vec3 v, const usize i) { sampler.values[i] = glm::vec4(v, 0.0f); },
+      reader
+    );
   } else {
     sampler.values.clear();
   }
@@ -265,7 +295,10 @@ struct BoneChannels {
 };
 
 auto build_gltf_animation(
-  const fastgltf::Asset& gltf_asset, const fastgltf::Animation& gltf_animation, const SkinBuildData& skin
+  const fastgltf::Asset& gltf_asset,
+  const GltfBufferFiles& buffer_files,
+  const fastgltf::Animation& gltf_animation,
+  const SkinBuildData& skin
 ) -> option<ModelData::Animation> {
   ZoneScoped;
 
@@ -280,7 +313,7 @@ auto build_gltf_animation(
   auto samplers = std::vector<GltfAnimationSampler>();
   samplers.reserve(gltf_animation.samplers.size());
   for (const auto& gltf_sampler : gltf_animation.samplers) {
-    samplers.emplace_back(read_gltf_animation_sampler(gltf_asset, gltf_sampler));
+    samplers.emplace_back(read_gltf_animation_sampler(gltf_asset, buffer_files, gltf_sampler));
   }
 
   auto bone_channels = std::vector<BoneChannels>(bone_count);
