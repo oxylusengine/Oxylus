@@ -142,7 +142,8 @@ struct SessionCreateInfo {
   u32 thread_count = 0;
   // debug CRT asserts go to stderr instead of a dialog, for build steps nobody can click through
   bool unattended = false;
-  // what the meshes of a streaming model cook may hold in memory at once, in bytes, estimated from their index counts.
+  // what the meshes of a streaming model cook may hold in memory at once, in bytes. A mesh is charged what its build
+  // needs at its worst (`estimate_mesh_build_memory`) and gives the charge back in steps as it gets past that.
   // 0 takes half of the machine's physical memory. A single mesh larger than this still cooks, on its own
   u64 memory_budget = 0;
 };

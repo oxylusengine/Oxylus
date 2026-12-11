@@ -24,6 +24,10 @@ constexpr static auto MAX_PAYLOAD_SIZE = 1_u64 << 32;
 // zstd decompresses at the same speed whatever level wrote the frame, so this only trades cook time for size. Past 12
 // the search gets much slower for a percent or two: a 22 MB BC7 pack takes 0.6s here and 2.6s at 15
 constexpr static auto ZSTD_LEVEL = 12;
+// Mesh chunks are nearly all of what a model cook compresses, and for them the search stops paying sooner: a mesh of
+// 96M indices takes 12s at 9 and 37s at 12 for 0.3% more bytes, one of 10M indices 1.0s and 2.7s for 0.9%. Lower than
+// this the bytes go up faster than the time comes down, 6 is 3% larger
+constexpr static auto MESH_ZSTD_LEVEL = 9;
 
 auto PackedUUID::pack(const UUID& uuid) -> PackedUUID {
   auto self = PackedUUID{};
@@ -293,7 +297,7 @@ struct ChunkStream {
 };
 
 // compresses two pieces that are joined end to end into one zstd frame that records its size
-static auto compress_frame(std::span<const u8> first, std::span<const u8> second)
+static auto compress_frame(std::span<const u8> first, std::span<const u8> second, i32 level = ZSTD_LEVEL)
   -> std::expected<std::vector<u8>, std::string> {
   ZoneScoped;
 
@@ -304,7 +308,7 @@ static auto compress_frame(std::span<const u8> first, std::span<const u8> second
 
   const auto total = first.size() + second.size();
   ZSTD_CCtx_reset(context.get(), ZSTD_reset_session_only);
-  ZSTD_CCtx_setParameter(context.get(), ZSTD_c_compressionLevel, ZSTD_LEVEL);
+  ZSTD_CCtx_setParameter(context.get(), ZSTD_c_compressionLevel, level);
   ZSTD_CCtx_setPledgedSrcSize(context.get(), total);
 
   auto buffer = std::vector<u8>(ZSTD_compressBound(total));
@@ -331,7 +335,10 @@ static auto compress_frame(std::span<const u8> first, std::span<const u8> second
     }
   }
 
+  // the buffer was sized for input that doesn't compress at all, and a chunk can wait a long time for its turn in the
+  // file. Kept at that size it would hold as much memory as what went into it
   buffer.resize(out.pos);
+  buffer.shrink_to_fit();
 
   return buffer;
 }
@@ -813,19 +820,16 @@ auto AssetFileWriter::append_chunk(this AssetFileWriter& self, std::span<const u
   return self.append_chunk(bytes, {});
 }
 
-auto AssetFileWriter::compress_chunk(
-  this const AssetFileWriter& self, std::span<const u8> first, std::span<const u8> second
-) -> std::expected<CompressedChunk, std::string> {
-  ZoneScoped;
-
+// two pieces joined end to end as a chunk of a pack with `flags`, a zstd frame written at `level` when they ask for one
+static auto compress_pieces(AssetFileFlags flags, std::span<const u8> first, std::span<const u8> second, i32 level)
+  -> std::expected<CompressedChunk, std::string> {
   const auto total = first.size() + second.size();
   if (total == 0) {
     return CompressedChunk{};
   }
 
-  // the flags are fixed by `begin`, which the caller finished before any thread got here
-  if (self.impl->flags & AssetFileFlags::Zstd) {
-    auto frame = compress_frame(first, second);
+  if (flags & AssetFileFlags::Zstd) {
+    auto frame = compress_frame(first, second, level);
     if (!frame) {
       return std::unexpected(fmt::format("failed to compress a chunk: {}", frame.error()));
     }
@@ -839,6 +843,15 @@ auto AssetFileWriter::compress_chunk(
   stored.insert(stored.end(), second.begin(), second.end());
 
   return CompressedChunk{.stored = std::move(stored), .size = total};
+}
+
+auto AssetFileWriter::compress_chunk(
+  this const AssetFileWriter& self, std::span<const u8> first, std::span<const u8> second
+) -> std::expected<CompressedChunk, std::string> {
+  ZoneScoped;
+
+  // the flags are fixed by `begin`, which the caller finished before any thread got here
+  return compress_pieces(self.impl->flags, first, second, ZSTD_LEVEL);
 }
 
 auto AssetFileWriter::append_compressed(this AssetFileWriter& self, const CompressedChunk& chunk)
@@ -897,22 +910,25 @@ auto AssetFileWriter::compress_mesh(this const AssetFileWriter& self, ModelData:
     mesh.collision_positions.size() * sizeof(f32)
   );
 
+  const auto flags = self.impl->flags;
+  const auto head = blob.first(layout->head_size);
+  const auto tail = blob.last(layout->tail_size);
   auto result = CompressedMesh{};
-  auto blob_chunk = self.compress_chunk(blob.first(layout->head_size), blob.last(layout->tail_size));
+  auto blob_chunk = compress_pieces(flags, head, tail, MESH_ZSTD_LEVEL);
   if (!blob_chunk) {
     return std::unexpected(std::move(blob_chunk.error()));
   }
 
   result.blob = std::move(*blob_chunk);
 
-  auto indices_chunk = self.compress_chunk(indices);
+  auto indices_chunk = compress_pieces(flags, indices, {}, MESH_ZSTD_LEVEL);
   if (!indices_chunk) {
     return std::unexpected(std::move(indices_chunk.error()));
   }
 
   result.lod0_indices = std::move(*indices_chunk);
 
-  auto collision_chunk = self.compress_chunk(collision);
+  auto collision_chunk = compress_pieces(flags, collision, {}, MESH_ZSTD_LEVEL);
   if (!collision_chunk) {
     return std::unexpected(std::move(collision_chunk.error()));
   }

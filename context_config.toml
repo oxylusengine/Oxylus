@@ -1,0 +1,11 @@
+[display]
+frame_limit = 0
+ui_scale = 1.0
+ui_scale_is_absolute = false
+ui_scale_uses_content_scale = false
+vsync = true
+
+[render]
+bindless_descriptor_count = 65536
+mesh_shaders = true
+ray_tracing = true

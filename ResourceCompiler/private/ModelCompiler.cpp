@@ -4,11 +4,13 @@
 #include <ankerl/unordered_dense.h>
 #include <atomic>
 #include <cmath>
+#include <cstdio>
 #include <fastgltf/core.hpp>
 #include <fastgltf/tools.hpp>
 #include <fastgltf/types.hpp>
 #include <fmt/format.h>
 #include <fmt/std.h>
+#include <functional>
 #include <glm/ext/vector_uint2_sized.hpp>
 #include <glm/ext/vector_uint4_sized.hpp>
 #include <glm/gtc/type_ptr.hpp>
@@ -617,14 +619,16 @@ auto read_gltf_primitive(
   return source;
 }
 
-// writes only the slot it is handed, so a whole model's primitives can be built at once
+// writes only the slot it is handed, so a whole model's primitives can be built at once. `on_memory_bound` is
+// `MeshBuildOptions::on_memory_bound`, for a caller that keeps count of what the build holds
 auto build_pending_mesh(
   Session& session,
   const fastgltf::Asset& asset,
   const GltfBufferFiles& buffer_files,
   const PendingMesh& pending,
   const SkinBinding& skin,
-  ModelData::Mesh& out
+  ModelData::Mesh& out,
+  std::function<void(u64)> on_memory_bound = {}
 ) -> void {
   ZoneScoped;
 
@@ -632,7 +636,12 @@ auto build_pending_mesh(
   const auto& gltf_primitive = gltf_mesh.primitives[pending.gltf_primitive_index];
 
   auto name = fmt::format("{}_{}", std::string(gltf_mesh.name), pending.gltf_primitive_index);
-  auto built = build_mesh(read_gltf_primitive(session, asset, buffer_files, gltf_primitive, name), skin);
+  // the build takes the source over and frees it once it is welded, well before its memory peaks
+  auto built = build_mesh(
+    read_gltf_primitive(session, asset, buffer_files, gltf_primitive, name),
+    skin,
+    {.on_memory_bound = std::move(on_memory_bound)}
+  );
   if (!built.has_value()) {
     session.push_message(fmt::format("Primitive '{}' produced no renderable geometry.", name));
     // The slot has to stay so `MeshGroup::mesh_indices` keeps pointing at the right mesh.
@@ -646,32 +655,34 @@ auto build_pending_mesh(
   out = std::move(built.value());
 }
 
-// what `build_mesh` keeps alive per index of a primitive while a mesh is in flight, which is what the memory budget
-// counts. The peak is the weld and simplify stage of a primitive that isn't indexed, where every index is its own
-// vertex: the source arrays (position 12, normal 12, uv 8, plus 4 for the index, 36 B, a skinned one adds 24 B of
-// joints and weights), the welded copies of them (32 B), the float attribute stream the simplifier reads (up to 32 B),
-// the quantized streams (16 B) and the index lists in flight (12 B), with the blob and the collision positions about to
-// follow (16 B). That is about 150 B, and 160 leaves room for the meshlets. A primitive that shares its vertices has
-// fewer vertices than indices (a closed mesh has about a sixth as many) and uses a fraction of this, so the estimate is
-// generous for it and tight only for a triangle soup. It is also what a finished mesh is charged until it is written,
-// its compressed chunks are smaller than that
-constexpr static auto MESH_BYTES_PER_INDEX = 160_u64;
-
-// how many indices a primitive is built from, what both the dispatch order and the memory estimate go by
-static auto pending_index_count(const fastgltf::Asset& asset, const PendingMesh& pending) -> u64 {
+// what `build_mesh` will be handed for a primitive, read off its accessors, so both the dispatch order and the memory
+// estimate are known before a byte of it is read. A skinned model's primitive only counts as skinned when it carries
+// both joint streams
+static auto pending_mesh_shape(const fastgltf::Asset& asset, const PendingMesh& pending, bool is_model_skinned)
+  -> MeshBuildShape {
   const auto& primitive = asset.meshes[pending.gltf_mesh_index].primitives[pending.gltf_primitive_index];
-  if (primitive.indicesAccessor.has_value()) {
-    const auto accessor_index = primitive.indicesAccessor.value();
+  const auto has_attribute = [&primitive](std::string_view attribute) {
+    return primitive.findAttribute(attribute) != primitive.attributes.end();
+  };
+  const auto accessor_count = [&asset](usize accessor_index) {
+    return accessor_index < asset.accessors.size() ? static_cast<u64>(asset.accessors[accessor_index].count) : 0_u64;
+  };
 
-    return accessor_index < asset.accessors.size() ? asset.accessors[accessor_index].count : 0_u64;
-  }
-
+  auto shape = MeshBuildShape{};
   const auto position = primitive.findAttribute("POSITION");
-  if (position == primitive.attributes.end() || position->accessorIndex >= asset.accessors.size()) {
-    return 0;
+  if (position == primitive.attributes.end()) {
+    return shape;
   }
 
-  return asset.accessors[position->accessorIndex].count;
+  shape.vertex_count = accessor_count(position->accessorIndex);
+  // a primitive without an index buffer gets one index a vertex
+  shape.index_count = primitive.indicesAccessor.has_value() ? accessor_count(primitive.indicesAccessor.value())
+                                                            : shape.vertex_count;
+  shape.has_normals = has_attribute("NORMAL");
+  shape.has_texcoords = has_attribute("TEXCOORD_0");
+  shape.has_skin = is_model_skinned && has_attribute("JOINTS_0") && has_attribute("WEIGHTS_0");
+
+  return shape;
 }
 
 // takes `estimate` bytes of the session's mesh budget, and waits while the meshes in flight leave too little of it.
@@ -704,11 +715,38 @@ static auto reserve_mesh_memory(Session& session, u64 estimate) -> void {
   }
 }
 
+// hands back whatever `charge` holds of the budget above `bytes`, and wakes the dispatcher that may be waiting for
+// it. A mesh's charge is taken whole before it is dispatched and only ever shrinks after that, so a mesh in flight
+// never waits for memory and the ones in flight can always finish
+static auto shrink_mesh_charge(Session& session, u64& charge, u64 bytes) -> void {
+  if (bytes >= charge) {
+    return;
+  }
+
+  session->mesh_bytes_in_flight.fetch_sub(charge - bytes, std::memory_order_release);
+  session->mesh_bytes_in_flight.notify_all();
+  charge = bytes;
+}
+
 // a mesh that is built and compressed and waits for its turn to be written
+// TEMP-PROBE
+static auto probe_hash(const CompressedMesh& chunks) -> u64 {
+  auto hash = 1469598103934665603_u64;
+  for (const auto* chunk : {&chunks.blob, &chunks.lod0_indices, &chunks.collision_positions}) {
+    for (const auto byte : chunk->stored) {
+      hash = (hash ^ byte) * 1099511628211_u64;
+    }
+  }
+
+  return hash;
+}
+
 struct MeshStreamSlot {
+  u64 probe = 0;
   CompressedMesh chunks = {};
   u32 mesh_index = 0;
-  u64 estimate = 0;
+  // what the mesh still holds of the budget, its chunks by the time it is ready
+  u64 charge = 0;
   // false for a mesh that was skipped or failed, it still takes its turn so the ones after it are not held up
   bool has_chunks = false;
   bool is_ready = false;
@@ -763,21 +801,37 @@ static auto drain_mesh_stream(MeshStream& stream) -> void {
 
     if (slot.has_chunks && !stream.has_failed.load(std::memory_order_relaxed)) {
       auto& mesh = stream.model.meshes[slot.mesh_index];
+      if (probe_hash(slot.chunks) != slot.probe) {
+        std::fprintf(stderr, "PROBE: chunks of mesh %u changed while they waited\n", slot.mesh_index);
+        std::fflush(stderr);
+      }
+      static auto probe_stream = 0_u64;
+      probe_stream = (probe_stream ^ slot.probe) * 1099511628211_u64 + 1;
+      if (stream.next == stream.slots.size()) {
+        std::fprintf(stderr, "PROBE: stream hash %016llx\n", static_cast<unsigned long long>(probe_stream));
+        std::fflush(stderr);
+      }
+
       if (auto appended = stream.writer.append_compressed_mesh(slot.chunks, mesh); !appended) {
         stream.session.push_error(fmt::format("Failed to write mesh '{}': {}", mesh.name, appended.error()));
         stream.has_failed.store(true, std::memory_order_relaxed);
       }
     }
 
-    // the mesh is written and its memory is gone, only now is its share of the budget free again
+    if (slot.has_chunks && probe_hash(slot.chunks) != slot.probe) {
+      std::fprintf(stderr, "PROBE: chunks of mesh %u changed while they were written\n", slot.mesh_index);
+      std::fflush(stderr);
+    }
+    // the mesh is written and its chunks are gone, which were the last of its share of the budget
     slot.chunks = {};
-    stream.session->mesh_bytes_in_flight.fetch_sub(slot.estimate, std::memory_order_release);
-    stream.session->mesh_bytes_in_flight.notify_all();
+    shrink_mesh_charge(stream.session, slot.charge, 0);
   }
 }
 
 // the job of one mesh of a streaming cook: build it, compress it, hand it over. `slot_index` is its place in dispatch
-// order
+// order, and `charge` is what the dispatcher took of the budget for it, the most the build can need. It is handed back
+// as the mesh gets past what needed it: the build reports each drop, a built mesh is down to its blob, and a
+// compressed one to its chunks, which is all that waits for its turn in the file
 static auto stream_pending_mesh(
   MeshStream& stream,
   const fastgltf::Asset& asset,
@@ -785,7 +839,8 @@ static auto stream_pending_mesh(
   const PendingMesh& pending,
   const SkinBinding& skin,
   u32 mesh_index,
-  usize slot_index
+  usize slot_index,
+  u64 charge
 ) -> void {
   ZoneScoped;
 
@@ -794,7 +849,14 @@ static auto stream_pending_mesh(
   // a cook that already failed is thrown away, so the rest of it isn't worth building
   if (!stream.has_failed.load(std::memory_order_relaxed)) {
     auto& mesh = stream.model.meshes[mesh_index];
-    build_pending_mesh(stream.session, asset, buffer_files, pending, skin, mesh);
+    build_pending_mesh(stream.session, asset, buffer_files, pending, skin, mesh, [&stream, &charge](u64 bytes) {
+      shrink_mesh_charge(stream.session, charge, bytes);
+    });
+
+    // the blob and the collision positions, and the chunks they are compressed into one after another, each in a
+    // buffer that is a little over the size of what goes into it
+    const auto mesh_bytes = mesh.blob.size() + mesh.collision_positions.size() * sizeof(f32);
+    shrink_mesh_charge(stream.session, charge, mesh_bytes * 2 + mesh_bytes / 128 + 4096);
 
     auto compressed = stream.writer.compress_mesh(mesh, true);
     if (compressed) {
@@ -806,10 +868,15 @@ static auto stream_pending_mesh(
     }
   }
 
+  // nothing but the chunks is left, and a mesh that was skipped or failed holds nothing at all
+  shrink_mesh_charge(stream.session, charge, has_chunks ? chunks.stored_bytes() : 0_u64);
+
   {
     auto lock = std::unique_lock(stream.mutex);
     auto& slot = stream.slots[slot_index];
+    slot.probe = probe_hash(chunks);
     slot.chunks = std::move(chunks);
+    slot.charge = charge;
     slot.has_chunks = has_chunks;
     slot.is_ready = true;
   }
@@ -891,11 +958,16 @@ auto compile_model(Session& session, const ModelCompileRequest& request) -> opti
   auto dispatch_order = std::vector<u32>(pending_meshes.size());
   std::iota(dispatch_order.begin(), dispatch_order.end(), 0_u32);
   auto index_counts = std::vector<u64>();
+  // the most each mesh's build keeps alive at once, which is what it takes of the budget when it is dispatched
+  auto estimates = std::vector<u64>();
   auto stream = option<MeshStream>(nullopt);
   if (request.mesh_writer) {
     index_counts.resize(pending_meshes.size());
+    estimates.resize(pending_meshes.size());
     for (auto mesh_index = 0_sz; mesh_index < pending_meshes.size(); mesh_index++) {
-      index_counts[mesh_index] = pending_index_count(asset, pending_meshes[mesh_index]);
+      const auto shape = pending_mesh_shape(asset, pending_meshes[mesh_index], skin.has_value());
+      index_counts[mesh_index] = shape.index_count;
+      estimates[mesh_index] = estimate_mesh_build_memory(shape);
     }
 
     std::ranges::sort(dispatch_order, [&index_counts](u32 lhs, u32 rhs) {
@@ -933,21 +1005,23 @@ auto compile_model(Session& session, const ModelCompileRequest& request) -> opti
       const auto mesh_index = dispatch_order[slot_index];
       if (stream.has_value()) {
         // the dispatcher is what waits for room, a job never does, so the jobs in flight can always finish
-        const auto estimate = index_counts[mesh_index] * MESH_BYTES_PER_INDEX;
+        const auto estimate = estimates[mesh_index];
         reserve_mesh_memory(session, estimate);
         stream->slots[slot_index].mesh_index = mesh_index;
-        stream->slots[slot_index].estimate = estimate;
-        scope.dispatch([&stream, &asset, &buffer_files, &pending_meshes, &skin_binding, mesh_index, slot_index] {
-          stream_pending_mesh(
-            stream.value(),
-            asset,
-            buffer_files.value(),
-            pending_meshes[mesh_index],
-            skin_binding,
-            mesh_index,
-            slot_index
-          );
-        });
+        scope.dispatch(
+          [&stream, &asset, &buffer_files, &pending_meshes, &skin_binding, mesh_index, slot_index, estimate] {
+            stream_pending_mesh(
+              stream.value(),
+              asset,
+              buffer_files.value(),
+              pending_meshes[mesh_index],
+              skin_binding,
+              mesh_index,
+              slot_index,
+              estimate
+            );
+          }
+        );
         continue;
       }
 

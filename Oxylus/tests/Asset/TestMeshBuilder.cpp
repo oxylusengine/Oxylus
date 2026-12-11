@@ -687,3 +687,108 @@ TEST(MeshBuilderTest, RejectsPositionsThatAreNotFinite) {
 
   EXPECT_FALSE(build_mesh(source, {}, 1).has_value());
 }
+
+// a grid with a bump in it, so the simplifier has something to weigh and the LOD chain runs to its end
+static auto bumpy_grid(u32 cells) -> MeshSource {
+  auto source = MeshSource{};
+  source.indices = grid_triangles(cells, source.positions, source.normals);
+  for (auto& position : source.positions) {
+    position.z = std::sin(position.x * 0.3f) * std::cos(position.y * 0.2f) * 5.0f;
+  }
+
+  return source;
+}
+
+TEST(MeshBuilderTest, ABuildThatOwnsItsSourceMatchesTheOneThatBorrowsIt) {
+  const auto source = bumpy_grid(64);
+
+  const auto borrowed = build_mesh(source, {}, GPU::Mesh::MAX_LODS);
+  auto owned_source = source;
+  const auto owned = build_mesh(std::move(owned_source), {}, MeshBuildOptions{});
+
+  ASSERT_TRUE(borrowed.has_value());
+  ASSERT_TRUE(owned.has_value());
+  EXPECT_EQ(owned->blob, borrowed->blob);
+  EXPECT_EQ(owned->collision_positions, borrowed->collision_positions);
+  ASSERT_EQ(owned->lod_count, borrowed->lod_count);
+  EXPECT_EQ(owned->vertex_count, borrowed->vertex_count);
+  for (auto lod_index = 0_u32; lod_index < owned->lod_count; lod_index++) {
+    EXPECT_EQ(std::memcmp(&owned->lods[lod_index], &borrowed->lods[lod_index], sizeof(GPU::MeshLOD)), 0)
+      << "lod " << lod_index;
+  }
+}
+
+TEST(MeshBuilderTest, TheMemoryBoundStartsUnderTheEstimateAndOnlyGoesDown) {
+  auto source = bumpy_grid(96);
+  const auto shape = MeshBuildShape{
+    .index_count = source.indices.size(),
+    .vertex_count = source.positions.size(),
+    .has_normals = true,
+  };
+  const auto estimate = estimate_mesh_build_memory(shape);
+
+  auto bounds = std::vector<u64>();
+  const auto mesh = build_mesh(std::move(source), {}, {.on_memory_bound = [&bounds](u64 bytes) {
+                                 bounds.push_back(bytes);
+                               }});
+
+  ASSERT_TRUE(mesh.has_value());
+  ASSERT_GT(mesh->lod_count, 1);
+  // the weld, the LOD chain and the meshlets of every LOD each get the build past a peak
+  ASSERT_GT(bounds.size(), 2);
+  EXPECT_LE(bounds.front(), estimate);
+  for (auto i = 1_sz; i < bounds.size(); i++) {
+    EXPECT_LT(bounds[i], bounds[i - 1]) << "call " << i;
+  }
+
+  // what is left at the end is the mesh itself, which the bound has to cover
+  EXPECT_GE(bounds.back(), mesh->blob.size() + mesh->collision_positions.size() * sizeof(f32));
+}
+
+TEST(MeshBuilderTest, TheEstimateCoversEveryStreamAndFollowsTheLodCount) {
+  const auto plain = MeshBuildShape{.index_count = 600'000, .vertex_count = 100'000};
+  auto full = plain;
+  full.has_normals = true;
+  full.has_texcoords = true;
+  full.has_skin = true;
+
+  EXPECT_GT(
+    estimate_mesh_build_memory(plain),
+    plain.index_count * sizeof(u32) + plain.vertex_count * sizeof(glm::vec3)
+  );
+  EXPECT_GT(estimate_mesh_build_memory(full), estimate_mesh_build_memory(plain));
+  // a single LOD never runs the simplifier, the stage that needs the most
+  EXPECT_LT(estimate_mesh_build_memory(plain, 1), estimate_mesh_build_memory(plain));
+
+  auto doubled = plain;
+  doubled.index_count *= 2;
+  doubled.vertex_count *= 2;
+  EXPECT_GT(estimate_mesh_build_memory(doubled), estimate_mesh_build_memory(plain));
+}
+
+// the LODs after the first are simplified as sparse lists, which measure their error in mesh units. It has to come out
+// on the scale of the whole mesh all the same, the culling pass multiplies it by the mesh's size on screen
+TEST(MeshBuilderTest, LodErrorsAreRelativeToTheMeshWhateverItsSize) {
+  const auto small_source = bumpy_grid(96);
+  auto large_source = small_source;
+  for (auto& position : large_source.positions) {
+    position *= 1024.0f;
+  }
+
+  const auto small_mesh = build_mesh(small_source, {}, GPU::Mesh::MAX_LODS);
+  const auto large_mesh = build_mesh(large_source, {}, GPU::Mesh::MAX_LODS);
+
+  ASSERT_TRUE(small_mesh.has_value());
+  ASSERT_TRUE(large_mesh.has_value());
+  ASSERT_GT(small_mesh->lod_count, 2);
+  ASSERT_EQ(large_mesh->lod_count, small_mesh->lod_count);
+  EXPECT_EQ(small_mesh->lods[0].error, 0.0f);
+  for (auto lod_index = 1_u32; lod_index < small_mesh->lod_count; lod_index++) {
+    const auto small_error = small_mesh->lods[lod_index].error;
+    const auto large_error = large_mesh->lods[lod_index].error;
+    EXPECT_GE(small_error, small_mesh->lods[lod_index - 1].error) << "lod " << lod_index;
+    // a fraction of the mesh's extent, the chain stops before a LOD is half of it away
+    EXPECT_LT(small_error, 1.0f) << "lod " << lod_index;
+    EXPECT_NEAR(large_error, small_error, small_error * 0.05f + 1.0e-6f) << "lod " << lod_index;
+  }
+}

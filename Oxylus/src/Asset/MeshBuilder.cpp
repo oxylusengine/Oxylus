@@ -3,6 +3,9 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <glm/common.hpp>
 #include <glm/ext/vector_int3_sized.hpp>
@@ -149,7 +152,289 @@ MeshSource::operator MeshView() const {
   };
 }
 
-auto build_mesh(const MeshView& source, const SkinBinding& skin, u32 max_lod_count) -> option<ModelData::Mesh> {
+// bytes one vertex takes in the float streams a source comes with
+static auto source_vertex_bytes(const MeshBuildShape& shape) -> u64 {
+  return sizeof(glm::vec3) + (shape.has_normals ? sizeof(glm::vec3) : 0_u64) +
+         (shape.has_texcoords ? sizeof(glm::vec2) : 0_u64) +
+         (shape.has_skin ? sizeof(glm::u16vec4) + sizeof(glm::vec4) : 0_u64);
+}
+
+// and in the quantized streams that reach the blob
+static auto quantized_vertex_bytes(const MeshBuildShape& shape) -> u64 {
+  return sizeof(glm::u16vec4) + sizeof(u32) + (shape.has_texcoords ? sizeof(glm::u16vec2) : 0_u64) +
+         (shape.has_skin ? sizeof(glm::u16vec4) * 2 : 0_u64);
+}
+
+// floats a vertex gives the simplifier besides its position, none when there is no second LOD to make
+static auto attribute_float_count(const MeshBuildShape& shape, u32 lod_limit) -> u64 {
+  if (lod_limit <= 1) {
+    return 0;
+  }
+
+  return 3_u64 + (shape.has_texcoords ? 2_u64 : 0_u64);
+}
+
+// The functions below follow what meshoptimizer allocates, array by array, so they have to be read again when its
+// version moves.
+//
+// meshopt_generateVertexRemapMulti and meshopt_generateShadowIndexBuffer: a remap entry a vertex, and a hash table of
+// 4 byte slots that is the next power of two above 1.25 slots a vertex
+constexpr static auto WELD_BYTES_PER_VERTEX = 14_u64;
+
+// meshopt_optimizeVertexCache: triangle adjacency (an entry an index, a count and an offset a vertex), a score a
+// vertex, a score and a flag a triangle
+static auto vertex_cache_bytes(u64 index_count, u64 vertex_count) -> u64 {
+  return index_count * 4 + (index_count / 3) * 5 + vertex_count * 12;
+}
+
+// meshopt_simplifyWithAttributes: edge adjacency (8 an index, an offset a vertex) and a collapse candidate with its
+// sort slot (16) for every edge, which is one an index when no two triangles share an edge. A vertex has its position
+// remap, wedge, loop, loopback and collapse remap (4 each), its kind and lock (1 each), its rescaled position and its
+// quadric, and with attributes their rescaled copy, another quadric and a gradient per attribute
+static auto simplify_bytes(u64 index_count, u64 vertex_count, u64 attribute_count) -> u64 {
+  const auto per_vertex = 82_u64 + (attribute_count != 0 ? 44_u64 + attribute_count * 20 : 0_u64);
+
+  return index_count * 24 + vertex_count * per_vertex;
+}
+
+// the first LOD that is simplified as a sparse list. the one before it reads LOD0, which touches every vertex
+constexpr static auto FIRST_SPARSE_LOD = 2_u32;
+
+// the same with meshopt_SimplifySparse: every table above is sized for the `used_vertex_count` vertices the list
+// touches instead of all of them, and what it costs is a bit a vertex to find those and a remap entry for each. The
+// hash table it renumbers them with is gone before the tables are made and is smaller than they are
+static auto sparse_simplify_bytes(u64 index_count, u64 used_vertex_count, u64 vertex_count, u64 attribute_count)
+  -> u64 {
+  return simplify_bytes(index_count, used_vertex_count, attribute_count) + used_vertex_count * 4 +
+         (vertex_count + 7) / 8;
+}
+
+static auto meshlet_count_bound(u64 index_count) -> u64 {
+  // whole triangles, a source that has not been checked yet may not be
+  return meshopt_buildMeshletsBound(
+    ((index_count + 2) / 3) * 3,
+    GPU::Mesh::MAX_MESHLET_INDICES,
+    GPU::Mesh::MAX_MESHLET_PRIMITIVES
+  );
+}
+
+// meshopt_buildMeshlets: the three arrays it fills, which have to be sized for the worst case, then its triangle
+// adjacency, a cone, a kd tree index, two kd tree nodes and a flag a triangle, and a slot a vertex
+static auto meshlet_build_bytes(u64 index_count, u64 vertex_count) -> u64 {
+  const auto outputs = meshlet_count_bound(index_count) *
+                       (sizeof(meshopt_Meshlet) + GPU::Mesh::MAX_MESHLET_INDICES * sizeof(u32) +
+                        GPU::Mesh::MAX_MESHLET_PRIMITIVES * 3);
+
+  return outputs + index_count * 4 + (index_count / 3) * 45 + vertex_count * 10;
+}
+
+// the most a LOD's meshlet arrays can come to once they are trimmed: a local corner an index, and an indirect vertex
+// an index when no two triangles of a meshlet share a vertex
+static auto meshlet_output_bound(u64 index_count) -> u64 {
+  return index_count * 5 + meshlet_count_bound(index_count) * (sizeof(GPU::Meshlet) + sizeof(GPU::MeshletBounds) + 3);
+}
+
+// how far a build's LOD chain has come, which is what bounds the memory the rest of it needs
+struct LodProgress {
+  // index counts of the LODs that have their triangles, LOD0 first
+  std::array<u64, GPU::Mesh::MAX_LODS> index_counts = {};
+  // and how many vertices each of those lists touches, never more than the one before it does
+  std::array<u64, GPU::Mesh::MAX_LODS> vertex_counts = {};
+  u32 listed_count = 1;
+  // more simplification may follow
+  bool is_simplifying = true;
+  // LODs whose meshlets are built, and what their arrays came to
+  u32 built_count = 0;
+  u64 built_bytes = 0;
+};
+
+// what the simplifier is handed for the next LOD: half the triangles, as whole triangles
+static auto lod_target_index_count(u64 index_count) -> u64 { return ((index_count + 5) / 6) * 3; }
+
+// the most everything from the LOD chain on keeps alive, given how far the chain is. LODs that are not simplified yet
+// are taken at their largest, a result over 1.5 times its target is rejected
+static auto lod_stages_bytes(const MeshBuildShape& shape, u32 lod_limit, const LodProgress& progress) -> u64 {
+  const auto vertex_count = shape.vertex_count;
+  const auto attribute_count = attribute_float_count(shape, lod_limit);
+  // every stage has LOD0's index list, the float positions and the quantized streams
+  const auto base = progress.index_counts[0] * sizeof(u32) +
+                    vertex_count * (sizeof(glm::vec3) + quantized_vertex_bytes(shape));
+
+  auto index_counts = progress.index_counts;
+  auto vertex_counts = progress.vertex_counts;
+  auto listed_count = glm::max(progress.listed_count, 1_u32);
+  auto peak = 0_u64;
+  if (progress.is_simplifying) {
+    // the lists of every LOD but the first are kept until their meshlets are built, which is after the last
+    // simplification
+    auto lists = 0_u64;
+    for (auto lod_index = 1_u32; lod_index < listed_count; lod_index++) {
+      lists += index_counts[lod_index] * sizeof(u32);
+    }
+
+    for (auto lod_index = listed_count; lod_index < lod_limit; lod_index++) {
+      const auto input_count = index_counts[lod_index - 1];
+      const auto input_vertex_count = std::min<u64>(vertex_counts[lod_index - 1], vertex_count);
+      const auto simplifier = lod_index >= FIRST_SPARSE_LOD
+                                ? sparse_simplify_bytes(input_count, input_vertex_count, vertex_count, attribute_count)
+                                : simplify_bytes(input_count, vertex_count, attribute_count);
+      const auto stage = base + vertex_count * attribute_count * sizeof(f32) + lists + input_count * sizeof(u32) +
+                         simplifier;
+      peak = std::max<u64>(peak, stage);
+
+      const auto target = lod_target_index_count(input_count);
+      const auto result_bound = ((std::min<u64>(input_count, target + target / 2) + 2) / 3) * 3;
+      if (result_bound < 6 || result_bound >= input_count) {
+        break;
+      }
+
+      index_counts[lod_index] = result_bound;
+      // a simplified list only has vertices the list it came from had
+      vertex_counts[lod_index] = std::min<u64>(input_vertex_count, result_bound);
+      lists += result_bound * sizeof(u32);
+      listed_count = lod_index + 1;
+    }
+  }
+
+  auto lists_ahead = 0_u64;
+  for (auto lod_index = glm::max(progress.built_count, 1_u32); lod_index < listed_count; lod_index++) {
+    lists_ahead += index_counts[lod_index] * sizeof(u32);
+  }
+
+  auto held = progress.built_bytes;
+  for (auto lod_index = progress.built_count; lod_index < listed_count; lod_index++) {
+    const auto index_count = index_counts[lod_index];
+    auto work = meshlet_build_bytes(index_count, vertex_count);
+    if (lod_index != 0) {
+      // the list is traded for its cache ordered copy before the meshlets are built
+      lists_ahead -= index_count * sizeof(u32);
+      work = std::max<u64>(
+        index_count * sizeof(u32) * 2 + vertex_cache_bytes(index_count, vertex_count),
+        index_count * sizeof(u32) + work
+      );
+    }
+
+    peak = std::max<u64>(peak, base + lists_ahead + held + work);
+    held += meshlet_output_bound(index_count);
+  }
+
+  // the blob is filled from the arrays while they are still there, and the collision positions are a second copy of
+  // the float ones
+  const auto blob = vertex_count * quantized_vertex_bytes(shape) + index_counts[0] * sizeof(u32) + held +
+                    GPU::Mesh::MAX_LODS * sizeof(GPU::MeshLOD) + 256;
+
+  return std::max<u64>(peak, blob * 2 + vertex_count * sizeof(glm::vec3) * 2);
+}
+
+// the most a build keeps alive once its source is welded and gone, `shape` being what the weld left
+static auto welded_stages_bytes(const MeshBuildShape& shape, u32 lod_limit) -> u64 {
+  const auto index_bytes = shape.index_count * sizeof(u32);
+  const auto vertex_count = shape.vertex_count;
+  // normals exist from here on, generated when the source had none
+  const auto float_vertex_bytes = source_vertex_bytes(shape) + (shape.has_normals ? 0_u64 : sizeof(glm::vec3));
+
+  auto peak = 0_u64;
+  if (!shape.has_normals) {
+    // the index list and its shadow, the streams, and a canonical vertex, a sum and a normal a vertex
+    const auto generated = sizeof(u32) + sizeof(glm::vec3) * 2;
+    peak = index_bytes * 2 + vertex_count * (source_vertex_bytes(shape) + generated + WELD_BYTES_PER_VERTEX);
+  }
+
+  // the index list and its cache ordered copy. the fetch pass after it needs less: a remap and one stream's copy
+  const auto cache = index_bytes * 2 + vertex_count * float_vertex_bytes +
+                     vertex_cache_bytes(shape.index_count, vertex_count);
+  // every float stream, the simplifier's attributes and the quantized streams at once
+  const auto quantize = index_bytes + vertex_count * (float_vertex_bytes + quantized_vertex_bytes(shape) +
+                                                      attribute_float_count(shape, lod_limit) * sizeof(f32));
+  const auto progress = LodProgress{.index_counts = {shape.index_count}, .vertex_counts = {shape.vertex_count}};
+
+  return std::max<u64>(
+    std::max<u64>(peak, cache),
+    std::max<u64>(quantize, lod_stages_bytes(shape, lod_limit, progress))
+  );
+}
+
+auto estimate_mesh_build_memory(const MeshBuildShape& shape, u32 max_lod_count) -> u64 {
+  const auto lod_limit = glm::min(max_lod_count, GPU::Mesh::MAX_LODS);
+  // the source, the welded copy of it and of its index list, and the weld's own tables
+  const auto source = shape.index_count * sizeof(u32) + shape.vertex_count * source_vertex_bytes(shape);
+  const auto weld = source * 2 + shape.vertex_count * WELD_BYTES_PER_VERTEX;
+
+  return std::max<u64>(weld, welded_stages_bytes(shape, lod_limit));
+}
+
+// TEMP-PROBE begin
+extern "C" {
+__declspec(dllimport) void* __stdcall VirtualAlloc(void*, unsigned long long, unsigned long, unsigned long);
+__declspec(dllimport) int __stdcall VirtualFree(void*, unsigned long long, unsigned long);
+__declspec(dllimport) int __stdcall VirtualProtect(void*, unsigned long long, unsigned long, unsigned long*);
+}
+static void* probe_alloc(size_t size) {
+  constexpr auto PAGE = 4096_sz;
+  const auto body = (size + PAGE - 1) / PAGE * PAGE;
+  // a 16 byte header page in front keeps the base, a no-access page sits right after the last byte
+  auto* base = static_cast<u8*>(VirtualAlloc(nullptr, PAGE + body + PAGE, 0x3000, 0x04));
+  if (base == nullptr) {
+    std::abort();
+  }
+  auto old = 0ul;
+  VirtualProtect(base + PAGE + body, PAGE, 0x01, &old);
+  auto* user = base + PAGE + body - size;
+  std::memcpy(base, &user, sizeof(user));
+  // the slack in front of the block, checked on free
+  std::memset(base + PAGE, 0xA5, body - size);
+  std::memcpy(base + 8, &size, sizeof(size));
+  return user;
+}
+static void probe_free(void* pointer) {
+  if (pointer == nullptr) {
+    return;
+  }
+  constexpr auto PAGE = 4096_sz;
+  auto* user = static_cast<u8*>(pointer);
+  auto* first = reinterpret_cast<u8*>(reinterpret_cast<usize>(user) / PAGE * PAGE);
+  // the base is the page before the first body page, walk back until the header names this block
+  auto* base = first - PAGE;
+  auto size = 0_sz;
+  std::memcpy(&size, base + 8, sizeof(size));
+  const auto body = (size + PAGE - 1) / PAGE * PAGE;
+  for (auto* slack = base + PAGE; slack < user; slack++) {
+    if (*slack != 0xA5) {
+      std::fprintf(stderr, "PROBE: underflow before a meshopt block of %zu bytes\n", size);
+      std::fflush(stderr);
+      std::abort();
+    }
+  }
+  (void)body;
+  VirtualFree(base, 0, 0x8000);
+}
+struct ProbeInstall {
+  ProbeInstall() { meshopt_setAllocator(probe_alloc, probe_free); }
+};
+static ProbeInstall probe_install;
+// TEMP-PROBE end
+
+// how many of `vertex_count` vertices a triangle list touches
+static auto count_used_vertices(std::span<const u32> indices, usize vertex_count) -> u64 {
+  ZoneScoped;
+
+  // a bit a vertex, as large as the mesh is, so not something for the scratch stack
+  auto is_used = std::vector<u8>((vertex_count + 7) / 8, 0_u8);
+  auto used_count = 0_u64;
+  for (const auto index : indices) {
+    auto& bits = is_used[index / 8];
+    const auto bit = static_cast<u8>(1_u32 << (index % 8));
+    used_count += (bits & bit) == 0 ? 1 : 0;
+    bits |= bit;
+  }
+
+  return used_count;
+}
+
+// `owned` is the source `source` views when the build may free it, null when it is someone else's
+static auto build_mesh_from(
+  const MeshView& source, MeshSource* owned, const SkinBinding& skin, const MeshBuildOptions& options
+) -> option<ModelData::Mesh> {
   ZoneScoped;
 
   if (source.positions.empty() || source.indices.empty()) {
@@ -170,6 +455,16 @@ auto build_mesh(const MeshView& source, const SkinBinding& skin, u32 max_lod_cou
   const auto has_texcoords = source.texcoords.size() == source.positions.size();
   const auto has_skin = !skin.joint_to_bone.empty() && source.joints.size() == source.positions.size() &&
                         source.weights.size() == source.positions.size();
+  const auto lod_limit = glm::min(options.max_lod_count, GPU::Mesh::MAX_LODS);
+
+  // what the caller was last told, it only ever hears a lower one
+  auto memory_bound = std::numeric_limits<u64>::max();
+  const auto lower_memory_bound = [&options, &memory_bound](u64 bytes) {
+    if (options.on_memory_bound && bytes < memory_bound) {
+      memory_bound = bytes;
+      options.on_memory_bound(bytes);
+    }
+  };
 
   // weld every vertex that matches in all the streams the source has, which also gives a primitive that came in
   // without an index buffer a real one, so it can be simplified
@@ -222,6 +517,29 @@ auto build_mesh(const MeshView& source, const SkinBinding& skin, u32 max_lod_cou
     }
   }
 
+  // the only thing read from the source past this point is its name, which stays
+  const auto name = source.name;
+  if (owned != nullptr) {
+    std::vector<glm::vec3>().swap(owned->positions);
+    std::vector<glm::vec3>().swap(owned->normals);
+    std::vector<glm::vec2>().swap(owned->texcoords);
+    std::vector<glm::u16vec4>().swap(owned->joints);
+    std::vector<glm::vec4>().swap(owned->weights);
+    std::vector<u32>().swap(owned->indices);
+  }
+
+  // what the stages below are sized by, the welded vertex count is often far under the source's
+  const auto shape = MeshBuildShape{
+    .index_count = indices.size(),
+    .vertex_count = positions.size(),
+    .has_normals = has_normals,
+    .has_texcoords = has_texcoords,
+    .has_skin = has_skin,
+  };
+  if (owned != nullptr) {
+    lower_memory_bound(welded_stages_bytes(shape, lod_limit));
+  }
+
   // done after the weld, on fewer vertices that are already split exactly where the uvs differ. the shadow index
   // merges those seam vertices by position again, so each one still gets the full normal of its position. generating
   // before the weld would only have meant more work, and a generated normal can't be a weld key anyway
@@ -261,7 +579,6 @@ auto build_mesh(const MeshView& source, const SkinBinding& skin, u32 max_lod_cou
   const auto vertex_count = static_cast<u32>(positions.size());
 
   // normals and uvs as one stream for the simplifier, only worth having when there is a second LOD to make
-  const auto lod_limit = glm::min(max_lod_count, GPU::Mesh::MAX_LODS);
   const auto attribute_count = 3_sz + (has_texcoords ? 2_sz : 0_sz);
   const auto attribute_weights = std::array<f32, 5>{
     NORMAL_ATTRIBUTE_WEIGHT,
@@ -323,7 +640,7 @@ auto build_mesh(const MeshView& source, const SkinBinding& skin, u32 max_lod_cou
                        (meshopt_quantizeSnorm(normal.z, 10) + 511);
   }
 
-  auto quantized_texcoords = std::vector<glm::u16vec2>(vertex_count);
+  auto quantized_texcoords = std::vector<glm::u16vec2>(texcoords.size());
   for (const auto& [texcoord, quantized_texcoord] : std::views::zip(texcoords, quantized_texcoords)) {
     quantized_texcoord.x = meshopt_quantizeHalf(texcoord.x);
     quantized_texcoord.y = meshopt_quantizeHalf(texcoord.y);
@@ -366,80 +683,123 @@ auto build_mesh(const MeshView& source, const SkinBinding& skin, u32 max_lod_cou
   weights = {};
 
   auto mesh = ModelData::Mesh{};
-  mesh.name = source.name;
+  mesh.name = name;
   mesh.vertex_count = vertex_count;
   mesh.max_bone_influence_radius = max_bone_influence_radius;
   mesh.bounds_center = {bounds_center.x, bounds_center.y, bounds_center.z};
   mesh.bounds_extent = {bounds_extent.x, bounds_extent.y, bounds_extent.z};
 
-  mesh.collision_positions.reserve(positions.size() * 3);
-  for (const auto& position : positions) {
-    mesh.collision_positions.push_back(position.x);
-    mesh.collision_positions.push_back(position.y);
-    mesh.collision_positions.push_back(position.z);
-  }
-
-  // the blob is laid out once every LOD is known, so each LOD keeps its own arrays until then
-  auto built_lods = std::array<BuiltLod, GPU::Mesh::MAX_LODS>{};
   // LOD0 triangles in vertex cache order, the only index list that reaches the blob. every LOD indexes the same
   // vertices, so it is also what the first simplification reads
   auto lod0_indices = std::move(indices);
-  // the triangles of the LOD being built before cache optimisation, which is what the next LOD simplifies from
-  auto lod_storage = std::vector<u32>();
-  auto lod_source = std::span<const u32>(lod0_indices);
-  auto next_lod_indices = std::vector<u32>();
-  auto cache_indices = std::vector<u32>();
-  for (auto lod_index = 0_sz; lod_index < lod_limit; lod_index++) {
-    ZoneNamedN(z, "GPU Meshlet Generation", true);
+  auto progress = LodProgress{.index_counts = {lod0_indices.size()}, .vertex_counts = {vertex_count}};
+  lower_memory_bound(lod_stages_bytes(shape, lod_limit, progress));
 
-    auto& cur_lod = mesh.lods[lod_index];
-    if (lod_index != 0) {
-      const auto& last_lod = mesh.lods[lod_index - 1];
-      auto lod_index_count = ((lod_source.size() + 5_sz) / 6_sz) * 3_sz;
-      next_lod_indices.assign(lod_source.size(), 0_u32);
-      constexpr auto TARGET_ERROR = std::numeric_limits<f32>::max();
+  // Every simplification runs before any meshlet is built. The first one needs more memory than anything else in the
+  // build and each one after it more than the meshlets do, so this way the peak comes as early as it can and the
+  // meshlets are built with the simplifier's memory handed back. A LOD's triangles are kept as the simplifier left
+  // them, which is what the next one is simplified from, slot 0 stays empty
+  auto lod_lists = std::array<std::vector<u32>, GPU::Mesh::MAX_LODS>{};
+  auto lod_errors = std::array<f32, GPU::Mesh::MAX_LODS>{};
+  // what the simplifier measures an error against when it is given every vertex
+  const auto mesh_scale = lod_limit > FIRST_SPARSE_LOD ? meshopt_simplifyScale(
+                                                           reinterpret_cast<const f32*>(positions.data()),
+                                                           vertex_count,
+                                                           sizeof(glm::vec3)
+                                                         )
+                                                       : 0.0f;
+  // one more than the LODs that have triangles when the last simplification was turned down
+  auto measured_lod_count = 1_u32;
+  for (auto lod_index = 1_u32; lod_index < lod_limit; lod_index++) {
+    ZoneNamedN(z, "LOD Simplification", true);
 
-      auto result_error = 0.0f;
-      auto result_index_count = meshopt_simplifyWithAttributes(
-        next_lod_indices.data(),
-        lod_source.data(),
-        lod_source.size(),
-        reinterpret_cast<const f32*>(positions.data()),
-        vertex_count,
-        sizeof(glm::vec3),
-        attributes.data(),
-        attribute_count * sizeof(f32),
-        attribute_weights.data(),
-        attribute_count,
-        nullptr,
-        lod_index_count,
-        TARGET_ERROR,
-        meshopt_SimplifyLockBorder,
-        &result_error
-      );
+    const auto lod_source = lod_index == 1 ? std::span<const u32>(lod0_indices)
+                                           : std::span<const u32>(lod_lists[lod_index - 1]);
+    const auto lod_index_count = lod_target_index_count(lod_source.size());
+    auto simplified = std::vector<u32>(lod_source.size());
+    constexpr auto TARGET_ERROR = std::numeric_limits<f32>::max();
+    // A list that was simplified already leaves most of the vertices unused, and the simplifier still sets its tables
+    // up for every vertex it is given unless it is told the list is sparse, which makes each LOD cost what its own
+    // triangles do. Sparse, it measures the error against the extent of the vertices in use, so the error is asked
+    // for in mesh units and put back on the scale of the whole mesh below, the scale the first LOD's is on
+    const auto is_sparse = lod_index >= FIRST_SPARSE_LOD;
+    const auto simplify_options = static_cast<u32>(meshopt_SimplifyLockBorder) |
+                                  (is_sparse ? meshopt_SimplifySparse | meshopt_SimplifyErrorAbsolute : 0_u32);
 
-      cur_lod.error = last_lod.error + result_error;
-      if (
-        result_index_count > (lod_index_count + lod_index_count / 2) || result_error > 0.5 || result_index_count < 6
-      ) {
-        break;
+    // TEMP-PROBE
+    for (const auto probe_index : lod_source) {
+      if (probe_index >= vertex_count) {
+        std::fprintf(stderr, "PROBE: index %u of %zu vertices at lod %u\n", probe_index, vertex_count, lod_index);
+        std::fflush(stderr);
+        std::abort();
       }
-
-      next_lod_indices.resize(result_index_count);
-      lod_storage.swap(next_lod_indices);
-      lod_source = lod_storage;
     }
 
-    if (lod_source.size() < 3) {
+    auto result_error = 0.0f;
+    const auto result_index_count = meshopt_simplifyWithAttributes(
+      simplified.data(),
+      lod_source.data(),
+      lod_source.size(),
+      reinterpret_cast<const f32*>(positions.data()),
+      vertex_count,
+      sizeof(glm::vec3),
+      attributes.data(),
+      attribute_count * sizeof(f32),
+      attribute_weights.data(),
+      attribute_count,
+      nullptr,
+      lod_index_count,
+      TARGET_ERROR,
+      simplify_options,
+      &result_error
+    );
+    if (is_sparse) {
+      result_error = mesh_scale > 0.0f ? result_error / mesh_scale : 0.0f;
+    }
+
+    lod_errors[lod_index] = lod_errors[lod_index - 1] + result_error;
+    measured_lod_count = lod_index + 1;
+    if (result_index_count > (lod_index_count + lod_index_count / 2) || result_error > 0.5 || result_index_count < 6) {
       break;
     }
 
-    // LOD0 is already in cache order. the other LODs write to their own buffer so the source order survives for
-    // the next simplification
-    auto meshlet_source = lod_source;
+    // a copy that is no bigger than the result, the buffer the simplifier wrote to is the size of its input
+    lod_lists[lod_index].assign(
+      simplified.begin(),
+      simplified.begin() + static_cast<std::ptrdiff_t>(result_index_count)
+    );
+    simplified = {};
+
+    progress.index_counts[lod_index] = result_index_count;
+    // only the next simplification wants to know, and it is what lets the memory bound follow the list down
+    progress.vertex_counts[lod_index] = lod_index + 1 < lod_limit
+                                          ? count_used_vertices(lod_lists[lod_index], vertex_count)
+                                          : progress.vertex_counts[lod_index - 1];
+    progress.listed_count = lod_index + 1;
+    lower_memory_bound(lod_stages_bytes(shape, lod_limit, progress));
+  }
+
+  attributes = {};
+  progress.is_simplifying = false;
+  lower_memory_bound(lod_stages_bytes(shape, lod_limit, progress));
+
+  // the blob is laid out once every LOD is known, so each LOD keeps its own arrays until then
+  auto built_lods = std::array<BuiltLod, GPU::Mesh::MAX_LODS>{};
+  const auto listed_lod_count = lod_limit == 0 ? 0_u32 : progress.listed_count;
+  for (auto lod_index = 0_u32; lod_index < listed_lod_count; lod_index++) {
+    ZoneNamedN(z, "GPU Meshlet Generation", true);
+
+    auto& cur_lod = mesh.lods[lod_index];
+
+    // LOD0 is already in cache order. the other LODs trade their list for a cache ordered copy, nothing reads the
+    // simplifier's order after this
+    auto cache_indices = std::vector<u32>();
+    auto meshlet_source = std::span<const u32>(lod0_indices);
     if (lod_index != 0) {
-      cache_indices.resize(lod_source.size());
-      meshopt_optimizeVertexCache(cache_indices.data(), lod_source.data(), lod_source.size(), vertex_count);
+      auto& lod_list = lod_lists[lod_index];
+      cache_indices.resize(lod_list.size());
+      meshopt_optimizeVertexCache(cache_indices.data(), lod_list.data(), lod_list.size(), vertex_count);
+      std::vector<u32>().swap(lod_list);
       meshlet_source = cache_indices;
     }
 
@@ -559,22 +919,41 @@ auto build_mesh(const MeshView& source, const SkinBinding& skin, u32 max_lod_cou
     cur_lod.meshlet_bounds_count = static_cast<u32>(gpu_meshlet_bounds.size());
     cur_lod.local_triangle_indices_count = static_cast<u32>(local_triangle_indices.size());
     cur_lod.indirect_vertex_indices_count = static_cast<u32>(indirect_vertex_indices.size());
-    built.local_triangle_indices = std::move(local_triangle_indices);
-    built.indirect_vertex_indices = std::move(indirect_vertex_indices);
+    // copies of what was filled. the arrays themselves are sized for the worst case, several times that, and would be
+    // held at that size until the blob is written
+    built.local_triangle_indices.assign(local_triangle_indices.begin(), local_triangle_indices.end());
+    built.indirect_vertex_indices.assign(indirect_vertex_indices.begin(), indirect_vertex_indices.end());
+    std::vector<u8>().swap(local_triangle_indices);
+    std::vector<u32>().swap(indirect_vertex_indices);
+    std::vector<meshopt_Meshlet>().swap(raw_meshlets);
+    std::vector<u32>().swap(cache_indices);
 
     mesh.lod_count += 1;
+
+    progress.built_count = mesh.lod_count;
+    progress.built_bytes += ox::size_bytes(built.meshlets) + ox::size_bytes(built.meshlet_bounds) +
+                            ox::size_bytes(built.local_triangle_indices) +
+                            ox::size_bytes(built.indirect_vertex_indices);
+    lower_memory_bound(lod_stages_bytes(shape, lod_limit, progress));
   }
 
-  // only the blob's arrays are left to write
-  attributes = {};
-  lod_storage = {};
-  next_lod_indices = {};
-  cache_indices = {};
-  positions = {};
+  // only a LOD whose simplification was measured has an error, and only when the LOD before it got its meshlets
+  for (auto lod_index = 1_u32; lod_index < measured_lod_count && lod_index <= mesh.lod_count; lod_index++) {
+    mesh.lods[lod_index].error = lod_errors[lod_index];
+  }
+
+  for (auto& lod_list : lod_lists) {
+    std::vector<u32>().swap(lod_list);
+  }
 
   if (mesh.lod_count == 0) {
     return nullopt;
   }
+
+  // the float positions are done with once physics has its copy
+  mesh.collision_positions.resize(positions.size() * 3);
+  std::memcpy(mesh.collision_positions.data(), positions.data(), ox::size_bytes(positions));
+  std::vector<glm::vec3>().swap(positions);
 
   // lay the blob out in one pass so it is allocated once, and fill it from the per-LOD arrays
   auto blob_size = 0_sz;
@@ -669,6 +1048,15 @@ auto build_mesh(const MeshView& source, const SkinBinding& skin, u32 max_lod_cou
   }
 
   return mesh;
+}
+
+auto build_mesh(const MeshView& source, const SkinBinding& skin, u32 max_lod_count) -> option<ModelData::Mesh> {
+  return build_mesh_from(source, nullptr, skin, {.max_lod_count = max_lod_count});
+}
+
+auto build_mesh(MeshSource&& source, const SkinBinding& skin, const MeshBuildOptions& options)
+  -> option<ModelData::Mesh> {
+  return build_mesh_from(source, &source, skin, options);
 }
 
 auto build_runtime_model(std::span<const RuntimeMeshSource> meshes) -> option<ModelData> {
