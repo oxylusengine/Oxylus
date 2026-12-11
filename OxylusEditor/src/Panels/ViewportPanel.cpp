@@ -694,6 +694,15 @@ auto ViewportPanel::on_render(this ViewportPanel& self, const SwapchainInfo& swa
         corrected_max_region,
         mouse_pos
       );
+      if (picking_texel.x != ~0_u32) {
+        const auto frame_uv = renderer_instance->screen_to_frame_uv(
+          (glm::vec2(picking_texel) + 0.5f) / glm::vec2(picking_target_size)
+        );
+        const auto is_inside = glm::all(glm::greaterThanEqual(frame_uv, glm::vec2(0.0f))) &&
+                               glm::all(glm::lessThan(frame_uv, glm::vec2(1.0f)));
+        picking_texel = is_inside ? glm::uvec2(frame_uv * glm::vec2(picking_target_size)) : glm::uvec2(~0_u32);
+      }
+
       if (self.mouse_picking_enabled && !self.terrain_brush_enabled) {
         self.mouse_picking_stages(renderer_instance, picking_texel);
       }
@@ -2225,6 +2234,8 @@ static auto highlight_composite_stage(RenderStageContext& ctx) -> void {
   auto depth_attachment = ctx.get_image_resource("depth_attachment");
   const auto highlight_condition = module.declare_bool_var("is highlighting composite", false);
   ctx.variables["is highlighting composite"] = highlight_condition;
+  const auto distortion = module.declare_bytes_var("highlight distortion", sizeof(GPU::LensDistortion));
+  ctx.variables["highlight distortion"] = distortion;
 
   const auto mask_extent = module.image_extent(*silhouette_mask).value_or(vir::Extent3D{1, 1, 1});
   const auto result_extent = module.image_extent(result_attachment)
@@ -2303,6 +2314,7 @@ static auto highlight_composite_stage(RenderStageContext& ctx) -> void {
               .mask_resolution = {mask_extent.width, mask_extent.height},
             }
           ))
+          .push_constants_from_at(sizeof(CompositePush), distortion)
           .draw(3, 1)
           .end_rendering();
       return std::array{arm.copy_image(composited[0], composited[4]), composited[3]};
@@ -2585,8 +2597,9 @@ auto ViewportPanel::mouse_picking_stages(
     RenderStage::PostProcessing,
     "entity_highlighting_composite",
     [](RenderStageContext& ctx) { highlight_composite_stage(ctx); },
-    [&self](vir::Program& program, const StageVariables& variables) {
+    [&self, renderer_instance](vir::Program& program, const StageVariables& variables) {
       program.set(variables.at("is highlighting composite"), !self.highlight_indices.empty());
+      program.set_bytes(variables.at("highlight distortion"), renderer_instance->lens_distortion);
     }
   );
 }

@@ -66,25 +66,52 @@ public func FfxLensGetRGMag(f32 chromAbIntensity) -> f32x2 {
     return f32x2(redMag, greenMag);
 }
 
-/// Function call to apply chromatic aberration effect when sampling the color input texture.
-///
-/// @param coord The input window coordinate [0, widthPixels), [0, heightPixels).
-/// @param centerCoord The center window coordinate of the screen.
-/// @param redMag Magnitude value for the offset calculation of the red wavelength (texture channel).
-/// @param greenMag Magnitude value for the offset calculation of the green wavelength (texture channel).
-/// @return The final sampled RGB color.
-/// @ingroup FfxGPULens
-public func FfxLensSampleWithChromaticAberration(Image2D<f32x4> input_image, Sampler sampler, i32x2 coord, i32x2 centerCoord, f32 redMag, f32 greenMag) -> f32x3 {
-    f32x2 redShift = (coord - centerCoord) * redMag + centerCoord + 0.5;
-    redShift *= rcp(2 * centerCoord);
-    f32x2 greenShift = (coord - centerCoord) * greenMag + centerCoord + 0.5;
-    greenShift *= rcp(2 * centerCoord);
+// where the rendered frame is sampled for a point on the screen, the same as `distort_lens_uv` in Lens.cpp
+public func lens_distort(LensDistortion distortion, f32x2 uv, f32 aspect) -> f32x2 {
+    let from_center = uv - distortion.center;
+    let position = from_center * f32x2(aspect, 1.0);
+    let r2 = dot(position, position) * 4.0 / (aspect * aspect + 1.0);
+    let radial = 1.0 + r2 * (distortion.radial + distortion.radial_edge * r2);
+    return distortion.center + from_center * radial * distortion.scale;
+}
 
-    f32 red   = input_image.SampleLevel(sampler, redShift, 0.0).r;
-    f32 green = input_image.SampleLevel(sampler, greenShift, 0.0).g;
-    f32 blue  = input_image.SampleLevel(sampler, coord * rcp(2 * centerCoord), 0.0).b;
+// 1 inside the frame, with a pixel of feather
+public func lens_frame_coverage(f32x2 uv, f32x2 screen_size) -> f32 {
+    let inside = min(uv, 1.0 - uv) * screen_size;
+    return saturate(min(inside.x, inside.y) + 0.5);
+}
 
-    return f32x3(red, green, blue);
+// Catmull-Rom in five bilinear taps, so resampling a distorted frame doesn't soften it
+public func lens_sample_sharp(Image2D<f32x4> image, Sampler sampler, f32x2 uv, f32x2 size) -> f32x3 {
+    let position = uv * size;
+    let center = floor(position - 0.5) + 0.5;
+    let f = position - center;
+
+    let w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    let w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    let w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    let w3 = f * f * (-0.5 + 0.5 * f);
+    let w12 = w1 + w2;
+
+    let before = (center - 1.0) / size;
+    let middle = (center + w2 / w12) / size;
+    let after = (center + 2.0) / size;
+
+    let left = image.SampleLevel(sampler, f32x2(before.x, middle.y), 0.0).rgb;
+    let right = image.SampleLevel(sampler, f32x2(after.x, middle.y), 0.0).rgb;
+    let top = image.SampleLevel(sampler, f32x2(middle.x, before.y), 0.0).rgb;
+    let bottom = image.SampleLevel(sampler, f32x2(middle.x, after.y), 0.0).rgb;
+    let inner = image.SampleLevel(sampler, middle, 0.0).rgb;
+
+    let weights = f32x4(w0.x * w12.y, w3.x * w12.y, w12.x * w0.y, w12.x * w3.y);
+    let inner_weight = w12.x * w12.y;
+    let sum = left * weights.x + right * weights.y + top * weights.z + bottom * weights.w + inner * inner_weight;
+    let result = sum / (dot(weights, f32x4(1.0)) + inner_weight);
+
+    // the negative lobes ring around hdr highlights
+    let low = min(inner, min(min(left, right), min(top, bottom)));
+    let high = max(inner, max(max(left, right), max(top, bottom)));
+    return clamp(result, low, high);
 }
 
 /// Function call to apply film grain effect to inout color. This call could be skipped entirely as the choice to use the film grain is optional.

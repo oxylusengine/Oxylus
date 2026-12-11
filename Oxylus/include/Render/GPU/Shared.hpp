@@ -430,6 +430,8 @@ struct CullCamera {
 
 // --- Lights ---
 
+OX_CONST f32 SUN_ANGULAR_RADIUS = 0.004651f;
+
 OX_CONST u32 MAX_POINT_LIGHTS = 128;
 OX_CONST u32 MAX_SPOT_LIGHTS = 128;
 OX_CONST u32 MAX_LIGHTS = MAX_POINT_LIGHTS + MAX_SPOT_LIGHTS;
@@ -581,6 +583,9 @@ enum class SceneFlags : u32 {
   HasSSSR = 1 << 18,
   HasColorGrading = 1 << 19,
   HasLocalContactShadows = 1 << 20,
+  HasLensFlare = 1 << 22,
+  HasLensDirt = 1 << 23,
+  HasLensDistortion = 1 << 24,
 };
 OX_BITMASK(SceneFlags)
 
@@ -646,6 +651,88 @@ struct PostProcessSettings {
   f32 fade_amount = 0.0f;
   f32x3 fade_color = {};
   FilmicSettings filmic = {};
+};
+
+// maps a point on the screen to the point of the undistorted frame that lands there
+struct LensDistortion {
+  f32x2 center = {0.5f, 0.5f};
+  // r^2 and r^4 terms of the Brown-Conrady radial model per screen axis, r is 1 in the corner of a centered frame
+  f32x2 radial = {};
+  f32x2 radial_edge = {};
+  f32 scale = 1.0f;
+};
+
+struct LensDirtSettings {
+  LensDistortion distortion = {};
+  i32x2 screen_size = {};
+  f32x3 tint = {1.0f, 1.0f, 1.0f};
+  u32 mask_view_index = ~0u;
+};
+
+OX_CONST u32 MAX_LENS_FLARE_LIGHTS = 16;
+OX_CONST u32 MAX_LENS_GHOSTS = 32;
+// the front of the lens, then the aperture every time the path crosses it
+OX_CONST u32 MAX_LENS_GHOST_CLIPS = 4;
+// how far past the edge of the screen, which is at 1, a light still flares
+OX_CONST f32 LENS_FLARE_REACH = 1.25f;
+OX_CONST u32 LENS_STARBURST_SIZE = 512;
+
+// an opening light has to pass, imaged on the sensor. offsets are multiples of the light's own distance from the middle
+// of the screen and radii are in half screen heights, one per color channel
+struct LensGhostClip {
+  f32x3 offset = {};
+  f32x3 radius = {};
+};
+
+// one pair of reflections inside the lens
+struct LensGhost {
+  LensGhostClip clips[MAX_LENS_GHOST_CLIPS] = {};
+  f32x3 color = {};
+  u32 clip_count = 0;
+};
+
+struct LensFlareLight {
+  // in normalized device coordinates
+  f32x2 position = {};
+  // device depth the light is hidden behind
+  f32 depth = 0.0f;
+  // of the disc in the sky in half screen heights, 0 for a lamp
+  f32 sun_radius = 0.0f;
+  f32x3 illuminance = {};
+  // how many times brighter than the sky around it an unobstructed disc is drawn, 0 when none is
+  f32 sun_contrast = 0.0f;
+};
+
+struct LensFlareSource {
+  // in half screen heights from the middle of the screen
+  f32x2 position = {};
+  f32x3 illuminance = {};
+};
+
+struct LensFlareSources {
+  // what gets through whatever is in front of the sun, kept for while its disc isn't on screen
+  f32 sun_transmission = 1.0f;
+  LensFlareSource sources[MAX_LENS_FLARE_LIGHTS] = {};
+};
+
+struct LensFlareSettings {
+  u32x2 extent = {};
+  u32 light_count = 0;
+  u32 ghost_count = 0;
+  u32 is_sun_transmission_stale = 0;
+  u32 starburst_view_index = ~0u;
+  f32 exposure = 1.0f;
+  f32 ghost_intensity = 1.0f;
+  f32 starburst_intensity = 1.0f;
+  f32 starburst_radius = 0.0f;
+  u32 aperture_blades = 0;
+  f32 aperture_rotation = 0.0f;
+  f32 aperture_roundness = 0.0f;
+  f32 dispersion = 1.0f;
+  f32 reflection_intensity = 0.0f;
+  f32 halo_intensity = 0.0f;
+  f32 halo_radius = 0.0f;
+  f32x3 streak_color = {};
 };
 
 // a 32 grid bent smooth gradients by more than one 8-bit step between nodes

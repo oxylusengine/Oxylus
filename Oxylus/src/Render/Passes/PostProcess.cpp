@@ -11,7 +11,7 @@ namespace ox {
 using HistogramGeneratePush = PushConstants<glm::uvec2, f32, f32>;
 using HistogramAveragePush = PushConstants<f32, f32, f32, f32, f32>;
 using BloomPrefilterPush = PushConstants<f32, f32, f32, vir::Extent3D>;
-using TonemapPush = PushConstants<GPU::PostProcessSettings, glm::ivec2, f32>;
+using TonemapPush = PushConstants<GPU::PostProcessSettings, glm::ivec2, f32, GPU::LensDistortion>;
 
 static_assert(TonemapPush::TOTAL_SIZE <= 128);
 
@@ -175,6 +175,7 @@ auto RendererInstance::apply_bloom(
   values.exposure = prefilter_results[2];
 
   if (level_count == 1) {
+    context.bloom_downsampled_attachment = downsampled;
     context.bloom_upsampled_attachment = downsampled;
     return;
   }
@@ -231,6 +232,7 @@ auto RendererInstance::apply_bloom(
     upsampled = module.whole(results[2]);
   }
 
+  context.bloom_downsampled_attachment = downsampled;
   context.bloom_upsampled_attachment = upsampled;
 }
 
@@ -249,7 +251,8 @@ auto RendererInstance::bind_tonemap_variables(
     TonemapPush(
       self.post_proces_settings,
       glm::ivec2(display_extent.width, display_extent.height),
-      self.frame_params.bloom_intensity
+      self.frame_params.bloom_intensity,
+      self.lens_distortion
     )
   );
 
@@ -315,16 +318,17 @@ auto RendererInstance::apply_tonemap(
     .mag_filter = VK_FILTER_LINEAR,
     .min_filter = VK_FILTER_LINEAR,
     .mipmap_mode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
-    .address_mode_u = VK_SAMPLER_ADDRESS_MODE_REPEAT,
-    .address_mode_v = VK_SAMPLER_ADDRESS_MODE_REPEAT,
-    .address_mode_w = VK_SAMPLER_ADDRESS_MODE_REPEAT,
+    .address_mode_u = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+    .address_mode_v = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+    .address_mode_w = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
   };
   std::tie(
     context.dst_attachment,
     context.final_attachment,
     context.bloom_upsampled_attachment,
     values.exposure,
-    context.color_grading_lut_attachment
+    context.color_grading_lut_attachment,
+    context.lens_attachment
   ) = std::tuple_cat( //
     module
       .begin_rendering(
@@ -332,7 +336,8 @@ auto RendererInstance::apply_tonemap(
          {context.final_attachment, vir::Access::FragmentSampled},
          {context.bloom_upsampled_attachment, vir::Access::FragmentSampled},
          {values.exposure, vir::Access::FragmentUniformRead},
-         {context.color_grading_lut_attachment, vir::Access::FragmentSampled}}
+         {context.color_grading_lut_attachment, vir::Access::FragmentSampled},
+         {context.lens_attachment, vir::Access::FragmentSampled}}
       )
       .with_name("tonemap")
       .bind_graphics_pipeline(render_context.pipeline("tonemap"))
@@ -343,6 +348,7 @@ auto RendererInstance::apply_tonemap(
       .bind_image(0, 2, context.bloom_upsampled_attachment)
       .bind_buffer(0, 3, values.exposure)
       .bind_image(0, 4, context.color_grading_lut_attachment)
+      .bind_image(0, 5, context.lens_attachment)
       .specialize_constant(0, std::to_underlying(shape.scene_flags))
       .specialize_constant(1, std::to_underlying(shape.tonemap))
       .push_constants_from(prepared.post_process.tonemap_push)

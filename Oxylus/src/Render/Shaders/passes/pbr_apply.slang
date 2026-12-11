@@ -13,8 +13,6 @@ import scene;
 [[vk::binding(15)]] TextureCube<f32x4> sky_cubemap;
 [[vk::binding(16)]] Texture2D<f32x4> sky_view_lut;
 
-static const f32 SUN_ANGULAR_RADIUS = 0.004651;
-
 func draw_sun(f32x3 world_dir, f32x3 sun_dir) -> f32 {
     return select(dot(world_dir, sun_dir) >= cos(SUN_ANGULAR_RADIUS), 1.0, 0.0);
 }

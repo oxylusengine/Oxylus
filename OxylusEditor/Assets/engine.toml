@@ -501,6 +501,53 @@ path = "passes/bloom_upsample.slang"
 entry_points = ["cs_main"]
 
 [[shader_sessions.programs]]
+name = "lens_flare"
+path = "passes/lens_flare.slang"
+entry_points = ["vs_main", "fs_main"]
+requires = ["bindless"]
+
+[[shader_sessions.programs]]
+name = "lens_flare_sources"
+path = "passes/lens_flare_sources.slang"
+entry_points = ["cs_main"]
+
+[[shader_sessions.programs]]
+name = "lens_starburst_aperture"
+path = "passes/lens_starburst_aperture.slang"
+entry_points = ["cs_main"]
+
+[[shader_sessions.programs]]
+name = "lens_starburst_bake"
+path = "passes/lens_starburst_bake.slang"
+entry_points = ["cs_main"]
+
+[[shader_sessions.programs]]
+name = "lens_reflections"
+path = "passes/lens_reflections.slang"
+entry_points = ["cs_main"]
+
+[[shader_sessions.programs]]
+name = "lens_streak_downsample"
+path = "passes/lens_streak_downsample.slang"
+entry_points = ["cs_main"]
+
+[[shader_sessions.programs]]
+name = "lens_streak_upsample"
+path = "passes/lens_streak_upsample.slang"
+entry_points = ["cs_main"]
+
+[[shader_sessions.programs]]
+name = "lens_dirt"
+path = "passes/lens_dirt.slang"
+entry_points = ["cs_main"]
+requires = ["bindless"]
+
+[[shader_sessions.programs]]
+name = "lens_dirt_bake"
+path = "passes/lens_dirt_bake.slang"
+entry_points = ["cs_main"]
+
+[[shader_sessions.programs]]
 name = "vbgtao_prefilter"
 path = "passes/gtao/vbgtao_prefilter.slang"
 entry_points = ["cs_main"]

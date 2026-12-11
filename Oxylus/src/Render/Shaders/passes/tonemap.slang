@@ -15,11 +15,13 @@ import lens;
 [[vk::binding(2, 0)]] Image2D<f32x4> bloom_image;
 [[vk::binding(3, 0)]] ConstantBuffer<HistogramLuminance> histogram_luminance;
 [[vk::binding(4, 0)]] Image3D<f32x4> color_grading_lut;
+[[vk::binding(5, 0)]] Image2D<f32x4> lens_image;
 
 struct PushConstants {
     PostProcessSettings post_process_settings;
     i32x2 screen_size;
     f32 bloom_intensity;
+    LensDistortion distortion;
 };
 [[vk::push_constant]] PushConstants C;
 
@@ -50,12 +52,24 @@ func dither_to_8bit(f32x3 color, f32x2 pixel) -> f32x3 {
 
 [[shader("fragment")]]
 f32x4 fs_main(VertexOutput input) {
-    let source = input_image.SampleLevel(sampler, input.tex_coord, 0.0);
+    let screen_size = f32x2(C.screen_size);
+    let is_distorted = (scene_flags & SceneFlags::HasLensDistortion) != 0;
+    var frame_uv = input.tex_coord;
+    var coverage = 1.0;
+    if (is_distorted) {
+        frame_uv = lens_distort(C.distortion, frame_uv, screen_size.x / screen_size.y);
+        coverage = lens_frame_coverage(frame_uv, screen_size);
+    }
+
+    let source = input_image.SampleLevel(sampler, frame_uv, 0.0);
     var color = source.rgb;
 
     if ((scene_flags & SceneFlags::HasChromaticAberration) != 0) {
         let rgmag = FfxLensGetRGMag(C.post_process_settings.chromatic_aberration_amount);
-        color = FfxLensSampleWithChromaticAberration(input_image, sampler, i32x2(input.position.xy), C.screen_size / 2, rgmag.x, rgmag.y);
+        color.r = input_image.SampleLevel(sampler, (frame_uv - 0.5) * rgmag.x + 0.5, 0.0).r;
+        color.g = input_image.SampleLevel(sampler, (frame_uv - 0.5) * rgmag.y + 0.5, 0.0).g;
+    } else if (is_distorted) {
+        color = lens_sample_sharp(input_image, sampler, frame_uv, screen_size);
     }
 
     if ((scene_flags & SceneFlags::HasEyeAdaptation) != 0) {
@@ -66,8 +80,16 @@ f32x4 fs_main(VertexOutput input) {
     }
 
     if ((scene_flags & SceneFlags::HasBloom) != 0) {
-        let bloom = bloom_image.SampleLevel(sampler, input.tex_coord, 0.0).rgb;
+        let bloom = bloom_image.SampleLevel(sampler, frame_uv, 0.0).rgb;
         color += bloom * C.bloom_intensity;
+    }
+
+    if ((scene_flags & SceneFlags::HasLensDirt) != 0) {
+        color = color * coverage + lens_image.SampleLevel(sampler, input.tex_coord, 0.0).rgb;
+    } else if ((scene_flags & SceneFlags::HasLensFlare) != 0) {
+        color = (color + lens_image.SampleLevel(sampler, frame_uv, 0.0).rgb) * coverage;
+    } else {
+        color *= coverage;
     }
 
     if ((scene_flags & SceneFlags::HasColorGrading) != 0) {
@@ -111,6 +133,6 @@ f32x4 fs_main(VertexOutput input) {
 
     color = dither_to_8bit(color, input.position.xy);
 
-    let alpha = ((scene_flags & SceneFlags::TransparentBackground) != 0) ? source.a : 1.0;
+    let alpha = ((scene_flags & SceneFlags::TransparentBackground) != 0) ? source.a * coverage : 1.0;
     return f32x4(color, alpha);
 }

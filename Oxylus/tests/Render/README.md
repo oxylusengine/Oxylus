@@ -24,6 +24,14 @@ route into the tail of the list without blend routing, and that the transmission
 `OX_TRANSPARENCY_GPU_VALIDATION=1` to enable Vulkan validation and synchronization validation. It skips when a
 suitable Vulkan device is unavailable.
 
+`TestLensEffectsGPU` records the real bloom, lens flare, lens dirt and tonemap passes on a synthetic scene on a
+headless device. It checks that ghosts mirror with their light, that geometry and fog in front of the sun hide its
+flare, that the baked starburst has a spike per blade edge that fades smoothly, that streaks only spread sideways and
+that the distortion shader matches `distort_lens_uv`. Its CPU tests check the lens presets against their focal lengths
+and an exact Snell trace, the ghosts each preset traces, and which lights are picked to flare. Set
+`OX_LENS_GPU_VALIDATION=1` to enable Vulkan validation and synchronization validation, and `OX_LENS_DUMP` to a
+directory to write a set of frames there as PFM images. It skips when a suitable Vulkan device is unavailable.
+
 `TestStaticBLASGPU` builds mesh acceleration structures on a headless device through
 `AssetManager::resolve_mesh_blas`, the scene's per-frame address pass, and checks that nothing is built without a
 budget, that a budget defers builds to later frames, and that a mesh larger than the budget still gets one. It skips

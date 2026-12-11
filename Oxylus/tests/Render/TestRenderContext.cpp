@@ -826,7 +826,8 @@ TEST(RenderContext, PostProcessingRecordingDeclaresOnlyConsumedVariables) {
     const auto* shader = std::get_if<ShaderPipelineData>(&entry.data);
     if (
       shader && (shader->module_name.starts_with("histogram_") || shader->module_name.starts_with("bloom_") ||
-                 shader->module_name == "tonemap" || shader->module_name == "color_grading_bake")
+                 shader->module_name.starts_with("lens_") || shader->module_name == "tonemap" ||
+                 shader->module_name == "color_grading_bake")
     ) {
       ASSERT_TRUE(device.context.create_pipeline(*shader));
     }
@@ -836,9 +837,13 @@ TEST(RenderContext, PostProcessingRecordingDeclaresOnlyConsumedVariables) {
     auto prepared = PreparedFrame{};
     auto shape = FrameShape{};
     shape.display_size = {64, 32};
-    shape.scene_flags = is_enabled ? GPU::SceneFlags::HasBloom | GPU::SceneFlags::HasColorGrading
+    shape.scene_flags = is_enabled ? GPU::SceneFlags::HasBloom | GPU::SceneFlags::HasColorGrading |
+                                       GPU::SceneFlags::HasLensFlare | GPU::SceneFlags::HasLensDirt
                                    : GPU::SceneFlags::None;
     shape.has_bloom = is_enabled;
+    shape.has_lens_flare = is_enabled;
+    shape.has_lens_streak = is_enabled;
+    shape.has_lens_dirt = is_enabled;
     shape.has_eye_adaptation = is_enabled;
     auto recording = FrameRecording{.shape = shape, .prepared = prepared};
     auto& values = recording.values;
@@ -857,6 +862,10 @@ TEST(RenderContext, PostProcessingRecordingDeclaresOnlyConsumedVariables) {
       vir::ClearValue::rgba_f32(0.0f, 0.0f, 0.0f, 0.0f)
     );
     context.dst_attachment = module.transient_image({.extent = {64, 32, 1}, .format = vir::Format::RGBA8Unorm});
+    context.depth_attachment = module.transient_image({.extent = {64, 32, 1}, .format = vir::Format::D32Sfloat});
+    context.depth_attachment = module.clear(context.depth_attachment, vir::ClearValue::depth(0.0f));
+    context.lens_attachment = module.transient_image({.extent = {1, 1, 1}, .format = vir::Format::RGBA16Sfloat});
+    context.lens_attachment = module.clear(context.lens_attachment, vir::ClearValue::rgba_f32(0.0f, 0.0f, 0.0f, 0.0f));
     context.color_grading_lut_attachment = module.transient_image(
       {.extent = {GPU::COLOR_GRADING_LUT_SIZE, GPU::COLOR_GRADING_LUT_SIZE, GPU::COLOR_GRADING_LUT_SIZE},
        .format = vir::Format::RGBA16Sfloat,
@@ -870,6 +879,8 @@ TEST(RenderContext, PostProcessingRecordingDeclaresOnlyConsumedVariables) {
     if (is_enabled) {
       RendererInstance::apply_eye_adaptation(module, device.context, recording, context);
       RendererInstance::apply_bloom(module, device.context, recording, context);
+      RendererInstance::apply_lens_flare(module, device.context, recording, context);
+      RendererInstance::apply_lens_dirt(module, device.context, recording, context);
     }
     const auto result = RendererInstance::apply_tonemap(module, device.context, recording, context);
     module.export_to(result, vir::Access::FragmentSampled);
@@ -879,12 +890,22 @@ TEST(RenderContext, PostProcessingRecordingDeclaresOnlyConsumedVariables) {
     EXPECT_EQ(program->has_variable(prepared.post_process.histogram_average_push), is_enabled);
     EXPECT_EQ(program->has_variable(prepared.post_process.bloom_prefilter_push), is_enabled);
     EXPECT_EQ(program->has_variable(prepared.post_process.bloom_radius), is_enabled);
+    EXPECT_EQ(program->has_variable(prepared.post_process.lens_flare_push), is_enabled);
+    EXPECT_EQ(program->has_variable(prepared.post_process.lens_flare_lights), is_enabled);
+    EXPECT_EQ(program->has_variable(prepared.post_process.lens_ghosts), is_enabled);
+    EXPECT_EQ(program->has_variable(prepared.post_process.lens_flare_sources), is_enabled);
+    EXPECT_EQ(program->has_variable(prepared.post_process.lens_flare_instance_count), is_enabled);
+    EXPECT_EQ(program->has_variable(prepared.post_process.lens_streak_length), is_enabled);
+    EXPECT_EQ(program->has_variable(prepared.post_process.lens_dirt_push), is_enabled);
     EXPECT_EQ(program->has_variable(prepared.post_process.is_color_grading_dirty), is_enabled);
     EXPECT_EQ(program->has_variable(prepared.post_process.color_grading_push), is_enabled);
     ASSERT_TRUE(program->has_variable(prepared.post_process.tonemap_push));
     const auto& tonemap = program->variables.at(program->slots.at(prepared.post_process.tonemap_push));
     EXPECT_EQ(tonemap.kind.tag, vir::ir::VariableKindTag::Bytes);
-    EXPECT_EQ(tonemap.kind.size, (sizeof(PushConstants<GPU::PostProcessSettings, glm::ivec2, f32>)));
+    EXPECT_EQ(
+      tonemap.kind.size,
+      (sizeof(PushConstants<GPU::PostProcessSettings, glm::ivec2, f32, GPU::LensDistortion>))
+    );
     if (const auto* directory = std::getenv("OX_FRONTEND_DUMP")) {
       std::ofstream(std::filesystem::path(directory) / (is_enabled ? "post-on.ir" : "post-off.ir")) << program->dump();
     }

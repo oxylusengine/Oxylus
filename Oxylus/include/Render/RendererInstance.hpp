@@ -34,6 +34,9 @@ struct ColorBlendAttachmentState;
 namespace ox {
 struct RecordedFrame;
 struct RendererInstanceQueries;
+struct LensFlareComponent;
+struct LensFlareEmitter;
+enum class LensPreset : u32;
 
 inline constexpr auto BASE_AMBIENT_COLOR = glm::vec3(0.02f, 0.03f, 0.04f);
 
@@ -317,7 +320,25 @@ struct FrameData {
   // which alive list this frame reads, they swap every frame
   bool particle_ping = false;
 
+  ankerl::svector<GPU::LensFlareLight, GPU::MAX_LENS_FLARE_LIGHTS> lens_flare_lights = {};
+  bool is_lens_flare_reset = false;
+
   DebugRenderer::DrawRanges debug_draw_ranges = {};
+};
+
+struct LensGhostInputs {
+  LensPreset lens = {};
+  f32 f_number = 0.0f;
+  f32 coating_wavelength = 0.0f;
+
+  auto operator==(const LensGhostInputs&) const -> bool = default;
+};
+
+struct LensStarburstInputs {
+  u32 blade_count = 0;
+  f32 roundness = 0.0f;
+
+  auto operator==(const LensStarburstInputs&) const -> bool = default;
 };
 
 // what changes how the frame is put together. A program is compiled per shape and reused for every
@@ -346,6 +367,7 @@ struct FrameShape {
   bool has_directional_light = false;
   bool has_directional_shadows = false;
   bool has_pointspot_shadows = false;
+  // the pyramid is also what the lens effects light themselves with, whether or not bloom itself is drawn
   bool has_bloom = false;
   bool has_fxaa = false;
   bool has_gtao = false;
@@ -359,6 +381,9 @@ struct FrameShape {
   bool use_mesh_shaders = false;
   bool is_transparent = false;
   bool is_particle_sort = false;
+  bool has_lens_flare = false;
+  bool has_lens_streak = false;
+  bool has_lens_dirt = false;
   // the bitonic sort is unrolled into one pass per step, so its size fixes the passes
   u32 particle_sorted_count = 0;
   // one trace and select pass per volume, and the ray data image is sized by the probes and rays
@@ -880,7 +905,10 @@ struct PostProcessContext {
 
   vir::ValueID dst_attachment = vir::ValueID::Invalid;
   vir::ValueID final_attachment = vir::ValueID::Invalid;
+  vir::ValueID depth_attachment = vir::ValueID::Invalid;
+  vir::ValueID bloom_downsampled_attachment = vir::ValueID::Invalid;
   vir::ValueID bloom_upsampled_attachment = vir::ValueID::Invalid;
+  vir::ValueID lens_attachment = vir::ValueID::Invalid;
   vir::ValueID color_grading_lut_attachment = vir::ValueID::Invalid;
 };
 
@@ -1055,6 +1083,13 @@ struct PostProcessVariables {
   vir::ValueID histogram_average_push = vir::ValueID::Invalid;
   vir::ValueID bloom_prefilter_push = vir::ValueID::Invalid;
   vir::ValueID bloom_radius = vir::ValueID::Invalid;
+  vir::ValueID lens_flare_push = vir::ValueID::Invalid;
+  vir::ValueID lens_flare_lights = vir::ValueID::Invalid;
+  vir::ValueID lens_flare_sources = vir::ValueID::Invalid;
+  vir::ValueID lens_ghosts = vir::ValueID::Invalid;
+  vir::ValueID lens_flare_instance_count = vir::ValueID::Invalid;
+  vir::ValueID lens_streak_length = vir::ValueID::Invalid;
+  vir::ValueID lens_dirt_push = vir::ValueID::Invalid;
   vir::ValueID tonemap_push = vir::ValueID::Invalid;
   vir::ValueID is_color_grading_dirty = vir::ValueID::Invalid;
   vir::ValueID color_grading_push = vir::ValueID::Invalid;
@@ -1384,6 +1419,9 @@ public:
   auto bind_bloom_variables(
     this const RendererInstance& self, vir::Program& program, const PostProcessVariables& variables
   ) -> void;
+  auto bind_lens_variables(
+    this const RendererInstance& self, vir::Program& program, const PostProcessVariables& variables
+  ) -> void;
   auto bind_tonemap_variables(
     this const RendererInstance& self, vir::Program& program, const PostProcessVariables& variables
   ) -> void;
@@ -1421,6 +1459,16 @@ public:
   static auto apply_bloom(
     vir::Module& module, RenderContext& render_context, FrameRecording& recording, PostProcessContext& context
   ) -> void;
+  static auto apply_lens_flare(
+    vir::Module& module, RenderContext& render_context, FrameRecording& recording, PostProcessContext& context
+  ) -> void;
+  static auto apply_lens_dirt(
+    vir::Module& module, RenderContext& render_context, FrameRecording& recording, PostProcessContext& context
+  ) -> void;
+  static auto bake_lens_dirt(vir::Module& module, RenderContext& render_context, vir::ValueID mask) -> vir::ValueID;
+  static auto bake_lens_starburst(
+    vir::Module& module, RenderContext& render_context, vir::ValueID starburst, u32 blade_count, f32 roundness
+  ) -> vir::ValueID;
   static auto bake_color_grading(
     vir::Module& module,
     RenderContext& render_context,
@@ -1470,6 +1518,11 @@ public:
     vir::ValueID dst
   ) -> vir::ValueID;
 
+  auto ensure_lens_dirt_mask(this RendererInstance& self) -> void;
+  auto update_lens_flare(
+    this RendererInstance& self, const LensFlareComponent& component, std::span<const LensFlareEmitter> emitters
+  ) -> void;
+
   auto update_vbgtao_info(this RendererInstance&, const RendererCVar& cvar) -> void;
 
   auto allocate_sssr_resources(this RendererInstance& self, glm::uvec2 render_size) -> void;
@@ -1516,6 +1569,10 @@ public:
   ) -> std::array<vir::ValueID, 4>;
 
   FrameProgramStats program_stats = {};
+
+  // the point of the rendered frame a point on the screen shows, which only a lens distortion moves
+  auto screen_to_frame_uv(this const RendererInstance& self, glm::vec2 uv) -> glm::vec2;
+  GPU::LensDistortion lens_distortion = {};
 
   // renders through this camera entity whatever the scene's own cameras say, the editor's viewport camera
   flecs::entity_t camera_override = 0;
@@ -1639,11 +1696,21 @@ private:
   GPU::TonemapType color_grading_baked_tonemap = GPU::TonemapType::None;
   bool color_grading_is_baked = false;
   bool color_grading_dirty = false;
+  GPU::LensFlareSettings lens_flare_settings = {};
+  std::vector<GPU::LensGhost> lens_ghosts = {};
+  // what the ghosts were traced and the starburst was baked for
+  LensGhostInputs lens_ghost_inputs = {};
+  LensStarburstInputs lens_starburst_inputs = {};
+  f32 lens_streak_length = 0.0f;
+  GPU::LensDirtSettings lens_dirt_settings = {};
 
   Texture sky_transmittance_lut = {};
   Texture sky_multiscatter_lut = {};
   Texture hilbert_noise_lut = {};
   Texture color_grading_lut = {};
+  // baked the first time a LensDirtComponent without a mask shows up
+  Texture lens_dirt_mask = {};
+  Texture lens_starburst = {};
   Texture sky_cubemap = {};
 
   BufferID transforms_world_buffer = BufferID::Invalid;
@@ -1670,6 +1737,7 @@ private:
   BufferID terrain_patch_visibility_mask_buffer = BufferID::Invalid;
   u32 terrain_patch_visibility_patch_count = 0;
   BufferID exposure_buffer = BufferID::Invalid;
+  BufferID lens_flare_sources_buffer = BufferID::Invalid;
   BufferID placeholder_buffer = BufferID::Invalid;
 
   BufferID particle_buffer = BufferID::Invalid;

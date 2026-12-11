@@ -17,6 +17,7 @@
 #include "DotNetHosts.hpp"
 #include "Physics/PhysicsInterfaces.hpp"
 #include "Render/Camera.hpp"
+#include "Render/RendererInstance.hpp"
 #include "Scene/Components.hpp"
 #include "Scene/Scene.hpp"
 
@@ -441,11 +442,14 @@ static auto physics_screen_ray(
     return OxStatus::NotFound;
   }
 
-  const auto screen_ray = Camera::get_screen_ray(
-    *camera,
-    glm::vec2(screen_position->x, screen_position->y),
-    glm::vec2(screen_size->x, screen_size->y)
-  );
+  const auto size = glm::vec2(screen_size->x, screen_size->y);
+  auto position = glm::vec2(screen_position->x, screen_position->y);
+  const auto* scene = scene_of(world);
+  if (const auto* renderer = scene ? scene->get_renderer_instance() : nullptr) {
+    position = renderer->screen_to_frame_uv(position / size) * size;
+  }
+
+  const auto screen_ray = Camera::get_screen_ray(*camera, position, size);
   const auto& origin = screen_ray.get_origin();
   const auto& direction = screen_ray.get_direction();
   if (is_finite(origin) && is_finite(direction)) {

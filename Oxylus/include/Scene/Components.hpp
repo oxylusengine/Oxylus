@@ -219,6 +219,11 @@ struct ContactShadowsComponent {
   f32 strength = 1.0f;
 };
 
+// every light flares on its own, this makes one flare more, less or not at all
+struct LensFlareSourceComponent {
+  f32 intensity = 1.0f;
+};
+
 struct ProbeVolumeComponent {
   glm::uvec3 probe_counts = {32, 32, 32};
   glm::vec3 probe_range = {64.0f, 64.0f, 64.0f};
@@ -386,6 +391,58 @@ struct ChromaticAberrationComponent {
 struct FilmGrainComponent {
   f32 amount = 0.6f;
   f32 scale = 0.7f;
+};
+
+enum class LensPreset : u32 {
+  Zoom28 = 0,
+  DoubleGauss50,
+  Wide22,
+  Telephoto250,
+};
+
+struct LensFlareComponent {
+  f32 intensity = 1.0f;
+  // ghosts and starbursts come from the sun and the lights that look brightest
+  LensPreset lens = LensPreset::Zoom28;
+  f32 f_number = 5.6f;
+  // fewer than 3 is a round aperture
+  u32 aperture_blades = 8;
+  f32 aperture_rotation = 10.0f;
+  f32 aperture_roundness = 0.25f;
+  // in nanometers, the color the lens coatings let through best
+  f32 coating_wavelength = 550.0f;
+  f32 dispersion = 1.0f;
+  f32 ghost_intensity = 1.0f;
+  f32 starburst_intensity = 1.0f;
+  // in half screen heights at f/5.6, a smaller aperture spreads it further
+  f32 starburst_size = 0.5f;
+  // besides the sun
+  u32 max_lights = 8;
+  // the rest comes from whatever is bright enough to bloom
+  f32 reflection_intensity = 0.1f;
+  f32 halo_intensity = 0.1f;
+  f32 halo_radius = 0.8f;
+  f32 streak_intensity = 0.0f;
+  f32 streak_length = 0.85f;
+  glm::vec3 streak_color = {0.35f, 0.55f, 1.0f};
+};
+
+struct LensDirtComponent {
+  // a procedural smudged lens without one
+  AssetHandle<Texture> mask = {};
+  f32 intensity = 1.0f;
+  glm::vec3 tint = {1.0f, 1.0f, 1.0f};
+};
+
+struct LensDistortionComponent {
+  // above 0 is barrel, below is pincushion
+  f32 amount = 0.2f;
+  // the same, but felt mostly near the corners
+  f32 edge_amount = 0.0f;
+  glm::vec2 axis = {1.0f, 1.0f};
+  glm::vec2 center = {0.5f, 0.5f};
+  // at 1 the frame is zoomed until its edges just leave the screen
+  f32 crop = 1.0f;
 };
 
 struct LetterboxComponent {

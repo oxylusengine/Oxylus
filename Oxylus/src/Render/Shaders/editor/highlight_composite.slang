@@ -3,6 +3,7 @@ import common;
 import visbuffer;
 import gpu;
 import scene;
+import passes.lens;
 
 struct CompositeParameters {
   Texture2D<f32> original_mask;
@@ -21,6 +22,7 @@ struct PushConstants {
   u32x2 mask_resolution;
   i32 outline_width;   // Dilate radius (mask pixels)
   i32 occluded_mode;   // 0 = Hide behind walls, 1 = Faded behind walls, 2 = Always visible
+  LensDistortion distortion;
 };
 
 #include <fullscreen.slang>
@@ -37,7 +39,9 @@ func fs_main(VertexOutput input, uniform ParameterBlock<CompositeParameters> par
   i32 r = max(1, config.outline_width);
   f32 max_mask = 0.0;
 
-  u32x2 mask_coords = min(u32x2(input.tex_coord * f32x2(config.mask_resolution)), config.mask_resolution - 1u);
+  let aspect = f32(config.resolution.x) / f32(config.resolution.y);
+  let mask_uv = lens_distort(config.distortion, input.tex_coord, aspect);
+  u32x2 mask_coords = min(u32x2(saturate(mask_uv) * f32x2(config.mask_resolution)), config.mask_resolution - 1u);
 
   // 1D Vertical Sweep (Completes the 2D separable dilation)
   for (i32 y = -r; y <= r; y++) {

@@ -79,6 +79,7 @@ CoreComponentsModule::CoreComponentsModule(flecs::world& world) {
   registry.bind_enum<VehicleComponent::DriveMode>("VehicleDriveMode");
   registry.bind_enum<VehicleComponent::CollisionMode>("VehicleCollisionMode");
   registry.bind_enum<GPU::TonemapType>("TonemapType");
+  registry.bind_enum<LensPreset>("LensPreset");
 
   {
     using C = TransformComponent;
@@ -161,6 +162,7 @@ CoreComponentsModule::CoreComponentsModule(flecs::world& world) {
   }
 
   registry.bind<&ContactShadowsComponent::strength>("ContactShadows");
+  registry.bind<&LensFlareSourceComponent::intensity>("LensFlareSource");
 
   {
     using C = ProbeVolumeComponent;
@@ -289,6 +291,39 @@ CoreComponentsModule::CoreComponentsModule(flecs::world& world) {
   {
     using C = FilmGrainComponent;
     registry.bind<&C::amount, &C::scale>();
+  }
+
+  {
+    using C = LensFlareComponent;
+    registry.bind<
+      &C::intensity,
+      &C::lens,
+      &C::f_number,
+      &C::aperture_blades,
+      &C::aperture_rotation,
+      &C::aperture_roundness,
+      &C::coating_wavelength,
+      &C::dispersion,
+      &C::ghost_intensity,
+      &C::starburst_intensity,
+      &C::starburst_size,
+      &C::max_lights,
+      &C::reflection_intensity,
+      &C::halo_intensity,
+      &C::halo_radius,
+      &C::streak_intensity,
+      &C::streak_length,
+      &C::streak_color>();
+  }
+
+  {
+    using C = LensDirtComponent;
+    registry.bind<&C::mask, &C::intensity, &C::tint>();
+  }
+
+  {
+    using C = LensDistortionComponent;
+    registry.bind<&C::amount, &C::edge_amount, &C::axis, &C::center, &C::crop>();
   }
 
   {
