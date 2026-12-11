@@ -106,11 +106,24 @@ static auto reference_hiz(std::span<const f32> source, glm::uvec2 source_size, g
 static auto reference_hiz_base(std::span<const f32> source, glm::uvec2 source_size, glm::uvec2 destination_size)
   -> std::vector<f32> {
   auto result = std::vector<f32>(usize(destination_size.x) * destination_size.y);
+  const auto first_pixel = [](u32 texel, u32 source_extent, u32 destination_extent) -> u32 {
+    return std::min(
+      ((2 * texel + 1) * source_extent - destination_extent) / (2 * destination_extent),
+      source_extent - 1
+    );
+  };
   for (u32 y = 0; y < destination_size.y; y++) {
-    const auto source_y = std::min((y + 1) * source_size.y / destination_size.y, source_size.y - 1);
+    const auto first_y = first_pixel(y, source_size.y, destination_size.y);
+    const auto second_y = std::min(first_y + 1, source_size.y - 1);
     for (u32 x = 0; x < destination_size.x; x++) {
-      const auto source_x = std::min((x + 1) * source_size.x / destination_size.x, source_size.x - 1);
-      result[usize(y) * destination_size.x + x] = source[usize(source_y) * source_size.x + source_x];
+      const auto first_x = first_pixel(x, source_size.x, destination_size.x);
+      const auto second_x = std::min(first_x + 1, source_size.x - 1);
+      result[usize(y) * destination_size.x + x] = std::min(
+        {source[usize(first_y) * source_size.x + first_x],
+         source[usize(first_y) * source_size.x + second_x],
+         source[usize(second_y) * source_size.x + first_x],
+         source[usize(second_y) * source_size.x + second_x]}
+      );
     }
   }
   return result;

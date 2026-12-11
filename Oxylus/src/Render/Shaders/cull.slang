@@ -85,8 +85,7 @@ public func test_frustum(in f32x4x4 mvp, in f32x3 aabb_center, in f32x3 aabb_ext
 
 public func test_occlusion(
     in ScreenAabb screen_aabb,
-    in Image2D<f32> hiz_image,
-    in Sampler hiz_sampler
+    in Image2D<f32> hiz_image
 ) -> bool {
     var width = 0u;
     var height = 0u;
@@ -107,19 +106,20 @@ public func test_occlusion(
     mip = min(mip + select(is_too_wide, 1u, 0u), hiz_levels - 1u);
 
     let mip_size = max(hiz_size >> mip, 1u);
-    let lo = f32x2(min(min_texel >> mip, mip_size - 1u));
-    let hi = f32x2(min(max_texel >> mip, mip_size - 1u));
-    // the sampler is a min reduction over texels with nonzero weight, so a tap on a texel corner covers 2x2 and one on
-    // a center covers that texel alone, the taps sit on the corners after lo and lo + 2 and are pulled back to the
-    // last texel's center when the range is shorter
-    let tap_0 = min(lo + 1.0, hi + 0.5) / f32x2(mip_size);
-    let tap_1 = min(lo + 3.0, hi + 0.5) / f32x2(mip_size);
-    let level = f32(mip);
-    let d_00 = hiz_image.SampleLevel(hiz_sampler, tap_0, level);
-    let d_10 = hiz_image.SampleLevel(hiz_sampler, f32x2(tap_1.x, tap_0.y), level);
-    let d_01 = hiz_image.SampleLevel(hiz_sampler, f32x2(tap_0.x, tap_1.y), level);
-    let d_11 = hiz_image.SampleLevel(hiz_sampler, tap_1, level);
-    let d = min(min(d_00, d_10), min(d_01, d_11));
+    let lo = min(min_texel >> mip, mip_size - 1u);
+    let hi = min(max_texel >> mip, mip_size - 1u);
+    // plain loads instead of a min reduction sampler, that needs samplerFilterMinmax which macos devices lack and
+    // without it the taps average the texels, gather can't pick a mip in core vulkan or metal
+    // reads the texels from lo to min(lo + 3, hi), the same ones 4 min reduced taps on the corners would cover
+    var d = hiz_image.Load(u32x3(lo, mip));
+    [ForceUnroll]
+    for (var y = 0u; y < 4u; y++) {
+        [ForceUnroll]
+        for (var x = 0u; x < 4u; x++) {
+            let texel = min(lo + u32x2(x, y), hi);
+            d = min(d, hiz_image.Load(u32x3(texel, mip)));
+        }
+    }
 
     constexpr static let EPSILON = 1e-7;
     return screen_aabb.max.z <= d - EPSILON;

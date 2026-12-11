@@ -13,7 +13,6 @@ import cull;
 [[vk::binding(3)]] RWStructuredBuffer<u32> visible_patches;
 [[vk::binding(4)]] RWStructuredBuffer<u32> patch_visibility_mask;
 [[vk::binding(5)]] RWStructuredBuffer<DrawIndirectCommand> draw_cmd;
-[[vk::binding(6)]] Sampler hiz_sampler;
 
 [[shader("compute")]]
 [[numthreads(CULLING_MESH_COUNT, 1, 1)]]
@@ -53,7 +52,7 @@ func cs_main(u32x3 thread_id : SV_DispatchThreadID, uniform CullCamera camera) -
 
         if (HAS_FLAG(CULL_FLAGS, CullFlag.LatePass) && visible) {
             if (let screen_aabb = project_aabb(camera.projection_view, camera.near_clip, aabb_center, aabb_extent)) {
-                visible = !test_occlusion(screen_aabb, hiz_image, hiz_sampler);
+                visible = !test_occlusion(screen_aabb, hiz_image);
             }
         }
 

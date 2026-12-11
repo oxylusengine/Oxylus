@@ -404,7 +404,6 @@ auto RendererInstance::cull_terrain(
       .bind_buffer(0, 3, context.visible_patches_buffer)
       .bind_buffer(0, 4, context.patch_visibility_mask_buffer)
       .bind_buffer(0, 5, context.draw_cmd_buffer)
-      .bind_sampler(0, 6, render_context.cached_sampler_handle(MinReductionSamplerClamped))
       .specialize_constant(0, std::to_underlying(context.cull_flags))
       .push_constants_from(prepared.terrain.cull_camera)
       .dispatch_invocations(prepared.terrain.patch_total, 1, 1)

@@ -96,7 +96,6 @@ auto RendererInstance::generate_hiz(vir::Module& module, RenderContext& render_c
       .specialize_constant(1, extent.width)
       .specialize_constant(2, extent.height)
       .bind_buffer(0, 0, counter)
-      .bind_sampler(0, 1, render_context.cached_sampler_handle(MinReductionSamplerClamped))
       .bind_image(0, 2, context.depth_attachment);
   for (auto mip = 0_u32; mip < 13; mip++) {
     module.bind_image(0, 3 + mip, module.mip(context.hiz_attachment, std::min(mip, level_count - 1)));
@@ -414,7 +413,6 @@ auto RendererInstance::cull_geometry(
         .bind_buffer(0, 7, values.meshlet_instance_visibility_mask)
         .bind_buffer(0, 8, cull_triangles_cmd_buffer)
         .bind_buffer(0, 9, values.materials)
-        .bind_sampler(0, 10, render_context.cached_sampler_handle(MinReductionSamplerClamped))
         .specialize_constant(0, std::to_underlying(cull_flags))
         .push_constants_from(cull_camera)
         .dispatch_indirect(context.cull_meshlets_cmd_buffer)

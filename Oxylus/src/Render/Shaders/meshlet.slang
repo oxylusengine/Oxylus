@@ -85,7 +85,6 @@ public func meshlet_task_list(
 
 public struct MeshletCullResources {
     public Image2D<f32> hiz_image;
-    public Sampler hiz_sampler;
     public StructuredBuffer<Mesh> meshes;
     public StructuredBuffer<MeshInstance> mesh_instances;
     public StructuredBuffer<MeshletInstance> meshlet_instances;
@@ -129,7 +128,7 @@ public func is_task_meshlet_visible(
 
     if ((HAS_FLAG(cull_flags, CullFlag.LatePass) || is_transparent) && visible && !skinned) {
         if (let screen_aabb = project_aabb(mvp, res.camera.near_clip, aabb_center, aabb_extent)) {
-            visible = !test_occlusion(screen_aabb, res.hiz_image, res.hiz_sampler);
+            visible = !test_occlusion(screen_aabb, res.hiz_image);
         }
     }
 

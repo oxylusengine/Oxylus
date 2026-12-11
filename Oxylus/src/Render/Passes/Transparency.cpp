@@ -232,7 +232,6 @@ auto RendererInstance::draw_transparency(
 
   if (shape.use_mesh_shaders) {
     pass.bind_image(0, 18, context.hiz_attachment)
-      .bind_sampler(0, 25, render_context.cached_sampler_handle(MinReductionSamplerClamped))
       .bind_buffer(0, 19, context.visibility_buffer)
       .push_constant_address(0, cull_camera)
       .specialize_constant(2, std::to_underlying(GPU::CullFlag::Transparent | GPU::CullFlag::TestFrustum))

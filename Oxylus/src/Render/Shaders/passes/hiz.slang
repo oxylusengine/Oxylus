@@ -8,7 +8,6 @@ import gpu;
 
 [[vk::binding(0)]] globallycoherent RWStructuredBuffer<u32> spd_global_atomic;
 
-[[vk::binding(1)]] Sampler sampler;
 [[vk::binding(2)]] Image2D<f32> src_image;
 
 typealias HiZMip = StorageImage2D<f32, ImageFormat::R32F>;
@@ -32,7 +31,6 @@ typealias HiZMip = StorageImage2D<f32, ImageFormat::R32F>;
 [[vk::constant_id(3)]] const u32 reduce_max = 0;
 [[vk::constant_id(4)]] const u32 copy_mip0 = 0;
 static let src_extent = u32x2(src_width, src_height);
-static let inv_src_extent = 1.0 / f32x2(src_extent);
 
 struct PushConstants {
     u32 mip_count;
@@ -100,9 +98,20 @@ func load(u32x2 texel) -> f32 {
         return src_image.Load(u32x3(texel, 0));
     }
 
-    // the sampler is a min reduction, so one tap at the texel's center reduces the 2x2 depth pixels around it
-    let uv = (f32x2(texel) + 0.5) * inv_src_extent;
-    return src_image.SampleLevel(sampler, uv, 0);
+    // loads the 2x2 depth pixels a min reduction sampler tap at the texel's center would cover, that sampler needs
+    // samplerFilterMinmax which macos devices lack, depth is never smaller than the hiz so the pixel before the
+    // center is ((2t + 1) * depth - hiz) / (2 * hiz)
+    var depth_width = 0u;
+    var depth_height = 0u;
+    src_image.GetDimensions(depth_width, depth_height);
+    let depth_extent = u32x2(depth_width, depth_height);
+    let first = min(((2u * texel + 1u) * depth_extent - src_extent) / (2u * src_extent), depth_extent - 1u);
+    let second = min(first + 1u, depth_extent - 1u);
+    let x = src_image.Load(u32x3(first.x, first.y, 0));
+    let y = src_image.Load(u32x3(second.x, first.y, 0));
+    let z = src_image.Load(u32x3(first.x, second.y, 0));
+    let w = src_image.Load(u32x3(second.x, second.y, 0));
+    return reduce(f32x4(x, y, z, w));
 }
 
 func load_2x2(u32x2 p) -> f32x4 {

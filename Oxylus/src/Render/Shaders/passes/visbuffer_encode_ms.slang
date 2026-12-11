@@ -19,7 +19,6 @@ import meshlet;
 [[vk::binding(6)]] RWStructuredBuffer<u32> meshlet_instance_visibility_mask;
 [[vk::binding(7)]] StructuredBuffer<Material> materials;
 [[vk::binding(8)]] StorageImage2D<u32, ImageFormat::R32UI> overdraw;
-[[vk::binding(9)]] Sampler hiz_sampler;
 
 [[vk::push_constant]] CullCamera camera;
 
@@ -71,7 +70,6 @@ func ts_main(
 
         MeshletCullResources cull_resources;
         cull_resources.hiz_image = hiz_image;
-        cull_resources.hiz_sampler = hiz_sampler;
         cull_resources.meshes = meshes;
         cull_resources.mesh_instances = mesh_instances;
         cull_resources.meshlet_instances = meshlet_instances;

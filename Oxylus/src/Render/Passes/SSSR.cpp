@@ -65,7 +65,6 @@ auto RendererInstance::generate_sssr_depth_hierarchy(
       .specialize_constant(3, 1_u32)
       .specialize_constant(4, 1_u32)
       .bind_buffer(0, 0, counter)
-      .bind_sampler(0, 1, render_context.cached_sampler_handle(NearestSamplerClamped))
       .bind_image(0, 2, depth);
   // hiz binds 13 mips, the ones past the hierarchy alias the last and are never written
   for (auto mip = 0_u32; mip < 13; mip++) {
