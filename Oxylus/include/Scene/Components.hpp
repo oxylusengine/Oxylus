@@ -418,8 +418,8 @@ struct LensFlareComponent {
   f32 starburst_size = 0.5f;
   // besides the sun
   u32 max_lights = 8;
-  // the rest comes from whatever is bright enough to bloom
-  f32 reflection_intensity = 0.1f;
+  // mirrors whatever is bright enough to bloom, so it also shows sky around a light that's hidden
+  f32 reflection_intensity = 0.0f;
   f32 halo_intensity = 0.1f;
   f32 halo_radius = 0.8f;
   f32 streak_intensity = 0.0f;
