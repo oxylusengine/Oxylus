@@ -4,17 +4,19 @@
 #include <cmath>
 #include <icons/IconsMaterialDesignIcons.h>
 #include <imgui.h>
+#include <misc/cpp/imgui_stdlib.h>
 
 #include "Core/App.hpp"
 #include "Core/Enum.hpp"
 #include "Core/Input.hpp"
 #include "Editor.hpp"
+#include "Render/RenderContext.hpp"
 #include "UI/UI.hpp"
 #include "UI/UIScale.hpp"
 
 namespace ox {
 EditorSettingsPanel::EditorSettingsPanel() : EditorPanelState("Editor Settings", ICON_MDI_COGS, false) {
-  this->window_default_size = {500, 300};
+  this->window_default_size = {500, 380};
   this->window_sizing_cond = ImGuiCond_Always;
   this->window_center_at_appear = true;
 }
@@ -88,6 +90,24 @@ auto EditorSettingsPanel::draw_general_tab(this EditorSettingsPanel& self) -> vo
     if (UI::property("Undo history size", &current_history_size))
       undo_redo_system->set_max_history_size(current_history_size);
     UI::end_properties();
+
+    ImGui::SeparatorText("External editor");
+
+    auto external_editor = editor.editor_cvar.cvar_external_editor.get();
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    if (ImGui::InputText("##external_editor", &external_editor)) {
+      editor.editor_cvar.cvar_external_editor.set(std::move(external_editor));
+    }
+
+    if (ImGui::IsItemDeactivatedAfterEdit()) {
+      editor.editor_cvar.save();
+    }
+
+    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+    ImGui::TextWrapped("Placeholders: {file}, {line}, {column}, {root}");
+    ImGui::TextWrapped("{root} is the project directory, empty uses the system default");
+    ImGui::TextWrapped("VS Code: code {root} --goto {file}:{line}:{column}");
+    ImGui::PopStyleColor();
   }
   ImGui::EndChild();
 }
@@ -181,7 +201,7 @@ auto EditorSettingsPanel::draw_keybinds_tab() -> void {
   ImGui::EndChild();
 }
 
-auto EditorSettingsPanel::on_render(this EditorSettingsPanel& self, vuk::ImageAttachment swapchain_attachment) -> void {
+auto EditorSettingsPanel::on_render(this EditorSettingsPanel& self, const SwapchainInfo& swapchain_info) -> void {
   constexpr ImGuiWindowFlags window_flags = ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoDocking |
                                             ImGuiWindowFlags_NoResize;
   if (self.on_begin(window_flags)) {

@@ -13,6 +13,7 @@
 
 #include "ModelCompiler.hpp"
 #include "OS/File.hpp"
+#include "OS/OS.hpp"
 #include "Parallel.hpp"
 #include "ShaderSession.hpp"
 #include "TextureCompiler.hpp"
@@ -36,13 +37,14 @@ struct ShaderTask {
 
 auto create_shader_session(slang::IGlobalSession* global_session, const ShaderSessionInfo& info)
   -> Slang::ComPtr<slang::ISession> {
+  const auto debug_level = static_cast<i32>(
+    info.debug_symbols ? SLANG_DEBUG_INFO_LEVEL_MAXIMAL : SLANG_DEBUG_INFO_LEVEL_NONE
+  );
   slang::CompilerOptionEntry entries[] = {
-#if 1
     {.name = slang::CompilerOptionName::DebugInformationFormat,
      .value = {.kind = slang::CompilerOptionValueKind::Int, .intValue0 = SLANG_DEBUG_INFO_FORMAT_C7}},
     {.name = slang::CompilerOptionName::DebugInformation,
-     .value = {.kind = slang::CompilerOptionValueKind::Int, .intValue0 = SLANG_DEBUG_INFO_LEVEL_MAXIMAL}},
-#endif
+     .value = {.kind = slang::CompilerOptionValueKind::Int, .intValue0 = debug_level}},
     {.name = slang::CompilerOptionName::Optimization,
      .value = {.kind = slang::CompilerOptionValueKind::Int, .intValue0 = info.optimization_level}},
     {.name = slang::CompilerOptionName::UseUpToDateBinaryModule,
@@ -133,6 +135,13 @@ auto Session::create(const SessionCreateInfo& info) -> option<Session> {
     const auto available = std::thread::hardware_concurrency();
     thread_count = available > 1 ? available - 1 : 1_u32;
   }
+
+  // a machine that won't say how much memory it has gets a budget that is small enough to be safe on any cook machine
+  constexpr auto fallback_budget = 4_u64 << 30;
+  const auto physical_memory = os::mem_physical_total();
+  self->memory_budget = info.memory_budget != 0 ? info.memory_budget
+                        : physical_memory != 0  ? physical_memory / 2
+                                                : fallback_budget;
 
   self->job_manager.set_thread_count(thread_count);
   if (!self->job_manager.init().has_value()) {

@@ -1,3 +1,4 @@
+#include <SDL3/SDL_hints.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
@@ -15,6 +16,10 @@ protected:
     static char* test_argv[] = {arg0, nullptr};
     int argc = 1;
     char** argv = test_argv;
+
+    // SDL drops gamepad input while none of the app's windows has focus, which a test window running beside others or
+    // behind the developer's own often doesn't. The virtual keyboard and mouse push their events and aren't affected
+    SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
 
     app = std::make_unique<ox::App>(argc, argv);
     app->with_name("InputManagerTestApp")
@@ -178,6 +183,53 @@ TEST_F(InputManagerTest, KeyboardTestHeld) {
   EXPECT_TRUE(held_callback);
   EXPECT_TRUE(held_mod);
   EXPECT_TRUE(held_callback_mod);
+}
+
+TEST_F(InputManagerTest, PersistentContextKeepsActiveContext) {
+  bool tool_callback = false;
+  bool game_callback = false;
+
+  app->step();
+
+  auto& input = app->mod<ox::Input>();
+  input.set_context_persistent("tool", true);
+  std::ignore = input.bind_action(
+    ox::ActionBinding{
+      .action_id = "tool_action",
+      .primary_inputs = {ox::InputCode(ox::ScanCode::B)},
+      .context = "tool",
+      .on_pressed_callback = [&tool_callback](const ox::ActionContext&) { tool_callback = true; }
+    }
+  );
+  std::ignore = input.bind_action(
+    ox::ActionBinding{
+      .action_id = "game_action",
+      .primary_inputs = {ox::InputCode(ox::ScanCode::A)},
+      .on_pressed_callback = [&game_callback](const ox::ActionContext&) { game_callback = true; }
+    }
+  );
+  std::ignore = input.bind_action(
+    ox::ActionBinding{
+      .action_id = "menu_action",
+      .primary_inputs = {ox::InputCode(ox::ScanCode::A)},
+      .context = "menu",
+    }
+  );
+
+  v_keyboard->press(ox::ScanCode::A);
+  v_keyboard->press(ox::ScanCode::B);
+
+  app->get_window().update(app->get_timestep());
+
+  EXPECT_EQ(input.get_active_context(), "default");
+  EXPECT_TRUE(input.get_action_pressed("game_action"));
+  EXPECT_TRUE(input.get_action_pressed("tool_action"));
+  EXPECT_FALSE(input.get_action_pressed("menu_action"));
+  EXPECT_TRUE(game_callback);
+  EXPECT_TRUE(tool_callback);
+
+  input.set_context_persistent("tool", false);
+  EXPECT_FALSE(input.get_action_pressed("tool_action"));
 }
 
 TEST_F(InputManagerTest, MouseTestPressed) {

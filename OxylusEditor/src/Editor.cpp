@@ -1,11 +1,14 @@
 #include "Editor.hpp"
 
 #include <ImGuizmo.h>
+#include <algorithm>
 #include <filesystem>
 #include <icons/IconsMaterialDesignIcons.h>
+#include <imgui.h>
 #include <imgui_internal.h>
 #include <implot.h>
-#include <vuk/vsl/Core.hpp>
+#include <vir/Program.hpp>
+#include <vir/RenderGraph.hpp>
 
 #include "Asset/AssetImporter.hpp"
 #include "Asset/AssetMeta.hpp"
@@ -14,6 +17,7 @@
 #include "Core/Input.hpp"
 #include "Core/JobManager.hpp"
 #include "Core/VFS.hpp"
+#include "Panels/AboutPanel.hpp"
 #include "Panels/ActivityLogPanel.hpp"
 #include "Panels/AnimationEditorPanel.hpp"
 #include "Panels/AssetManagerPanel.hpp"
@@ -21,17 +25,23 @@
 #include "Panels/ContentPanel.hpp"
 #include "Panels/EditorSettingsPanel.hpp"
 #include "Panels/InspectorPanel.hpp"
+#include "Panels/JobsPanel.hpp"
 #include "Panels/LoadingPanel.hpp"
 #include "Panels/ParticleEditorPanel.hpp"
 #include "Panels/ProjectPanel.hpp"
 #include "Panels/SceneHierarchyPanel.hpp"
 #include "Panels/TextEditorPanel.hpp"
+#include "Render/RenderContext.hpp"
 #include "Render/Window.hpp"
 #include "UI/ImGuiRenderer.hpp"
+#include "UI/RmlUI.hpp"
 #include "UI/UI.hpp"
 #include "Utils/Command.hpp"
 
 namespace ox {
+Editor::Editor() = default;
+Editor::~Editor() = default;
+
 auto Editor::init(this Editor& self) -> std::expected<void, std::string> {
   ZoneScoped;
 
@@ -50,7 +60,8 @@ auto Editor::init(this Editor& self) -> std::expected<void, std::string> {
   self.editor_theme.init();
 
   auto& input = App::mod<Input>();
-  input.set_context("editor");
+  // the editor's shortcuts sit beside the game's actions rather than replacing their context
+  input.set_context_persistent("editor", true);
   std::ignore = input.bind_action(
     ActionBinding{
       .action_id = "new_scene",
@@ -123,7 +134,9 @@ auto Editor::init(this Editor& self) -> std::expected<void, std::string> {
   self.editor_panel_registry.add<CinematicEditorPanel>();
   auto activity_log_panel = self.editor_panel_registry.add<ActivityLogPanel>();
   activity_log_panel->set_system(&self.notification_system);
+  self.editor_panel_registry.add<JobsPanel>();
   self.editor_panel_registry.add<TextEditorPanel>();
+  self.editor_panel_registry.add<AboutPanel>();
 
   self.main_viewport_panel.init();
 
@@ -191,6 +204,11 @@ auto Editor::deinit(this Editor& self) -> std::expected<void, std::string> {
   self.editor_context.reset();
   self.scene_manager.reset();
 
+  self.rml_live_reload.close();
+#ifdef OX_DOTNET
+  self.csharp_scripts.close();
+#endif
+
   Log::remove_callback("editor_notifications");
 
   ImPlot::DestroyContext();
@@ -206,9 +224,16 @@ auto Editor::update(this Editor& self, const Timestep& timestep) -> void {
   // the panels below read the notification containers, and workers only ever queue into them
   self.notification_system.drain_pending();
 
+#ifdef OX_DOTNET
+  const auto is_scripts_loading = self.csharp_scripts.is_loading();
+#else
+  const auto is_scripts_loading = false;
+#endif
+
   // A scene names its assets by UUID, and those only exist once the scan has registered them, so
-  // opening it waits for the import rather than landing on entities with missing meshes.
-  if (self.pending_start_scene.has_value() && !asset_scan_active()) {
+  // opening it waits for the import rather than landing on entities with missing meshes. Its C#
+  // components only exist once the scripts load, and a save would write the scene without them.
+  if (self.pending_start_scene.has_value() && !asset_scan_active() && !is_scripts_loading) {
     const auto scene_path = self.pending_start_scene.value();
     self.pending_start_scene = nullopt;
     if (!self.open_scene(scene_path)) {
@@ -216,19 +241,33 @@ auto Editor::update(this Editor& self, const Timestep& timestep) -> void {
     }
   }
 
-  self.thumbnail_manager.update();
-
   self.editor_panel_registry.update_all();
+
+  // before the scenes tick, which lays the reloaded documents out this frame
+  self.rml_live_reload.update();
 
   auto& shp = self.editor_panel_registry.get<SceneHierarchyPanel>();
   self.main_viewport_panel.update(timestep, &shp);
+
+#ifdef OX_DOTNET
+  self.csharp_scripts.update(self.main_viewport_panel.is_any_scene_playing());
+#endif
 
   auto& render_context = App::get_rendercontext();
   auto& imgui_renderer = App::mod<ImGuiRenderer>();
   auto& window = App::get_window();
 
-  auto swapchain_attachment = render_context.new_frame();
-  swapchain_attachment = vuk::clear_image(std::move(swapchain_attachment), vuk::Black<f32>);
+  const auto frame = render_context.new_frame();
+  if (!frame) {
+    // a minimized window has no swapchain to draw into
+    if (frame.error() == VK_NOT_READY) {
+      return;
+    }
+
+    OX_LOG_FATAL("failed to start frame ({})", std::to_underlying(frame.error()));
+  }
+
+  self.thumbnail_manager.update();
 
   imgui_renderer.keyboard_input_enabled = !self.main_viewport_panel.is_any_scene_playing();
 
@@ -237,39 +276,70 @@ auto Editor::update(this Editor& self, const Timestep& timestep) -> void {
   ImGuizmo::SetImGuiContext(ImGui::GetCurrentContext());
   ImGuizmo::BeginFrame();
 
-  const auto sc_info = vuk::ImageAttachment{
-    .image_type = swapchain_attachment->image_type,
-    .extent = swapchain_attachment->extent,
-    .format = swapchain_attachment->format,
-    .sample_count = swapchain_attachment->sample_count,
-    .base_level = swapchain_attachment->base_level,
-    .level_count = swapchain_attachment->level_count,
-    .base_layer = swapchain_attachment->base_layer,
-    .layer_count = swapchain_attachment->layer_count,
-  };
+  // panels render their scenes as they draw, each one ahead of this frame's UI on the same queue
+  self.render(*frame);
 
-  self.render(sc_info);
+  auto* scene = self.get_selected_scene();
+  imgui_renderer.end_frame(scene ? &scene->renderer_cvar.system : nullptr);
 
-  swapchain_attachment = imgui_renderer.end_frame(render_context, std::move(swapchain_attachment));
+  // the UI over the swapchain image, recorded again only when the swapchain is replaced
+  if (!self.frame_program || self.frame_program_generation != frame->generation) {
+    self.frame_program.reset();
 
-  render_context.end_frame(swapchain_attachment);
+    auto module = vir::Module{};
+    auto image = render_context.acquire_next_image(module);
+    image = module.clear(image, vir::ClearValue::rgba_f32(0.0f, 0.0f, 0.0f, 1.0f));
+    image = imgui_renderer.record(module, image, self.imgui_variables);
+    module.present(image);
+
+    auto compiled = render_context.compile(std::move(module));
+    if (!compiled) {
+      OX_LOG_ERROR("failed to compile the editor frame ({})", std::to_underlying(compiled.error()));
+      return;
+    }
+
+    self.frame_program = std::make_unique<vir::Program>(std::move(*compiled));
+    self.frame_program_generation = frame->generation;
+  }
+
+  imgui_renderer.bind(*self.frame_program, self.imgui_variables);
+  const auto ticket = render_context.execute(*self.frame_program);
+  if (!ticket) {
+    if (ticket.error() == VK_ERROR_OUT_OF_DATE_KHR) {
+      self.frame_program.reset();
+      render_context.handle_resize();
+      return;
+    }
+
+    OX_LOG_ERROR("failed to present the editor frame ({})", std::to_underlying(ticket.error()));
+    return;
+  }
+
+  // anything released this frame waits for everything the frame submitted
+  render_context.seal_retirements(*ticket);
 }
 
-auto Editor::render(this Editor& self, const vuk::ImageAttachment& swapchain_attachment) -> void {
+auto Editor::render(this Editor& self, const SwapchainInfo& swapchain_info) -> void {
   ZoneScoped;
 
   auto& job_man = App::get_job_manager();
 
-  auto status = job_man.get_tracker().get_status();
-  for (const auto& [name, is_working] : status) {
-    if (name == "Completion callback")
-      continue;
-
-    Notification notification(name, !is_working, Notification::Type::Loading);
-    self.notification_system.add(std::move(notification));
+  // only transitions are sent, a spinner per frame would also bump the activity log's repeat count
+  job_man.get_tracker().active_names(self.active_job_names);
+  std::erase(self.active_job_names, "Completion callback");
+  for (const auto& name : self.active_job_names) {
+    if (std::ranges::find(self.loading_job_names, name) == self.loading_job_names.end()) {
+      self.notification_system.add(Notification(name, false, Notification::Type::Loading));
+    }
   }
 
-  job_man.get_tracker().cleanup_old();
+  for (const auto& name : self.loading_job_names) {
+    if (std::ranges::find(self.active_job_names, name) == self.active_job_names.end()) {
+      self.notification_system.add(Notification(name, true, Notification::Type::Loading));
+    }
+  }
+
+  std::swap(self.loading_job_names, self.active_job_names);
   self.notification_system.draw();
 
   if (self.editor_cvar.cvar_show_style_editor.get())
@@ -303,10 +373,10 @@ auto Editor::render(this Editor& self, const vuk::ImageAttachment& swapchain_att
       ImGui::DockSpace(self.dockspace_id, ImVec2(0.0f, 0.0f), dockspace_flags);
     }
 
-    self.main_viewport_panel.on_render(swapchain_attachment);
+    self.main_viewport_panel.on_render(swapchain_info);
 
     if (!self.main_viewport_panel.is_fullscreen()) {
-      self.editor_panel_registry.render_all(swapchain_attachment);
+      self.editor_panel_registry.render_all(swapchain_info);
     }
 
     self.draw_menubar();
@@ -425,14 +495,14 @@ auto Editor::sync_terrain_edits_asset(Scene& scene, const std::filesystem::path&
     auto edits_path = scene_path;
     edits_path.replace_extension(".oxterrain");
 
-    c.terrain_edits = asset_man.create_asset(AssetType::Terrain, edits_path);
-    // Takes the scene's one ref and loads the (still empty) payload the readback fills in.
-    scene.set_terrain_edits_ref(c.terrain_edits);
+    // loads the still empty payload the readback fills in, and the component holds its reference
+    c.terrain_edits = AssetHandle<TerrainEdits>::acquire(asset_man.create_asset(AssetType::Terrain, edits_path));
+    scene.terrain_edits_ref = c.terrain_edits.uuid();
   }
 
   scene.sync_terrain_edits();
 
-  auto asset = asset_man.get_asset(c.terrain_edits);
+  auto asset = asset_man.get_asset(c.terrain_edits.uuid());
 
   return asset ? App::get_vfs().to_physical(asset->path) : std::filesystem::path{};
 }
@@ -454,6 +524,9 @@ auto Editor::submit_scene_save(EditorScene* scene, std::filesystem::path path) -
     job_man.push_job_name("Saving scene");
     job_man.submit(Job::create([scene, scene_path, edits_path, edits_uuid] {
       scene->get_scene()->save_to_file(scene_path);
+      // a scene saved for the first time gets its sidecar, and so its UUID, now rather than on the next scan. A warm
+      // one is already registered and this only reads its sidecar
+      import_asset(App::mod<AssetManager>(), scene_path);
       if (edits_uuid) {
         export_asset(App::mod<AssetManager>(), edits_uuid, edits_path);
       }
@@ -581,13 +654,15 @@ auto Editor::cook_assets_into(this Editor& self, const std::filesystem::path& fo
 
   auto& job_man = App::get_job_manager();
   job_man.push_job_name("Cooking assets");
-  job_man.submit(Job::create([&self, assets_dir = std::move(assets_dir), output_dir = std::move(output_dir)]() {
-    if (!cook_project_assets(assets_dir, output_dir)) {
-      OX_LOG_ERROR("Cooking assets into {} failed, see the errors above.", output_dir);
-    }
+  job_man.submit(
+    Job::create([&self, source_directory = std::move(assets_dir), output_directory = std::move(output_dir)]() -> void {
+      if (!cook_project_assets(source_directory, output_directory)) {
+        OX_LOG_ERROR("Cooking assets into {} failed, see the errors above.", output_directory);
+      }
 
-    self.cooking_assets.store(false, std::memory_order_release);
-  }));
+      self.cooking_assets.store(false, std::memory_order_release);
+    })
+  );
   job_man.pop_job_name();
 }
 
@@ -622,12 +697,48 @@ void Editor::draw_menubar(this Editor& self) {
       }
       ImGui::EndMenu();
     }
+#ifdef OX_DOTNET
+    if (self.csharp_scripts.is_open() && ImGui::BeginMenu("Scripts")) {
+      ImGui::BeginDisabled(!self.csharp_scripts.can_attach_debugger());
+      if (ImGui::MenuItem("Attach Debugger...")) {
+        self.csharp_scripts.attach_debugger();
+      }
+      ImGui::EndDisabled();
+
+      auto is_waiting_on_play = self.editor_cvar.cvar_wait_for_debugger.as_bool();
+      if (ImGui::MenuItem("Wait for Debugger on Play", nullptr, &is_waiting_on_play)) {
+        self.editor_cvar.cvar_wait_for_debugger.set(is_waiting_on_play);
+        self.editor_cvar.save();
+      }
+
+      ImGui::Separator();
+      ImGui::TextDisabled(self.csharp_scripts.is_debugger_attached() ? "Debugger attached" : "No debugger attached");
+      ImGui::EndMenu();
+    }
+#endif
     if (ImGui::BeginMenu("Window")) {
       ImGui::MenuItem("Inspector", nullptr, &self.editor_panel_registry.get<InspectorPanel>().visible);
       ImGui::MenuItem("Scene hierarchy", nullptr, &self.editor_panel_registry.get<SceneHierarchyPanel>().visible);
       ImGui::MenuItem("Text Editor", nullptr, &self.editor_panel_registry.get<TextEditorPanel>().visible);
       ImGui::MenuItem("Particle Editor", nullptr, &self.editor_panel_registry.get<ParticleEditorPanel>().visible);
       ImGui::MenuItem("Cinematic Editor", nullptr, &self.editor_panel_registry.get<CinematicEditorPanel>().visible);
+      if (App::has_mod<RmlUI>()) {
+        auto& rml_ui = App::mod<RmlUI>();
+        auto* scene = self.get_selected_scene();
+        auto* rml_context = scene ? scene->get_rml_context() : nullptr;
+        auto is_debugger_visible = rml_ui.is_debugger_visible(rml_context);
+        ImGui::BeginDisabled(!rml_context);
+        if (ImGui::MenuItem("UI Debugger", "F8", &is_debugger_visible)) {
+          if (is_debugger_visible) {
+            rml_ui.show_debugger(rml_context);
+          } else {
+            rml_ui.hide_debugger();
+          }
+        }
+
+        ImGui::EndDisabled();
+      }
+
       if (ImGui::BeginMenu("Layout")) {
         if (ImGui::MenuItem("Classic")) {
           self.set_docking_layout(EditorLayout::Classic);
@@ -676,8 +787,8 @@ void Editor::draw_menubar(this Editor& self) {
     }
     if (ImGui::BeginMenu("Help")) {
       if (ImGui::MenuItem("About")) {
+        self.editor_panel_registry.get<AboutPanel>().visible = true;
       }
-      UI::tooltip_hover("WIP");
       ImGui::EndMenu();
     }
     ImGui::SameLine();
@@ -689,9 +800,10 @@ void Editor::draw_menubar(this Editor& self) {
         ImVec2(ImGui::GetMainViewport()->Size.x - UI::scale(10.0f) - ImGui::CalcTextSize(project_name.c_str()).x, 0)
       );
       ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.2f, 0.2f, 0.2f, 0.7f));
+      ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.2f, 0.2f, 0.2f, 0.7f));
       ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.2f, 0.2f, 0.2f, 0.7f));
       ImGui::Button(project_name.c_str());
-      ImGui::PopStyleColor(2);
+      ImGui::PopStyleColor(3);
     }
 
     ImGui::EndMenuBar();
@@ -768,6 +880,37 @@ void Editor::draw_bottom_toolbar(this Editor& self, float height) {
 
     if (was_activity_log_visible)
       ImGui::PopStyleColor();
+
+    ImGui::SameLine();
+
+    auto& jobs_panel = self.editor_panel_registry.get<JobsPanel>();
+    const bool was_jobs_visible = jobs_panel.visible;
+    const auto stall_threshold = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+      std::chrono::duration<f32>(jobs_panel.stall_seconds)
+    );
+    const auto stalled_jobs = App::get_job_manager().get_tracker().count_stalled(stall_threshold);
+    const auto jobs_text = stalled_jobs > 0 ? fmt::format("{} {} stalled", ICON_MDI_ALERT, stalled_jobs)
+                                            : fmt::format("{} Jobs", ICON_MDI_COGS);
+
+    if (stalled_jobs > 0)
+      ImGui::PushStyleColor(ImGuiCol_Text, Gruvbox::bright_yellow.Value);
+    else if (was_jobs_visible)
+      ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
+
+    if (
+      UI::toggle_button(jobs_text.c_str(), jobs_panel.visible, {}, 1.0f, 1.0f, ImGuiButtonFlags_None, ImGuiCol_Header)
+    ) {
+      jobs_panel.visible = !jobs_panel.visible;
+    }
+    if (ImGui::IsItemHovered())
+      ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+
+    if (stalled_jobs > 0 || was_jobs_visible)
+      ImGui::PopStyleColor();
+
+    if (stalled_jobs > 0)
+      UI::tooltip_hover("Jobs have been running longer than the stall threshold. Click to open the Jobs panel");
+
     ImGui::SameLine();
     ImGui::SeparatorEx(ImGuiSeparatorFlags_Vertical);
     ImGui::SameLine();

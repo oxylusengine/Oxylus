@@ -1,0 +1,196 @@
+<rml>
+<head>
+	<title>RmlUi showcase</title>
+	<link type="text/rcss" href="showcase.rcss"/>
+</head>
+<body data-model="showcase">
+	<div id="panel">
+		<h1>RmlUi in Oxylus</h1>
+		<p class="hint">F8 toggles the RmlUi debugger. Arrow keys, Tab, a gamepad's d-pad, left stick, A and B all move around this page. Edit this file in the editor and it reloads.</p>
+
+		<tabset id="tabs">
+			<tab autofocus>Styling</tab>
+			<panel>
+				<h2>Gradients</h2>
+				<div class="tiles">
+					<div class="figure"><div class="tile linear"></div><p class="caption">linear</p></div>
+					<div class="figure"><div class="tile radial"></div><p class="caption">radial</p></div>
+					<div class="figure"><div class="tile conic"></div><p class="caption">conic</p></div>
+					<div class="figure"><div class="tile repeating"></div><p class="caption">repeating</p></div>
+				</div>
+
+				<h2>Box shadows</h2>
+				<div class="tiles">
+					<div class="figure"><div class="tile shadow-solid"></div><p class="caption">blurred</p></div>
+					<div class="figure"><div class="tile shadow-glass"></div><p class="caption">translucent spread</p></div>
+					<div class="figure"><div class="tile shadow-inset"></div><p class="caption">inset</p></div>
+					<div class="figure"><div class="tile shadow-many"></div><p class="caption">two shadows</p></div>
+				</div>
+
+				<h2>Filters</h2>
+				<div class="tiles">
+					<div class="figure"><div class="tile colorful"></div><p class="caption">none</p></div>
+					<div class="figure"><div class="tile colorful grayscale"></div><p class="caption">grayscale</p></div>
+					<div class="figure"><div class="tile colorful sepia"></div><p class="caption">sepia</p></div>
+					<div class="figure"><div class="tile colorful hue"></div><p class="caption">hue-rotate</p></div>
+					<div class="figure"><div class="tile colorful invert"></div><p class="caption">invert</p></div>
+					<div class="figure"><div class="tile colorful blur"></div><p class="caption">blur</p></div>
+					<div class="figure"><div class="tile colorful drop"></div><p class="caption">drop-shadow</p></div>
+					<div class="figure"><div class="tile colorful faded"></div><p class="caption">opacity</p></div>
+					<div class="figure"><div class="tile colorful bright"></div><p class="caption">brightness contrast saturate</p></div>
+				</div>
+
+				<h2>Backdrop filter</h2>
+				<div class="backdrop-stage">
+					<div class="frosted">frosted glass, the stripes behind it are blurred</div>
+				</div>
+
+				<h2>Masks and clipping</h2>
+				<div class="tiles">
+					<div class="figure"><div class="tile masked"></div><p class="caption">mask-image</p></div>
+					<div class="figure"><div class="tile clipped"><div></div></div><p class="caption">rounded clip of a rotated child</p></div>
+				</div>
+
+				<h2>Transforms and motion</h2>
+				<div class="tiles">
+					<div class="figure"><div class="tile perspective"></div><p class="caption">3D perspective</p></div>
+					<div class="figure"><div class="tile grow"></div><p class="caption">hover me, transition</p></div>
+					<div class="figure"><div class="tile spin"></div><p class="caption">keyframes</p></div>
+					<div class="figure"><div class="tile pulse"></div><p class="caption">alternate</p></div>
+				</div>
+
+				<h2>Images</h2>
+				<div class="tiles">
+					<div class="figure"><img class="checker" src="checker.png"/><p class="caption">img element</p></div>
+					<div class="figure"><div class="tile checker-image"></div><p class="caption">image decorator</p></div>
+				</div>
+
+				<h2>Text</h2>
+				<p>Regular, <span style="font-weight: bold;">bold</span>, <span class="mono">monospace</span>, and a long line that wraps once it reaches the edge of the panel so the layout of running text can be checked too.</p>
+				<p class="text-shadow">shadow</p>
+				<p class="text-glow">glow</p>
+				<p class="text-outline">outline</p>
+				<p class="text-blur">blur</p>
+
+				<h2>Cursors</h2>
+				<div class="cursors">
+					<div style="cursor: pointer;">pointer</div>
+					<div style="cursor: text;">text</div>
+					<div style="cursor: move;">move</div>
+					<div style="cursor: cross;">cross</div>
+					<div style="cursor: resize;">resize</div>
+					<div style="cursor: size-ew;">size-ew</div>
+					<div style="cursor: size-ns;">size-ns</div>
+					<div style="cursor: unavailable;">unavailable</div>
+				</div>
+				<p class="hint">Middle-click inside a scrolling panel to autoscroll, the cursor follows the direction.</p>
+			</panel>
+
+			<tab>Forms</tab>
+			<panel>
+				<p class="hint">Every control is bound to the C# data model, what you change shows up on the right of it.</p>
+				<label class="row"><span class="label">Name</span><input id="name" type="text" data-value="name"/><span class="echo">{{name}}</span></label>
+				<label class="row"><span class="label">Password</span><input type="password" data-value="password"/><span class="echo">{{password_length}} characters</span></label>
+				<label class="row"><span class="label">Volume</span><input type="range" min="0" max="100" step="1" data-value="volume"/><span class="echo">{{volume}}</span></label>
+				<label class="row"><span class="label">Progress</span><progress data-attr-value="volume / 100"/></label>
+				<label class="row"><span class="label">Sound on</span><input type="checkbox" data-checked="sound"/><span class="echo">{{sound ? 'on' : 'off'}}</span></label>
+				<div class="row">
+					<span class="label">Difficulty</span>
+					<label><input type="radio" name="difficulty" value="easy" data-checked="difficulty"/>easy </label>
+					<label><input type="radio" name="difficulty" value="normal" data-checked="difficulty"/>normal </label>
+					<label><input type="radio" name="difficulty" value="hard" data-checked="difficulty"/>hard</label>
+					<span class="echo">{{difficulty}}</span>
+				</div>
+				<label class="row"><span class="label">Region</span>
+					<select data-value="region">
+						<option value="europe">Europe</option>
+						<option value="americas">Americas</option>
+						<option value="asia">Asia</option>
+						<option value="oceania">Oceania</option>
+					</select><span class="echo">{{region}}</span>
+				</label>
+				<label class="row"><span class="label">Notes</span><textarea data-value="notes"></textarea></label>
+				<p>{{notes_length}} characters of notes</p>
+				<button data-event-click="reset_form()">Reset form</button>
+			</panel>
+
+			<tab>Data</tab>
+			<panel>
+				<h2>A list of records</h2>
+				<p>{{inventory.size}} items, <span data-if="inventory.size == 0">the bag is empty</span><span data-if="inventory.size > 0">red ones are running low</span></p>
+				<div class="row-item" data-for="item, i : inventory" data-class-low="item.count < 3">
+					{{i + 1}}. {{item.name}} x{{item.count}}
+					<button data-event-click="use_item(i)">use</button>
+					<button data-event-click="add_one(i)">+1</button>
+				</div>
+				<button data-event-click="add_item()">Add an item</button>
+				<button data-event-click="clear_items()">Clear</button>
+
+				<h2>A list of values</h2>
+				<p><span data-for="tag : tags">#{{tag}} </span></p>
+				<button data-event-click="shuffle_tags()">Shuffle</button>
+
+				<h2>Data events with arguments</h2>
+				<button data-event-click="say('hello', 3)">say('hello', 3)</button>
+				<button data-event-click="say('bye', 1)">say('bye', 1)</button>
+				<p>{{said}}</p>
+			</panel>
+
+			<tab>Elements</tab>
+			<panel>
+				<h2>Built from C#</h2>
+				<p class="hint">Chips are created with AppendChild. Clicking one removes it from inside its own click event.</p>
+				<div id="chips" class="chips"></div>
+				<button id="add-chip">Append a chip</button>
+				<button id="count-chips">QueryAll the chips</button>
+				<button id="focus-name">Focus the name field</button>
+				<button id="toggle-class">Toggle a class</button>
+				<button id="read-property">Read properties</button>
+				<p id="target" class="mono">the element calls report here</p>
+
+				<h2>Event data</h2>
+				<p class="hint">Click into the box, then press keys with modifiers, click mouse buttons and scroll over it.</p>
+				<div id="inspector" class="mono">waiting for input</div>
+
+				<h2>Stopping propagation</h2>
+				<label class="row"><input type="checkbox" data-checked="stop_inner"/>stop the click at the inner box</label>
+				<div id="outer">outer, clicked {{outer_clicks}} times
+					<div id="inner">inner, clicked {{inner_clicks}} times</div>
+				</div>
+
+				<h2>Event log</h2>
+				<div class="log mono"><p data-for="line : log">{{line}}</p></div>
+			</panel>
+
+			<tab>Input</tab>
+			<panel>
+				<h2>What the game sees</h2>
+				<p class="hint">The UI keeps what it uses. Clicks on this panel, typing in a text field and a gamepad driving a menu never reach the game, the space outside the panel does.</p>
+				<p class="mono">keys: {{game_keys}}</p>
+				<p class="mono">mouse: {{game_mouse}}</p>
+				<p class="mono">gamepad: {{game_pad}}</p>
+				<p class="mono">clicks that reached the game: {{game_clicks}}</p>
+
+				<h2>Locked mouse</h2>
+				<p class="hint">While the game holds the mouse nothing in the UI hovers or clicks. Escape gives it back.</p>
+				<button id="lock-mouse">Lock the mouse</button>
+				<p>{{lock_state}}</p>
+
+				<h2>Scrolling</h2>
+				<p class="hint">Mouse wheel, shift and the wheel or a tilting wheel for sideways, and a gamepad's right stick once something in here has focus.</p>
+				<div class="scroller">
+					<div class="wide">
+						<button>focus me, then use the right stick</button>
+						<p data-for="line : scroll_lines">{{line}}</p>
+					</div>
+				</div>
+			</panel>
+		</tabset>
+	</div>
+
+	<div class="see-through">
+		<h3>pointer-events: none</h3>
+		<p>Clicks go straight through this box to the game, watch the click counter on the Input tab.</p>
+	</div>
+</body>
+</rml>

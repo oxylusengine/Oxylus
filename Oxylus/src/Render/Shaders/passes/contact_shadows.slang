@@ -1,79 +1,142 @@
 import common;
 import gpu;
-import scene;
+import contact_shadow;
 
-import raymarch;
+[[vk::binding(0)]] Texture2D<f32> scene_depth;
+[[vk::binding(1)]] RWTexture2D<f32, 1, ImageFormat.R8> visibility;
 
-struct ShaderParameters {
-  Texture2D<f32> src_depth;
-  RWTexture2D<f32x2, 1, ImageFormat::RG8> dst_image;
-  ConstantBuffer<Camera> camera;
-  Sampler sampler_nearest_clamp;
-  Sampler sampler_linear_clamp;
+// neighboring receivers march along nearly parallel lines toward the projected sun
+// cache their common strip of depth, sheared in the minor axis to follow those lines
+static const int TILE = 8;
+static const int STRIP_WIDTH = 2 * TILE;
+static const int MARGIN = TILE / 2;
+static const f32 TILE_CENTER = (TILE - 1) * 0.5;
+groupshared f32 strip[(TILE + CONTACT_SHADOW_MAX_STEPS) * STRIP_WIDTH];
+groupshared u32 trace_steps;
+groupshared u32 nonplanar;
+groupshared f32x3 tile_plane;
+
+struct DepthStrip : IContactDepth {
+    int2 origin;
+    bool transpose;
+    bool reverse;
+    f32 slope;
+
+    int minor_origin(int column) {
+        return int(round((f32(column) - TILE_CENTER) * slope)) - MARGIN;
+    }
+
+    int2 coord(int column, int row) {
+        let local = int2(reverse ? TILE - 1 - column : column, row + minor_origin(column));
+        return origin + (transpose ? local.yx : local);
+    }
+
+    f32 load(int2 pixel, int2 extent) {
+        var local = pixel - origin;
+        if (transpose) local = local.yx;
+        let column = reverse ? TILE - 1 - local.x : local.x;
+        let row = local.y - minor_origin(column);
+        if (uint(column) < TILE + trace_steps && uint(row) < STRIP_WIDTH) {
+            return strip[column * STRIP_WIDTH + (local.y & (STRIP_WIDTH - 1))];
+        }
+        // neighbors of a receiver on the edge of the strip may lie outside it
+        return all(pixel >= 0) && all(pixel < extent) ? scene_depth.Load(int3(pixel, 0)) : 0.0;
+    }
 };
 
-struct PushConstants {
-  f32x3 sun_dir;
-  u32 steps;
-  f32 thickness;
-  f32 shadow_length;
+struct StripContactLine : IContactLine {
+    int column;
+
+    f32x2 load_pair(uint step, int row) {
+        let index = (column + step) * STRIP_WIDTH;
+        return f32x2(strip[index + (row & (STRIP_WIDTH - 1))], strip[index + ((row + 1) & (STRIP_WIDTH - 1))]);
+    }
 };
 
-f32 linearize_depth(f32 depth, f32 near_plane, f32 far_plane) {
-    // Convert from [0,1] depth buffer value to linear world distance
-    f32 z_ndc = depth * 2.0f - 1.0f;  // Convert [0,1] to [-1,1] NDC
-    f32 linear_depth = (2.0f * near_plane * far_plane) / (far_plane + near_plane - z_ndc * (far_plane - near_plane));
-    return linear_depth;
-}
-
+[[shader("compute")]]
 [[numthreads(8, 8, 1)]]
-func cs_main(
-    u32x3 thread_id : SV_DispatchThreadID,
-    uniform ParameterBlock<ShaderParameters> params,
-    uniform PushConstants pc
-) -> void {
-  u32x2 img_coords = thread_id.xy;
+func cs_main(uint3 thread : SV_DispatchThreadID, uint lane : SV_GroupIndex, uniform ContactShadowSettings settings) {
+    uint width, height;
+    scene_depth.GetDimensions(width, height);
+    let extent = int2(width, height);
+    let pixel = int2(thread.xy);
+    let in_view = all(pixel < extent);
+    let depth = in_view ? scene_depth.Load(int3(pixel, 0)) : 0.0;
+    let light = settings.light_clip;
+    let ray = project_contact_ray(pixel, extent, depth, light, settings.trace.length_ws, settings.trace);
+    let steps = ray.steps;
 
-  u32 width, height, levels;
-  params.src_depth.GetDimensions(0, width, height, levels);
+    let origin = (pixel / TILE) * TILE;
+    if (lane == 0) {
+        trace_steps = 0;
+        nonplanar = 0;
+        let center = min(origin + TILE / 2, extent - 1);
+        let center_depth = scene_depth.Load(int3(center, 0));
+        tile_plane = f32x3(
+            center_depth - scene_depth.Load(int3(max(center - int2(1, 0), 0), 0)),
+            center_depth - scene_depth.Load(int3(max(center - int2(0, 1), 0), 0)),
+            center_depth);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    InterlockedMax(trace_steps, steps);
+    GroupMemoryBarrierWithGroupSync();
+    if (trace_steps == 0) {
+        if (in_view) visibility[pixel] = 1.0;
+        return;
+    }
 
-  u32x2 image_size = u32x2(width, height);
+    DepthStrip cache;
+    cache.origin = origin;
+    let center_delta = (0.5 * f32x2(extent)) * (light.xy + light.w) - (f32x2(cache.origin) + TILE * 0.5) * light.w;
+    cache.transpose = abs(center_delta.y) > abs(center_delta.x);
+    let axes = cache.transpose ? center_delta.yx : center_delta;
+    cache.reverse = axes.x < 0.0;
+    cache.slope = axes.y / max(abs(axes.x), 1e-6);
+    // a planar strip cannot cast a shadow on itself. this also skips empty sky taps
+    let plane_origin = min(origin + TILE / 2, extent - 1);
+    bool off_plane = false;
+    for (uint i = lane; i < (TILE + trace_steps) * STRIP_WIDTH; i += TILE * TILE) {
+        let p = cache.coord(i / STRIP_WIDTH, i % STRIP_WIDTH);
+        let sample = all(p >= 0) && all(p < extent) ? scene_depth.Load(int3(p, 0)) : 0.0;
+        let minor = cache.transpose ? p.x - origin.x : p.y - origin.y;
+        strip[(i / STRIP_WIDTH) * STRIP_WIDTH + (minor & (STRIP_WIDTH - 1))] = sample;
+        let expected = tile_plane.z + dot(f32x2(p - plane_origin), tile_plane.xy);
+        let unpack = settings.trace.depth_unpack;
+        let inv_w = sample * unpack.x + unpack.y;
+        let plane_epsilon = 0.002 * settings.trace.thickness * inv_w * inv_w / unpack.z;
+        off_plane = off_plane || (sample > 0.0 && abs(sample - expected) > plane_epsilon);
+    }
+    if (off_plane) InterlockedOr(nonplanar, 1u);
+    GroupMemoryBarrierWithGroupSync();
+    if (!in_view) return;
+    if (steps == 0u) {
+        visibility[pixel] = 1.0;
+        return;
+    }
 
-  if (any(img_coords >= image_size))
-    return;
+    let vertical = ray.vertical;
+    let local = vertical ? (pixel - origin).yx : pixel - origin;
+    let minor_step = vertical ? ray.pixel_step.x : ray.pixel_step.y;
+    let major_sign = ray.major_sign;
+    let column = major_sign < 0 ? TILE - 1 - local.x : local.x;
 
-  f32x2 uv = (img_coords + 0.5f) / image_size;
-
-  f32 shadow = 0;
-
-  f32 raymarch_jitter = 1.0;
-
-  f32 depth_sample = params.src_depth.SampleLevel(params.sampler_nearest_clamp, uv, 0);
-
-  const f32x3 cs = f32x3(uv * 2.0 - 1.0, depth_sample);
-  const f32x4 world_position_h = mul(params.camera.inv_projection_view, f32x4(cs, 1.0));
-  const f32x3 ws = world_position_h.xyz / world_position_h.w;
-
-  f32 rcp_near_plane_distance = 1.0f / params.camera.near_clip;
-
-  f32 shadow_distance = pc.shadow_length;
-  f32x3 shadow_direction = normalize(pc.sun_dir);
-  f32x3 shadow_end = ws + shadow_direction * shadow_distance;
-
-  DepthRayMarchResult raymarch_result = DepthRayMarch
-    ::new_from_depth(image_size)
-    .from_cs(cs)
-    .to_ws(shadow_end, params.camera.view, params.camera.projection)
-    .with_linear_steps(pc.steps)
-    .with_depth_thickness(pc.thickness)
-    .with_jitter(raymarch_jitter)
-    .with_march_behind_surfaces(false)
-    .march(params.src_depth, params.sampler_linear_clamp, params.sampler_nearest_clamp, rcp_near_plane_distance);
-
-  if (raymarch_result.hit) {
-      shadow = smoothstep(1.0, 0.3, raymarch_result.hit_penetration_frac);
-  }
-
-  let visibility = params.dst_image[img_coords];
-  params.dst_image[img_coords] = f32x2(visibility.x, 1.0 - shadow);
+    // the distance from the sheared center line varies linearly. if both ends
+    // fit, every pair of minor-axis taps is in the strip, including rounding
+    let first_row = local.y - (column - TILE_CENTER) * cache.slope;
+    let last_row = first_row + (minor_step - cache.slope) * steps;
+    let cached = vertical == cache.transpose && (major_sign < 0) == cache.reverse &&
+                 min(first_row, last_row) >= 1 - MARGIN && max(first_row, last_row) <= STRIP_WIDTH - MARGIN - 2;
+    if (cached && nonplanar == 0) {
+        visibility[pixel] = 1.0;
+        return;
+    }
+    let slope = f32x2(
+        receiver_slope(cache, pixel, int2(1, 0), extent, depth),
+        receiver_slope(cache, pixel, int2(0, 1), extent, depth));
+    if (cached) {
+        visibility[pixel] = trace_contact_ray(StripContactLine(column), ray, local.y, depth, slope, settings.trace);
+    } else {
+        let screen = ScreenContactLine({scene_depth}, pixel, extent, vertical, major_sign);
+        visibility[pixel] = trace_contact_ray(screen, ray, 0, depth, slope, settings.trace);
+    }
 }

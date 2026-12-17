@@ -17,6 +17,7 @@ import rmvsm;
 [[vk::binding(8)]] SamplerState hpb_sampler;
 [[vk::binding(9)]] StructuredBuffer<VirtualClipmap> clipmaps;
 [[vk::binding(10)]] StructuredBuffer<u32> clipmap_dirty_flags;
+[[vk::binding(11)]] StructuredBuffer<Material> materials;
 
 groupshared u32 visible_count_shared;
 groupshared u32 base_index_shared;
@@ -47,15 +48,16 @@ func cs_main(
         mesh.apply_skin(mesh_instance);
         let mesh_lod = mesh.lods[mesh_instance.lod_index];
         let meshlet_bounds = mesh_lod.meshlet_bounds[meshlet_instance.meshlet_index];
-        let aabb_center = meshlet_bounds.get_aabb_center();
-        let aabb_extent = meshlet_bounds.get_aabb_extent();
+        let aabb_center = meshlet_bounds.get_aabb_center(mesh);
+        let aabb_extent = meshlet_bounds.get_aabb_extent(mesh);
         let cone_cutoff = meshlet_bounds.get_cone_cutoff();
 
         let cone_axis = normalize(transform.to_world_normal(meshlet_bounds.get_cone_axis()));
         // bind-pose meshlet bounds are meaningless once the mesh deforms, so a skinned instance
         // skips meshlet-level culling and relies on the per-mesh animated bounds instead
         let skinned = mesh_instance.is_skinned();
-        let cone_visible = skinned || cone_cutoff >= 1.0 || !test_cone_directional(cone_axis, cone_cutoff, camera.position);
+        let is_double_sided = materials[mesh_instance.material_index].is_double_sided();
+        let cone_visible = skinned || is_double_sided || cone_cutoff >= 1.0 || !test_cone_directional(cone_axis, cone_cutoff, camera.position);
 
         if (cone_visible && (skinned || test_frustum(mvp, aabb_center, aabb_extent))) {
             var visible = false;

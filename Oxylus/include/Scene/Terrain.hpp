@@ -2,10 +2,11 @@
 
 #include <expected>
 #include <vector>
+#include <vir/Fwd.hpp>
 
 #include "Asset/TerrainEdits.hpp"
 #include "Asset/Texture.hpp"
-#include "Scene/SceneGPU.hpp"
+#include "Render/GPU/Shared.hpp"
 
 namespace ox {
 class RenderContext;
@@ -19,20 +20,87 @@ constexpr u32 TERRAIN_COLLISION_MAX_SAMPLES = 4096;
 // Rounds a requested collider resolution to a sample count Jolt accepts.
 auto terrain_collision_sample_count(u32 requested) -> u32;
 
-struct TerrainMaps {
-  vuk::Value<vuk::ImageAttachment> heightmap = {};
-  vuk::Value<vuk::ImageAttachment> ridgemap = {};
-  vuk::Value<vuk::ImageAttachment> normalmap = {};
-  vuk::Value<vuk::ImageAttachment> splatmap = {};
-  vuk::Value<vuk::ImageAttachment> patch_minmax = {};
-  vuk::Value<vuk::ImageAttachment> height_edit = {};
-  vuk::Value<vuk::ImageAttachment> splat_edit = {};
-  vuk::Value<vuk::Buffer> region = {};
+struct TerrainMapValues {
+  vir::ValueID heightmap = vir::ValueID::Invalid;
+  vir::ValueID ridgemap = vir::ValueID::Invalid;
+  vir::ValueID normalmap = vir::ValueID::Invalid;
+  vir::ValueID splatmap = vir::ValueID::Invalid;
+  vir::ValueID patch_minmax = vir::ValueID::Invalid;
+  vir::ValueID height_edit = vir::ValueID::Invalid;
+  vir::ValueID splat_edit = vir::ValueID::Invalid;
+  vir::ValueID region = vir::ValueID::Invalid;
+  vir::ValueID track = vir::ValueID::Invalid;
+  vir::ValueID track_points = vir::ValueID::Invalid;
+  vir::ValueID stamps = vir::ValueID::Invalid;
 };
 
-auto terrain_generate_pass(TerrainMaps& maps, const GPU::TerrainGenerate& settings, glm::uvec2 dispatch_texels) -> void;
-auto terrain_derive_pass(TerrainMaps& maps, const GPU::TerrainDerive& settings, glm::uvec2 dispatch_texels) -> void;
-auto terrain_minmax_pass(TerrainMaps& maps, const GPU::TerrainMinMax& settings, glm::uvec2 dispatch_patches) -> void;
+// every texel the generate pass writes tests every segment
+constexpr u32 TERRAIN_TRACK_MAX_POINTS = 1024;
+
+constexpr u32 TERRAIN_STAMP_MAX = 64;
+
+// x and y are the world's x and z, the height is in metres and negative presses a trench
+struct TerrainStampDesc {
+  glm::vec2 start = {};
+  glm::vec2 end = {};
+  f32 radius = 0.0f;
+  f32 height = 0.0f;
+};
+
+// x and y are the world's x and z, the track follows the ground
+struct TerrainWaypoint {
+  glm::vec2 position = {};
+  f32 width = 0.0f;
+  f32 shoulder = 0.0f;
+};
+
+auto record_terrain_generate(
+  vir::Module& module,
+  const RenderContext& render_context,
+  TerrainMapValues& maps,
+  const GPU::TerrainGenerate& settings,
+  glm::uvec2 dispatch_texels
+) -> void;
+auto record_terrain_derive(
+  vir::Module& module,
+  const RenderContext& render_context,
+  TerrainMapValues& maps,
+  const GPU::TerrainDerive& settings,
+  glm::uvec2 dispatch_texels
+) -> void;
+auto record_terrain_minmax(
+  vir::Module& module,
+  const RenderContext& render_context,
+  TerrainMapValues& maps,
+  const GPU::TerrainMinMax& settings,
+  glm::uvec2 dispatch_patches
+) -> void;
+
+// the same passes for a program recorded once, with the settings and group counts in variables
+auto record_terrain_generate(
+  vir::Module& module,
+  const RenderContext& render_context,
+  TerrainMapValues& maps,
+  vir::ValueID settings,
+  vir::ValueID groups_x,
+  vir::ValueID groups_y
+) -> void;
+auto record_terrain_derive(
+  vir::Module& module,
+  const RenderContext& render_context,
+  TerrainMapValues& maps,
+  vir::ValueID settings,
+  vir::ValueID groups_x,
+  vir::ValueID groups_y
+) -> void;
+auto record_terrain_minmax(
+  vir::Module& module,
+  const RenderContext& render_context,
+  TerrainMapValues& maps,
+  vir::ValueID settings,
+  vir::ValueID groups_x,
+  vir::ValueID groups_y
+) -> void;
 
 struct TerrainBrush {
   bool active = false;
@@ -85,6 +153,11 @@ struct Terrain {
 
   TerrainBrush brush = {};
 
+  // the generate pass presses these into the heightmap, in metres from `world_min`
+  std::vector<GPU::TerrainTrackPoint> track_points = {};
+  f32 track_smoothing = 0.0f;
+  std::vector<GPU::TerrainStamp> stamps = {};
+
   // The heightmap only ever exists on the GPU, so the collider is built from a CPU mirror
   // of it, resampled down to `collision_resolution`. `Scene` owns the Jolt body made out of it.
   bool collision_enabled = true;
@@ -128,5 +201,14 @@ struct Terrain {
   auto base_height(this const Terrain& self) -> f32 { return self.world_origin.y + self.height_range.x; }
 
   auto height_scale(this const Terrain& self) -> f32 { return self.height_range.y - self.height_range.x; }
+
+  auto track(this const Terrain& self) -> GPU::TerrainTrack {
+    return {
+      .point_count = static_cast<u32>(self.track_points.size()),
+      .smoothing = self.track_smoothing,
+      .world_size = self.world_size,
+      .stamp_count = static_cast<u32>(self.stamps.size()),
+    };
+  }
 };
 } // namespace ox

@@ -38,7 +38,8 @@ xmake r OxylusEditor         # run the editor
 On NixOS, use `nix-shell` (see `shell.nix`) and `--toolchain=nix-clang`; the shell pins libc++,
 Vulkan loader, and `shader-slang`.
 
-Configure options (`xmake f --<opt>=<val>`): `lua_bindings` (default true), `editor` (default true),
+Configure options (`xmake f --<opt>=<val>`): `editor` (default true), `csharp` (C# scripting, default true, needs
+the .NET 10 SDK; not `dotnet`, which xmake reads as the SDK's directory),
 `tests` (default false), `profile` (Tracy, default false), `llvmpipe` (force software Vulkan device).
 
 Build modes are `debug`, `release`, `dist`. Each defines `OX_DEBUG` / `OX_RELEASE` / `OX_DISTRIBUTION`.
@@ -70,6 +71,8 @@ Adding a test = dropping a new `Test*.cpp` under `Oxylus/tests/`; no xmake edit 
   shaders into `.oxpack` archives.
 - **rcli** — CLI front end for ResourceCompiler, invoked at build time by the `ox.compile_shaders`
   rule. It sets `build.fence` so dependents never compile before it exists.
+- **ecsgen** (`Tools/ecsgen/`) — writes the component registration from the structs in a header, run at
+  build time by the `ox.components` rule. Oxylus depends on it, so it only uses header-only Core types.
 - **OxylusEditor** (`OxylusEditor/`) — ImGui editor executable; `App` + `DefaultModules` + `Editor`.
 
 ## Architecture
@@ -84,7 +87,7 @@ ox::App(argc, argv).with_name(name).with_window(...).with(ox::DefaultModules{}).
 
 A **module** is any type satisfying the `Module` concept in `Core/ModuleRegistry.hpp`: it has
 `init()`, `deinit()`, and a `static constexpr MODULE_NAME`. `update(const Timestep&)` and
-`render(vuk::Extent3D, vuk::Format)` are optional and detected via concepts. Declare a
+`render(VkExtent3D, VkFormat)` are optional and detected via concepts. Declare a
 `using module_dependencies = std::tuple<...>` member and the registry fatal-errors at `add()` time if
 a dependency is missing — so **registration order matters**. `init`/`deinit` return
 `std::expected<void, std::string>`.
@@ -93,8 +96,8 @@ Access modules statically: `App::mod<Renderer>()`, `App::has_mod<Physics>()`. Co
 modules and have their own accessors: `App::get_vfs()`, `get_job_manager()`, `get_event_system()`,
 `get_rendercontext()`, `get_window()`, `get_timestep()`. `App::defer_to_next_frame(fn)` queues work.
 
-`Core/DefaultModules.hpp` is the canonical registration order: LuaManager, AudioEngine, AssetManager,
-Physics, Input, NetworkManager, Renderer, ImGuiRenderer, RmlUI.
+`Core/DefaultModules.hpp` is the canonical registration order: AudioEngine, AssetManager, Physics,
+Input, NetworkManager, Renderer, ImGuiRenderer, RmlUI.
 
 `EventSystem` (`Core/EventSystem.hpp`) is a typed pub/sub bus keyed on `std::type_index`; event types
 are plain copyable structs (`WindowResizeEvent`, `AppCloseEvent`, `Editor::ScenePlayEvent`, ...).
@@ -131,8 +134,6 @@ BC7, uncompressed) and Basis Universal KTX2 are accepted; plain-format KTX2 is n
 `Asset::path` (where the payload loads from) and `Asset::source_path` (the file it was imported
 from, looked up by `AssetManager::find_asset`) are stored virtual; `register_asset`/`create_asset`
 convert whatever they are given, and anything that opens the file calls `to_physical` first.
-Lua scripts load their siblings with `require_script("relative/to/this/file.lua")`, cached per
-`LuaSystem`, and name other assets relative to `ASSETS_DIR` (`Mod.AssetManager:acquire("Audio/x.wav")`).
 
 ### Scene / ECS
 
@@ -142,10 +143,33 @@ than an ECS wrapper — it also owns the GPU-side mirrors of scene state:
 - `SlotMap<GPU::Transforms, GPU::TransformID> transforms` plus `entity_transforms_map` and
   `dirty_transforms`; `set_dirty(entity)` marks a transform for re-upload.
 - `mesh_instances`, `lights`, `gpu_materials`, and `dirty_mesh_instances` similarly feed the renderer.
+  `attach_mesh`/`detach_mesh` queue their change, and `prepare_render` appends a static instance to the
+  GPU tables or swap-removes it in place. `meshes_dirty` forces the full rebuild, which is also the
+  fallback for anything skinned, a mesh entry that no longer matches its model, and a visibility mask
+  more than half holes. Don't set it for a plain spawn or despawn.
 - A `RendererInstance` (one per scene) and a Jolt `PhysicsSystem` with contact/activation listeners.
 - `ComponentDB`, which tracks flecs component ids imported from flecs modules
   (`CoreComponentsModule` in `Scene/Components.hpp`) so serialization and the inspector know what
   components exist.
+
+**Components register themselves.** Put `OX_COMPONENT()` in front of a struct in `Scene/Components.hpp` and
+ecsgen writes its `ComponentRegistry::bind` call into `Components.gen.inl` at build time, with no list to
+keep in sync. Every field is serialized, shown in the inspector and mirrored to C# unless it is marked
+`OX_TRANSIENT` (`Scene/ComponentReflection.hpp` has all the markers). An enum field's type is registered as
+`<Component><Enum>`, or under the name `OX_ENUM("...")` gives it. Value types such as `DensityProfileLayer`
+are still bound by hand in `Scene/Components.cpp`.
+
+ecsgen only separates member declarations and never interprets types or initializers. The generated code
+destructures every component, so a field it missed or invented is a compile error ("binds to N
+elements"). Keep it that way instead of teaching it more C++: one field per declaration, no base classes or
+constructors, no `#if` between fields. `xmake test ecsgen/*` runs its golden tests, and
+`TestComponentRegistry` compiles the golden output.
+
+A C++ game's components work the same way: list its header in the `ox.components` rule (`@oxylus/components`
+from the package), include the generated `<Header>.gen.inl` in one `.cpp`, and pass the function it defines to
+`Scene::add_component_module("Game", bind_game_components)` before the first scene. A C# game marks its structs
+`[Component]` instead and never runs ecsgen. The stock editor can't know a C++ game's components: it keeps
+them as written when it saves a scene.
 
 Systems and observers are all registered imperatively in `Scene::init` in `Oxylus/src/Scene/Scene.cpp`
 (a large function): observers keep the GPU mirrors and physics bodies in sync with component
@@ -159,47 +183,138 @@ for reading and `JsonWriter` for writing.
 
 ### Assets
 
-`AssetManager` is the single owner of loaded resources. Every asset is a `UUID` in an `AssetRegistry`
-map; the `Asset` struct holds a type tag plus a union of typed slot-map ids (`ModelID`, `TextureID`,
-`MaterialID`, `SceneID`, `AudioID`, `ScriptID`). Payloads live in per-type `SlotMap`s guarded by
-per-type `std::shared_mutex`, and accessors return `ReadGuard<T>` (`Memory/ReadGuard.hpp`) which
-holds the lock — don't store a `ReadGuard` past its use site. Loading is reference-counted
-(`acquire_ref`/`release_ref`, atomic `ref_count`); `load_asset` acquires by default.
+`AssetManager` is the single owner of loaded resources. The registry maps each `UUID` to a boxed `Asset`
+record that never moves: an erased record is kept in `retired_records` until shutdown, and registering
+the UUID again revives it. A record holds a type tag and the loaded payload's slot-map id, written and
+read through `payload_id()`/`set_payload_id()` (atomic, so handles read it without the registry lock).
+Every payload type lives in an `AssetStorage<T, ID>` (`Asset/AssetStorage.hpp`). Its slots never
+move and keep their index for life (a material's index is its GPU index), payloads are immutable once
+published, and `get_*` and `AssetHandle<T>::get()` return an `AssetView<T>` (`Asset/AssetView.hpp`): a
+`const T*` read without any lock, so reading any number of assets at once is fine. A writer replaces a
+payload instead of editing it (`edit_cinematic` and `edit_particle_system` edit a `clone()` and swap it in,
+`set_terrain_edits` and `set_material` swap a new value in, the material inspector edits a copy and
+commits it with `set_material`) and passes the old one to `AssetManager::retire`. The next `commit`
+destroys whatever the frame retired, on the main thread, and GPU resources inside go through
+`RenderContext` retirement from there. So a view stays valid until the next commit and must not be kept
+across a frame or handed to a job that may outlive it; such a reader takes `AssetStorage::share` instead.
 
-**Reference counts must balance, and they are transitive.** Every path that starts referencing an
-asset takes exactly one ref — `load_asset` does it for you unless you pass `should_acquire = false`,
-and it still acquires when the asset is already loaded — and every path that stops referencing it
-gives exactly one back (`unload_asset` is just `release_ref`; it destroys the payload and erases the
-registry entry only when the count reaches zero). Component observers are where this usually goes
-wrong: if `OnAdd` loads a UUID then `OnRemove` must unload it, and code that swaps a component's
-asset UUID for another has to release the old one *and* acquire the new one. Never call the
-payload-level `unload_*` helpers or erase from `asset_registry` to force an unload — that strands
-every other holder on a freed slot.
+A model's meshes stream in after it is published. Its per-mesh fields (`gpu_meshes`, `gpu_mesh_buffers`,
+`lod0_index_ranges`, `lod0_meshlet_counts`, `collision_meshes`) are `mutable`, written once by that
+mesh's upload job before it sets `mesh_ready[i]`; read a mesh's entries only after `is_mesh_ready(i)`.
+`mesh_blases` is a lazily built cache whose slots are claimed with an atomic exchange.
 
-**Children count too.** `acquire_ref`/`release_ref` walk the asset's sub-assets: a `Model` refs its
-materials, a `Material` refs its five textures. So acquiring a model transitively acquires every
-texture beneath it, and holders don't ref sub-assets just to keep them alive — the parent already
-does. The one exception is a component field that names a sub-asset's UUID directly, like
-`MeshComponent::material_uuid`: the component owns a ref on whatever UUID it stores, whoever writes
-that field acquires it, and its `OnRemove` releases it (scene loading and the inspector already work
-this way). The count is doubled but balanced, so it still frees once both holders let go. Both
-functions carry their own `switch` over `AssetType`, so **an asset type that references other assets
-must be handled in both**, or its children leak (or get freed out from under it). Keep the existing
-ordering when you do: acquire takes its own ref first and releases collect children before dropping
-self, and both `reset()` the `ReadGuard` before recursing so the registry lock isn't held down the
-chain.
+The registry itself keeps its `std::shared_mutex`: `get_asset` returns a `ReadGuard<Asset>`
+(`Memory/ReadGuard.hpp`) that holds it. Don't store one past its use site, and drop it before calling
+anything that takes the registry's write lock (`load_asset`, `unload_asset`, `register_asset`). Handles
+never touch it after they are made. Where this came from is in `docs/systems/asset-ownership.md`.
+
+**Hold assets with `AssetHandle<T>` (`Asset/AssetHandle.hpp`), not a UUID.** A handle owns one
+reference: copying takes another, moving transfers it, destroying gives it back. Every asset field on
+an engine component is a handle, so flecs' copy, move and destructor hooks do the counting and no
+observer loads or unloads by hand.
+
+- `AssetHandle<T>::acquire(uuid)` loads the asset if needed. `from_loaded(uuid)` never loads and holds a
+  reference only if the asset is already loaded; use it where a load could re-enter, such as spawning
+  from a model whose read guard is still held.
+- A handle takes a count only when the asset is loaded, but always keeps its UUID, so a scene still
+  saves a reference that failed to load.
+- `get()` reads the payload through the record, with no registry lookup. `payload_id()` gives the raw
+  slot-map id (a material's slot index is its GPU material index). `uuid()` and `is_loaded()` do what
+  they say.
+- To change a component's asset, assign a new handle; the old reference goes back on assignment. Never
+  `memcpy` a component that contains a handle. In C# handle fields are generated as
+  `readonly AssetId`, and scripts change them through native setters (`Decal.SetMaterial`,
+  `Audio.SetSound`).
+- A new component field that names an asset is an `AssetHandle<T>`, bound with `bind_asset_handle<T>` in
+  `Scene/Components.cpp` if the type is new, along with its `AssetType`, which the inspector filters by.
+  That reflects it as a UUID string in scene files, as an asset field in the inspector and as
+  `readonly AssetId` in C#.
+
+**Scene loading defers handle fields.** While a scene is read, a handle field only records its UUID
+(`AssetRef::set_unresolved`) and queues itself in `Scene::pending_asset_refs`. `load_requested_assets`
+loads every requested UUID in its existing order (models before their skeletons and clips, so no model
+loads twice), then each queued field takes over the reference its load took, and each component is
+marked modified once after its last field resolves. Any new path that deserializes components must end
+in `load_requested_assets`, or its handle fields stay empty.
+
+**Loads that finish on a worker appear at the next frame boundary.** Every payload enters the registry
+through `AssetManager::publish_payload`. On the main thread it is published at once. On any other
+thread it is staged on the record and queued, and `AssetManager::commit`, which `App::step` runs before
+any module updates, publishes the queue in order, so children land before the parents that hold them.
+While staged, `is_loading` is true and `is_loaded`, `get_*` and handles see nothing. A main-thread load
+of a staged asset publishes it on demand, and a worker load of one just counts on the record, so
+nothing is built twice. Worker code must not load an asset and expect to read it through the registry
+before the next commit; it can use the slot-map id it built, as the model loader's mesh jobs do.
+Registration is the exception: `register_asset`, `update_asset_path` and `create_asset` take effect at
+once on any thread, because import results are used in the frame their job finishes.
+
+**Unloads happen at the commit too.** An asset whose count reaches zero is queued, and the next
+`commit` unloads it only if it is still at zero, so taking it again in the same frame keeps it, and a
+payload read this frame outlives the frame. Until then `is_loaded` stays true. `delete_asset` is the
+one path that unloads at once, because the record goes away with it. Tests that check an asset is gone
+call `commit()` first.
+
+**Bare UUIDs are still counted by hand.** Code that holds an asset by UUID instead of a handle takes
+exactly one reference when it starts (`load_asset` does, unless `should_acquire = false`, even for an
+already loaded asset) and gives exactly one back when it stops (`unload_asset`, which is just
+`release_ref`). Never call the payload-level `unload_*` helpers
+or erase from `asset_registry` to force an unload; that strands every other holder on a freed slot.
+
+**Children are held by the loaded asset, not counted per holder.** A loaded asset keeps one `AssetRef`
+on each asset its payload names (a material its textures, a model its materials, skeleton and clips, a
+clip its skeleton, a particle system its material and mesh) in `AssetManager::child_refs`.
+`hold_children` takes them when the asset is published (after a load, in `publish_model` and
+`publish_animation`), and `drop_children` gives them back after it unloads, outside every lock.
+`acquire_ref`/`release_ref` count only the asset itself.
+
+- A new asset type that references other assets adds its children to `child_uuids`, the one place that
+  lists them.
+- Code that writes child UUIDs into a loaded payload loads the new children without a reference, then
+  calls `hold_children`, which takes the new set before giving back the old, so a child that stays never
+  drops to zero. `set_material`, `edit_particle_system` and the material inspector work this way.
+- Payload structs keep their child UUIDs as plain data: `Material` and `AnimationClip` double as load
+  info, sidecar contents and ResourceCompiler values, where a handle would take references wherever it
+  is copied (and ResourceCompiler has no `App` to take them from). Don't put handles in payloads.
 
 ### Rendering
 
-vuk-based, with a bindless descriptor set held by `RenderContext`. `Renderer` is the module (owns
-shared resources and pipelines); `RendererInstance` is per-scene and builds the frame.
+The renderer uses `vir`, the C++ render graph, with a bindless descriptor set held by `RenderContext`.
+vir lives in its own repo (`oxylusengine/vir`) and ships as the `vir` package in the oxylus xmake-repo,
+pinned by commit. To pick up a vir change, push it, add a version to that package, then bump the `vir`
+version in `xmake/packages.lua`. `Renderer` owns shared resources and pipelines. `RendererInstance` caches
+compile-once `vir::Program`s in an LRU keyed by `FrameShape`. Extents, feature switches and injected
+stage names determine the shape. Passes record directly into a `vir::Module`; each cached program's
+`PreparedFrame` holds its variable IDs, while `FrameData` holds current host data. `FrameRecording` is
+plain recording data: the shape, prepared variables and resource values. Passes receive the Module
+explicitly and declare variables where they record their uses; there is no separate declaration phase.
+Repeated culls reuse their existing IDs, while indexed mip/volume inputs keep distinct IDs. Before each
+execution, `bind_frame` and the pass groups' `bind_*_variables` fill those variables with `Program::set` / `set_bytes`,
+then submit through `RenderContext::execute`. Setting an absent variable is a no-op; guard staging
+allocations and optional feature calculations with `has_variable` so unused inputs allocate nothing.
+Callbacks declared with a body read current state during execution, never copies captured when recording. `OX_DUMP_IR=1` logs each newly
+compiled scene program.
+
+Write render-graph resource declarations directly at their use sites, including their extent, format,
+usage and name. Do not wrap module calls in pass-through helpers or lambdas that hide those parameters.
+
+Every pass declares the precise stage-specific `vir::Access` for every resource it touches, including
+buffers read through device addresses. vir derives synchronization from these declarations and does
+not compare them with shader layouts. Use `Module::mip` and `subrange` for independent subresources.
+Dynamic draw lists and scattered uploads use `record_from` callbacks with declared accesses.
+
+Persistent resources use strong slot-map IDs and retire through `RenderContext`. Destroy requests
+remove them from lookup immediately. Seal retirements with the final successful frame submission
+ticket, then collect them after that ticket completes. Readbacks poll `is_retired(ticket)` and
+invalidate mapped memory before reading. Frame counts are not evidence of GPU completion.
 
 Shaders are Slang (`Oxylus/src/Render/Shaders/`, editor-only ones under `Shaders/editor/`). They are
 **not** compiled by name discovery: every shader program must be declared in a TOML manifest —
 `OxylusEditor/Assets/engine.toml` and `editor.toml` — listing `name`, `path`, `entry_points`, and
 `bindless`. The `ox.compile_shaders` xmake rule (`xmake/rules.lua`) feeds each TOML to `rcli`, which
 produces `engine.oxpack` / `editor.oxpack` next to the binary. At runtime `Renderer::init` unpacks
-`engine.oxpack` and calls `RenderContext::create_pipeline` for each entry. **Adding a shader means
+`engine.oxpack` and calls `RenderContext::create_pipeline` for each entry. ResourceCompiler stores
+Slang reflection with each entry point. The runtime consumes that layout without parsing SPIR-V.
+**Adding a shader means
 editing the TOML**, and the rule parses the TOML to register `.slang` files as build dependencies.
 
 **GPU-visible types are written once.** `Oxylus/include/Render/GPU/Shared.hpp` holds every struct,
@@ -215,23 +330,42 @@ and static_asserts every field's offset and size, so a layout mismatch is a buil
 `RendererInstance.hpp` defines the frame structure: a fixed `RenderStage` enum (Initialization,
 Culling, VisBufferEncode/Decode, Forward2D, Lighting, PostProcessing, Atmosphere, Debug, FinalOutput)
 into which callbacks are injected via `StageDependency{target_stage, Before/After, order}`.
-`RenderStageContext` passes named `vuk::Value<Buffer>` / `vuk::Value<ImageAttachment>` resources
-between stages, with a `SharedResources` tier that persists across stages. Pass implementations live
-in `Oxylus/src/Render/Passes/`.
+Injected callbacks record once per shape and store variable IDs through `RenderStageContext::variables`
+in `PreparedFrame::stage_variables`. The optional bind hook receives that stage's variables before each
+execution; register it with `add_stage_before/after(stage, name, record, bind, order)`.
+`RenderStageContext` passes named `vir::ValueID`s between stages, with a
+`SharedResources` tier that persists across stages. Pass implementations live in
+`Oxylus/src/Render/Passes/`. The editor caches its acquire, ImGui and present Program per swapchain
+generation. Panels render into persistent textures exported at `FragmentSampled` before the UI reads
+them on the same graphics queue. Games call `App::render_scene(scene, draw_ui)` from their update
+module after ticking the scene. It renders into an App-owned persistent target and presents through
+a Program cached per swapchain generation. The optional callback draws ImGui inside its frame.
+`VK_NOT_READY` means the window is minimized, other errors propagate to the caller.
 
 Rendering is configured through the CVar system (`Utils/CVars.hpp`): `RendererCVar` is **per-scene**
 (serialized with the scene), while `ContextCVar` is global and persisted to `context_config.toml`.
 
 ### Scripting
 
-Lua via sol2, compiled only when `lua_bindings` is on (`OX_LUA_BINDINGS`; the option strips
-`src/Scripting/*Bindings*` when disabled). `LuaManager` is the module holding the `sol::state` and a
-name-keyed map of `LuaBinding` subclasses (`bind(sol::state*)`), one per subsystem
-(`LuaFlecsBindings`, `LuaSceneBindings`, `LuaPhysicsBindings`, ...).
+Every scene script implements `SceneScript` (`Scripting/SceneScript.hpp`). `Scene` keeps them in
+`scripts`, keyed by `ScriptKey`, the script's C# type name. It forwards
+`on_add`/`on_remove`, `on_scene_start`/`stop`/`update`/`render`, `on_scene_fixed_update` once per
+physics step, `on_contacts` with the contacts buffered during a step and handed over on the main
+thread after it, and body activations. Scene JSON lists them under `"scripts"` as `{ "type": ... }`
+entries.
 
-`LuaSystem` is a loaded script asset. `Scene` keeps `lua_systems` keyed by script UUID and forwards
-lifecycle hooks: `on_add`/`on_remove`, `on_scene_start`/`stop`/`update`/`fixed_update`/`render`, and
-Jolt contact callbacks. Scripts can define flecs systems, so gameplay can be written entirely in Lua.
+C# scripting lives in `OxylusScriptingDotNet/` behind the `csharp` option (`OX_DOTNET`); the
+`DotNetScripting` module hosts CoreCLR in the editor and a NativeAOT library in shipped games, over the
+blittable ABI in `DotNetAbi.hpp`. Oxylus doesn't link it, so it plugs in through `SceneScriptHost`
+(`Scene::set_script_host`): every scene gets the host's runtime, which attaches the scene's world and
+gets each hook before the scene's scripts, and `Scene::add_script_type` asks the host for C# scene
+scripts by name. A `ScriptComponent { type_name }` puts a C# behaviour on an entity while the scene
+runs.
+
+The editor's Scripts menu attaches a debugger (`Debugger.Launch`, the system's just-in-time debugger) or
+holds Play until one attaches, and opening a project writes a VS Code `.vscode/launch.json` unless it
+has one, and rewrites the Rider `.run/Oxylus Editor.run.xml` that launches this machine's editor. While a debugger is attached `CSharpScripts` caps the frame step, so a stop at a breakpoint
+doesn't reach scripts as one long frame.
 
 ## Conventions
 
@@ -296,9 +430,11 @@ introducing a PCH.
   strong ID enums, small POD structs, and opaque C typedefs (`typedef struct _ENetHost ENetHost;`)
   with no third-party include in sight. Add one when a module starts leaking its heavy header to
   name a handle.
-- **Never pull a heavy third-party header into `Oxylus/include/`** — Jolt, vuk, ImGui, sol2, flecs,
-  simdjson. Where the current code does (`Scene/Scene.hpp` includes six Jolt headers,
-  `Asset/Texture.hpp` five vuk ones), that's debt, not a precedent to copy. Options, in order:
+- **Never pull a heavy third-party header into `Oxylus/include/`** — Jolt, ImGui, flecs,
+  simdjson. Existing heavy includes such as the Jolt headers in `Scene/Scene.hpp` are debt,
+  not a precedent to copy. Render headers should use `Render/Fwd.hpp` and `<vir/Fwd.hpp>`
+  for IDs and opaque graph types. Include recording and execution headers at their use sites.
+  Options, in order:
   forward declaration, an opaque handle/pimpl, moving the member to the `.cpp`, or — when the
   library can't be forward-declared at all — **making the signature a template parameter declared in
   the header and explicitly instantiated in the `.cpp`** next to the definition. That last trick is
@@ -316,7 +452,7 @@ introducing a PCH.
   `-ftime-trace-file=` spelling is rejected, and no trace is emitted under `-fsyntax-only`). Compare
   against a pristine `git archive HEAD` copy with both trees run interleaved — wall-clock drifts ~3%
   run to run, enough to invent or hide a win; total preprocessed bytes (`-E`) is a deterministic
-  secondary metric. Note that `vuk/IR.hpp` dominates what remains and is upstream.
+  secondary metric. Measure current include costs before identifying the next header to remove.
 
 ### Allocation
 
@@ -328,8 +464,7 @@ preference:
    and use `stack.alloc<T>()`, `stack.alloc<T>(count)` (returns a `std::span<T>`), `stack.alloc_n<T>(...)`,
    or the string helpers `format`, `format_char`, `null_terminate_cstr`, `to_utf8`/`to_utf16`/`to_utf32`,
    `to_upper`/`to_lower`. It bump-allocates from a per-thread stack and rewinds in the destructor, so
-   it costs a pointer bump and no free. See `src/Asset/Texture.cpp`, `src/Render/Passes/CullGeometry.cpp`,
-   `src/Scripting/LuaFlecsBindings.cpp` for the idiom.
+   it costs a pointer bump and no free. See `src/Asset/Texture.cpp`, `src/Render/Passes/CullGeometry.cpp` for the idiom.
    **The memory dies with the `ScopedStack`** — never return, store, or hand to a job/deferred
    callback a pointer, `std::span`, or `std::string_view` that points into it. It is also per-thread
    and non-movable: allocate on the thread that consumes it.
@@ -362,6 +497,7 @@ preference:
 
   (Some older headers still put `private:` first — follow the layout above for new types and when
   restructuring an existing one.)
+
 - **Every ID is a strong enum**, exactly like the asset IDs. Never identify something with a bare
   `u64`/`u32`, an index, a `usize`, or a type alias — those silently interconvert and get passed to
   the wrong function. Declare:
@@ -377,9 +513,10 @@ preference:
   into those 64 bits. Always give it an `Invalid` member — that is what lets `ox::option<FooID>`
   collapse to a flag value with no extra storage.
 
-  The slot-map-backed set is `ModelID`, `TextureID`, `MaterialID`, `SceneID`, `AudioID`, `ScriptID`,
+  The slot-map-backed set is `ModelID`, `TextureID`, `MaterialID`, `SceneID`, `AudioID`,
   `TransformID`, `LightID`, `NetClientID`, `BufferID`, `ImageID`, `ImageViewID`, `SamplerID`,
   `PipelineID`. A new ID belongs next to the type it identifies.
+
 - **No pass-through getters and setters.** `get_x()`/`set_x()` that only read or assign `x` are
   noise: make the member public instead. A setter earns its existence only by doing more than
   assigning — validating, marking dirty (`Scene::set_dirty`), re-uploading to the GPU, taking a lock,
@@ -387,6 +524,13 @@ preference:
   (`ReadGuard<T>`), not to launder a public field through a function call.
 
 ### Threading
+
+- Graph recording, allocation and submission are serialized by the queue's submit mutex. Ticket
+  waits run outside that lock. Finish all Program variable updates before execution and never mutate
+  a Program while it is executing. Concurrent upload jobs use separate frame allocators and retain
+  staging resources until their submission tickets retire. Persistent allocator bookkeeping is
+  locked, but callers still control resource lifetime. Flush mapped uploads before submission and
+  invalidate GPU-to-host mappings after completion.
 
 - **Don't take a lock you don't need.** Lock-free atomics beat any mutex — if the shared state is a
   counter, a flag, an index, or anything else a single `std::atomic` / `std::atomic_ref` operation
@@ -412,21 +556,19 @@ preference:
   past its use site** (never as a member, never in a container), don't hold one across a frame
   boundary or a job boundary, and drop it (scope it, or `reset()`) before taking any other lock so
   the ordering stays acyclic. Copy the value out with `guard.copy()` if you need to outlive it.
-- When the accessor must *search* before it knows what to return, lock first and construct the
+- When the accessor must _search_ before it knows what to return, lock first and construct the
   guard with `ox::adopt_lock` — the two-argument constructor locks itself and would be a TOCTOU
   window. Unlock manually on the failure paths and return a default-constructed (null) guard:
 
   ```cpp
-  auto AssetManager::get_model(this AssetManager& self, const ModelID model_id) -> ReadGuard<Model> {
-    if (model_id == ModelID::Invalid)
-      return {};
-    self.models_mutex.lock_shared();
-    auto* model = self.model_map.slot(model_id);
-    if (!model) {
-      self.models_mutex.unlock_shared();
+  auto AssetManager::get_asset(this AssetManager& self, const UUID& uuid) -> ReadGuard<Asset> {
+    self.registry_mutex.lock_shared();
+    const auto it = self.asset_registry.find(uuid);
+    if (it == self.asset_registry.end()) {
+      self.registry_mutex.unlock_shared();
       return {};
     }
-    return ReadGuard<Model>(self.models_mutex, model, adopt_lock);
+    return ReadGuard<Asset>(self.registry_mutex, it->second.get(), adopt_lock);
   }
   ```
 

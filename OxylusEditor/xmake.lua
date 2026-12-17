@@ -21,6 +21,11 @@ target("OxylusEditor")
     add_deps("Oxylus")
     add_deps("ResourceCompiler")
     add_deps("rcli")
+    if has_config("csharp") then
+        -- OxylusManaged puts the Oxylus.Scripting a project references, and the generator it runs, in managed/
+        add_deps("OxylusDotNet", "OxylusManaged")
+        add_rules("ox.dotnet_nethost")
+    end
 
     add_packages("imguizmo-ox")
     add_packages("imgui-node-editor-ox")
@@ -29,6 +34,9 @@ target("OxylusEditor")
     add_includedirs("./src")
     add_sysincludedirs("./vendor", { public = true })
     add_files("./src/**.cpp")
+    if not has_config("csharp") then
+        remove_files("./src/Scripting/CSharpScripts.cpp")
+    end
     add_defines("IMGUI_DEFINE_MATH_OPERATORS")
 
     add_files("./Assets/**|.DS_Store|**/.DS_Store")
@@ -43,10 +51,21 @@ target("OxylusEditor")
 
     set_prefixdir("/", { bindir = ".", libdir = "." })
 
+    -- the exe delay-loads it, and IDE launch configs start it without the package PATH `xmake run` sets
+    after_build(function (target)
+        if has_config("profile") and target:is_plat("windows") then
+            local tracy = target:dep("Oxylus"):pkg("tracy")
+            os.vcp(path.join(tracy:installdir(), "bin", "TracyClient.dll"), target:targetdir())
+        end
+    end)
+
     -- slang loads its modules at runtime, so xmake never sees them as dependencies
     after_install(function (target)
         local installdir = target:installdir()
         os.vcp(path.join(target:targetdir(), "Assets"), installdir)
+        if has_config("csharp") then
+            os.vcp(path.join(target:targetdir(), "managed"), installdir)
+        end
 
         local slang = target:dep("ResourceCompiler"):pkg("shader-slang")
         if target:is_plat("windows") then

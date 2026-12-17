@@ -22,12 +22,13 @@ public:
   InspectorPanel();
 
   auto on_update(this InspectorPanel& self) -> void {}
-  auto on_render(this InspectorPanel& self, vuk::ImageAttachment swapchain_attachment) -> void;
+  auto on_render(this InspectorPanel& self, const SwapchainInfo& swapchain_info) -> void;
 
   auto handle_editor_context(this InspectorPanel& self) -> void;
 
+  // edits `material`, a copy of the payload the caller commits with AssetManager::set_material
   static auto draw_material_properties(
-    ReadGuard<Material> material, const UUID& material_uuid, const std::filesystem::path& default_path
+    Material* material, const UUID& material_uuid, const std::filesystem::path& default_path
   ) -> bool;
 
   auto draw_components(this InspectorPanel& self, flecs::entity entity) -> void;
@@ -38,18 +39,27 @@ public:
 
   // One component field holding an asset UUID: preview, name, picker, clear, and drop target.
   // Returns true when it pointed the field somewhere else.
-  auto draw_asset_field(this InspectorPanel& self, std::string_view label, UUID& uuid, AssetType expected_type) -> bool;
+  // `field_id` names the field for the picker when `uuid` is a copy, the field's own address otherwise
+  // `expected_type` is what the field holds, None takes any type but a model
+  // A new pick takes one reference, and the old one is given back only when `is_previous_counted`
+  auto draw_asset_field(
+    this InspectorPanel& self,
+    std::string_view label,
+    UUID& uuid,
+    AssetType expected_type,
+    const void* field_id = nullptr,
+    bool is_previous_counted = true
+  ) -> bool;
 
   // switches an animation field between the clips imported from the same model
-  auto draw_animation_clip_selector(this InspectorPanel& self, UUID& uuid) -> bool;
+  auto draw_animation_clip_selector(this InspectorPanel& self, UUID& uuid, bool is_previous_counted = true) -> bool;
 
   // Type specific editor for whatever `uuid` names, shown under an asset field and under a file
   // selected in the content browser.
   auto draw_asset_contents(this InspectorPanel& self, const UUID& uuid) -> void;
 
-  auto draw_audio_asset(this InspectorPanel& self, const std::filesystem::path& path, ReadGuard<AudioSource> audio)
+  auto draw_audio_asset(this InspectorPanel& self, const std::filesystem::path& path, AssetView<AudioSource> audio)
     -> void;
-  auto draw_script_asset(this InspectorPanel& self, ReadGuard<LuaScript> script) -> void;
 
 private:
   struct ComponentClipboard {

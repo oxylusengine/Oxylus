@@ -7,6 +7,8 @@
 namespace ox {
 Timestep::Timestep() : timestep(0.0), last_time(0.0), elapsed(0.0) { timer = new Timer(); }
 
+Timestep::Timestep(f64 fixed_millis) : timestep(fixed_millis), last_time(0.0), elapsed(0.0) { timer = new Timer(); }
+
 Timestep::~Timestep() { delete timer; }
 
 void Timestep::on_update(this Timestep& self) {
@@ -36,6 +38,10 @@ void Timestep::on_update(this Timestep& self) {
   }
 
   self.timestep = current_time - self.last_time;
+  if (self.max_step_millis != NO_MAX_STEP && self.timestep > self.max_step_millis) {
+    self.timestep = self.max_step_millis;
+  }
+
   self.last_time = current_time;
   self.elapsed += self.timestep;
 }

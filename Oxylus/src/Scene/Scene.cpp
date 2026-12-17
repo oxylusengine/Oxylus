@@ -1,5 +1,7 @@
 #include "Scene/Scene.hpp"
 
+#include "Render/RenderContext.hpp"
+
 // clang-format off
 #include <Jolt/Jolt.h>
 #include <Jolt/Physics/Body/AllowedDOFs.h>
@@ -26,25 +28,31 @@
 #include <algorithm>
 #include <ankerl/svector.h>
 #include <cmath>
+#include <cstring>
 #include <glm/gtx/compatibility.hpp>
 #include <glm/gtx/matrix_decompose.hpp>
+#include <memory>
 #include <ranges>
 #include <simdjson.h>
-#include <sol/state.hpp>
 
+#include "Asset/AssetFile.hpp"
 #include "Asset/AssetManager.hpp"
 #include "Audio/AudioEngine.hpp"
 #include "Core/App.hpp"
+#include "Core/JobManager.hpp"
 #include "Core/Option.hpp"
+#include "Core/VFS.hpp"
 #include "Memory/Stack.hpp"
 #include "OS/File.hpp"
 #include "Physics/Physics.hpp"
 #include "Physics/PhysicsInterfaces.hpp"
 #include "Physics/PhysicsMaterial.hpp"
+#include "Render/AccelerationStructure.hpp"
 #include "Render/Camera.hpp"
 #include "Render/DebugRenderer.hpp"
+#include "Scene/ComponentRegistry.hpp"
 #include "Scene/EntitySerializer.hpp"
-#include "Scripting/LuaManager.hpp"
+#include "UI/RmlRenderer.hpp"
 #include "UI/RmlUI.hpp"
 #include "UI/RmlView.hpp"
 #include "Utils/JsonWriter.hpp"
@@ -52,6 +60,103 @@
 #include "Utils/Timestep.hpp"
 
 namespace ox {
+static SceneScriptHost* scene_script_host = nullptr;
+
+struct GameComponentModule {
+  std::string name = {};
+  void (*bind)(ComponentRegistry& registry) = nullptr;
+};
+
+static auto game_component_modules = std::vector<GameComponentModule>{};
+
+static auto import_game_components(flecs::world& world, ComponentDB& component_db) -> void {
+  ZoneScoped;
+
+  for (const auto& [name, bind] : game_component_modules) {
+    const auto module = world.entity(name.c_str()).add(flecs::Module);
+    const auto previous_scope = world.set_scope(module);
+    auto registry = ComponentRegistry{world};
+    bind(registry);
+    world.set_scope(previous_scope);
+
+    component_db.import_module(module);
+  }
+}
+
+// how a saved MeshComponent's mesh_index counts a model's meshes. 2 counts each glTF primitive once however many nodes
+// use it, a scene without the field predates that and gets remapped through `Model::legacy_mesh_indices`
+constexpr static auto SCENE_MESH_NUMBERING = 2_u32;
+
+struct UnresolvedComponent {
+  std::string name = {};
+  std::string json = {};
+};
+
+// components a scene names that nothing defines yet, a C# one while the scripts don't load. Kept as written so
+// saving the scene writes them back instead of dropping them
+struct UnresolvedComponents {
+  std::vector<UnresolvedComponent> components = {};
+};
+
+// a token's raw JSON runs on to the next token, whitespace included
+static auto trim_token(std::string_view token) -> std::string_view {
+  const auto end = token.find_last_not_of(" \t\r\n");
+  return end == std::string_view::npos ? std::string_view{} : token.substr(0, end + 1);
+}
+
+// rewritten through the writer rather than pasted, so a kept component is formatted like the rest of the scene
+static auto copy_json_value(JsonWriter& writer, simdjson::ondemand::value value) -> void {
+  switch (value.type().value_unsafe()) {
+    case simdjson::ondemand::json_type::object: {
+      writer.begin_obj();
+      for (auto field : value.get_object()) {
+        writer.key(field.escaped_key().value_unsafe());
+        copy_json_value(writer, field.value().value_unsafe());
+      }
+      writer.end_obj();
+      break;
+    }
+    case simdjson::ondemand::json_type::array: {
+      writer.begin_array();
+      for (auto element : value.get_array()) {
+        copy_json_value(writer, element.value_unsafe());
+      }
+      writer.end_array();
+      break;
+    }
+    default: writer.new_value(trim_token(value.raw_json_token())); break;
+  }
+}
+
+// a cooked scene is a pack holding its JSON, anything else is the JSON the editor saved
+static auto read_scene_json(const std::filesystem::path& path) -> option<std::string> {
+  ZoneScoped;
+
+  if (path.extension() == ".oxpack") {
+    auto pack = AssetFile::unpack(path);
+    if (!pack) {
+      return nullopt;
+    }
+
+    for (auto& entry : pack->entries) {
+      if (auto* scene_data = std::get_if<SceneData>(&entry.data)) {
+        return std::move(scene_data->json);
+      }
+    }
+
+    OX_LOG_ERROR("Asset pack '{}' contains no scene.", path);
+    return nullopt;
+  }
+
+  auto content = File::to_string(path);
+  if (content.empty()) {
+    OX_LOG_ERROR("Failed to read/open file {}!", path);
+    return nullopt;
+  }
+
+  return content;
+}
+
 auto wrap_clip_time(const f32 time, const f32 duration, const bool loop) -> f32 {
   if (duration <= 0.0f) {
     return 0.0f;
@@ -65,6 +170,109 @@ auto wrap_clip_time(const f32 time, const f32 duration, const bool loop) -> f32 
   return std::fmod(std::fmod(time, duration) + duration, duration);
 }
 
+// samples, blends and skins one instance from the inputs `update_animations` settled on. Touches
+// nothing but the instance and its own slice of `skinning_transforms`, so instances run in parallel
+static auto evaluate_animation_instance(
+  AnimationInstance& instance, std::span<GPU::SkinningTransform> skinning_transforms
+) -> void {
+  ZoneScoped;
+
+  auto skeleton = instance.skeleton.get();
+  if (!skeleton || !skeleton->is_valid()) {
+    return;
+  }
+
+  instance.pose.skeleton = skeleton.value;
+  auto& task_system = instance.task_system;
+  task_system.reset();
+
+  // lock-free reads stay valid until the next commit, which is after the sampling below, so both clips
+  // of a crossfade can be read at once
+  const auto& evaluation = instance.evaluation;
+  auto is_sampled = false;
+  const auto clip = evaluation.has_clip ? instance.clip.get() : AssetView<AnimationClip>{};
+  if (clip && clip->skeleton_uuid == instance.skeleton.uuid()) {
+    auto task = task_system.register_sample(clip.value, evaluation.current_time);
+    const auto fade_from = evaluation.has_fade ? instance.fade_from_clip.get() : AssetView<AnimationClip>{};
+    if (fade_from && fade_from->skeleton_uuid == instance.skeleton.uuid()) {
+      const auto fade_task = task_system.register_sample(fade_from.value, evaluation.fade_from_time);
+      // source is the outgoing clip, target the incoming one, so the weight runs 0 -> 1
+      task = task_system.register_blend(fade_task, task, evaluation.fade_weight);
+    }
+
+    if (task != INVALID_POSE_TASK) {
+      task_system.execute(*skeleton.value, instance.pose);
+      is_sampled = true;
+    }
+  }
+
+  if (!is_sampled) {
+    // not playing, no clip yet, or it failed to load, so fall back to the reference pose because
+    // leaving the skinning transforms untouched would collapse every vertex onto the origin
+    instance.pose.parent_space_transforms = skeleton->parent_space_reference_pose;
+    instance.pose.clear_model_space_transforms();
+    instance.pose.state = Pose::State::ReferencePose;
+  }
+
+  instance.pose.calculate_model_space_transforms();
+
+  // bone positions inflated by the model's widest bone influence: tight enough to cull with,
+  // loose enough to cover every pose the clip can reach
+  auto bounds_min = glm::vec3(std::numeric_limits<f32>::max());
+  auto bounds_max = glm::vec3(std::numeric_limits<f32>::lowest());
+  for (const auto& bone : instance.pose.model_space_transforms) {
+    bounds_min = glm::min(bounds_min, bone.translation());
+    bounds_max = glm::max(bounds_max, bone.translation());
+  }
+
+  // GPU::MeshBounds::aabb_extent is the full box size, not a half-extent (AABB::from_bounds
+  // halves it), so the influence radius contributes twice, once on each side
+  instance.bounds.aabb_center = (bounds_min + bounds_max) * 0.5f;
+  instance.bounds.aabb_extent = (bounds_max - bounds_min) + glm::vec3(2.0f * instance.influence_radius);
+
+  const auto writable = skinning_transforms.subspan(instance.bone_offset, instance.bone_count);
+  for (auto i = 0_u32; i < instance.bone_count; ++i) {
+    const auto skinning = instance.pose.model_space_transforms[i] * skeleton->inverse_bind_pose[i];
+    writable[i].rotation = {skinning.rotation.x, skinning.rotation.y, skinning.rotation.z, skinning.rotation.w};
+    writable[i].translation_scale = skinning.translation_scale;
+  }
+
+  instance.pose.skeleton = nullptr;
+}
+
+// shared by the main thread and the helper jobs. Held through an Arc, because a helper the pool
+// starts late only finds the chunks gone and never touches `instances`, which may be gone by then
+struct AnimationEvaluationBatch : ManagedObj {
+  std::span<AnimationInstance* const> instances = {};
+  std::span<GPU::SkinningTransform> skinning_transforms = {};
+  u32 chunk_size = 1;
+  u32 chunk_count = 0;
+  std::atomic<u32> next_chunk = 0;
+  std::atomic<u32> done_chunks = 0;
+};
+
+static auto run_animation_chunks(AnimationEvaluationBatch& batch) -> void {
+  ZoneScoped;
+
+  while (true) {
+    // relaxed is enough to hand out indices, `done_chunks` is what publishes the results
+    const auto chunk = batch.next_chunk.fetch_add(1, std::memory_order_relaxed);
+    if (chunk >= batch.chunk_count) {
+      return;
+    }
+
+    const auto first = static_cast<usize>(chunk) * batch.chunk_size;
+    const auto count = std::min<usize>(batch.chunk_size, batch.instances.size() - first);
+    for (auto* instance : batch.instances.subspan(first, count)) {
+      evaluate_animation_instance(*instance, batch.skinning_transforms);
+    }
+
+    if (batch.done_chunks.fetch_add(1, std::memory_order_acq_rel) + 1 == batch.chunk_count) {
+      batch.done_chunks.notify_all();
+    }
+  }
+}
+
 // the first skin under `node`, stopping at nested animators the same way relink_skinned_meshes_under
 // does
 static auto find_skin_skeleton(flecs::entity node) -> UUID {
@@ -75,7 +283,7 @@ static auto find_skin_skeleton(flecs::entity node) -> UUID {
     }
 
     if (const auto* skinned = child.try_get<SkinnedMeshComponent>(); skinned != nullptr && skinned->skeleton_uuid) {
-      result = skinned->skeleton_uuid;
+      result = skinned->skeleton_uuid.uuid();
       return;
     }
 
@@ -105,6 +313,180 @@ static auto unlink_skinned_mesh(Scene& scene, flecs::entity entity) -> void {
     mesh_instance->transform_id = transform_it->second;
   }
   scene.meshes_dirty = true;
+}
+
+// a rebuild covers every change, and a scene that never renders never applies the queue, so neither queues
+static auto is_queueing_mesh_instance_changes(Scene& scene) -> bool {
+  if (scene.get_renderer_instance() == nullptr || scene.meshes_dirty) {
+    return false;
+  }
+
+  // past this a rebuild is cheaper than replaying the changes one by one
+  const auto queued = scene.removed_mesh_instance_slots.size() + scene.added_mesh_instances.size();
+  if (queued > scene.gpu_mesh_instances.size() + 1024) {
+    scene.meshes_dirty = true;
+    scene.removed_mesh_instance_slots.clear();
+    scene.added_mesh_instances.clear();
+    return false;
+  }
+
+  return true;
+}
+
+static auto queue_mesh_instance_removal(Scene& scene, MeshInstanceID instance_id) -> void {
+  if (is_queueing_mesh_instance_changes(scene)) {
+    scene.removed_mesh_instance_slots.push_back(SlotMap_decode_id(instance_id).index);
+  }
+}
+
+static auto queue_mesh_instance_addition(Scene& scene, MeshInstanceID instance_id) -> void {
+  if (is_queueing_mesh_instance_changes(scene)) {
+    scene.added_mesh_instances.push_back(instance_id);
+  }
+}
+
+static auto is_skinned_gpu_mesh_instance(const Scene& scene, u32 gpu_index) -> bool {
+  const auto skinned_index = scene.gpu_mesh_instances[gpu_index].skinned_instance_index;
+  return skinned_index < scene.skinned_mesh_instances.size() &&
+         scene.skinned_mesh_instances[skinned_index].gpu_instance_index == gpu_index;
+}
+
+// the last model and material resolved, because instances of one model usually come one after another.
+// Lives for one `prepare_render`, as long as the view may be held
+struct MeshInstanceLookup {
+  UUID model_uuid = UUID(nullptr);
+  AssetView<Model> model = {};
+  ModelID model_id = ModelID::Invalid;
+  UUID material_uuid = UUID(nullptr);
+  MaterialID material_id = MaterialID::Invalid;
+};
+
+// appends one instance to the GPU tables, adding its mesh's entry on first use. Empty when the model is
+// gone, or when the entry no longer matches it (a reloaded model, or a mesh that finished uploading since),
+// which only a rebuild can fix because the entry's instances reserved their visibility ranges from it
+static auto append_gpu_mesh_instance(
+  Scene& scene, MeshInstanceLookup& lookup, u32 slot_index, const MeshInstance& mesh_instance
+) -> option<u32> {
+  auto& asset_man = App::mod<AssetManager>();
+  if (!lookup.model || lookup.model_uuid != mesh_instance.model_uuid) {
+    lookup.model.reset();
+    lookup.model_id = ModelID::Invalid;
+    {
+      // scoped, because `get_model` re-enters `get_asset` and the registry lock is not recursive
+      const auto model_asset = asset_man.get_asset(mesh_instance.model_uuid);
+      lookup.model_id = model_asset ? model_asset->model_id : ModelID::Invalid;
+    }
+
+    lookup.model = asset_man.get_model(lookup.model_id);
+    lookup.model_uuid = mesh_instance.model_uuid;
+  }
+
+  const auto& model = lookup.model;
+  const auto model_id = lookup.model_id;
+  if (!model) {
+    return nullopt;
+  }
+
+  // a mesh's streamed fields are only written once its upload job sets its ready flag, so one still
+  // uploading reads as empty. Spawning attaches only ready meshes, this is the fallback
+  const auto is_mesh_ready = model->is_mesh_ready(mesh_instance.mesh_node_index);
+  const auto lod0_meshlet_count = is_mesh_ready ? model->lod0_meshlet_counts[mesh_instance.mesh_node_index] : 0_u32;
+  if (lookup.material_id == MaterialID::Invalid || lookup.material_uuid != mesh_instance.material_uuid) {
+    {
+      const auto material_asset = asset_man.get_asset(mesh_instance.material_uuid);
+      lookup.material_id = material_asset ? material_asset->material_id : MaterialID::Invalid;
+    }
+
+    if (lookup.material_id == MaterialID::Invalid) {
+      lookup.material_id = asset_man.get_null_material()->material_id;
+    }
+
+    lookup.material_uuid = mesh_instance.material_uuid;
+  }
+
+  const auto material_id = lookup.material_id;
+
+  const auto source = std::pair(mesh_instance.model_uuid, mesh_instance.mesh_node_index);
+  auto mesh_index = 0_u32;
+  if (const auto it = scene.gpu_mesh_index_by_source.find(source); it != scene.gpu_mesh_index_by_source.end()) {
+    mesh_index = it->second;
+    const auto& mesh_source = scene.gpu_mesh_sources[mesh_index];
+    if (mesh_source.model_id != model_id || mesh_source.lod0_meshlet_count != lod0_meshlet_count) {
+      return nullopt;
+    }
+  } else {
+    mesh_index = static_cast<u32>(scene.gpu_meshes.size());
+    scene.gpu_meshes.emplace_back(is_mesh_ready ? model->gpu_meshes[mesh_instance.mesh_node_index] : GPU::Mesh{});
+    scene.gpu_mesh_sources.emplace_back(
+      Scene::GPUMeshSource{
+        .model_id = model_id,
+        .mesh_node_index = static_cast<u32>(mesh_instance.mesh_node_index),
+        .lod0_meshlet_count = lod0_meshlet_count,
+      }
+    );
+    scene.gpu_mesh_blas_addresses.emplace_back(0_u64);
+    scene.gpu_mesh_index_by_source.emplace(source, mesh_index);
+    scene.is_gpu_meshes_changed = true;
+  }
+
+  // appended past every range in use, so its bits are still clear from the last reset
+  scene.gpu_mesh_instances.emplace_back(
+    GPU::MeshInstance{
+      .mesh_index = mesh_index,
+      .lod_index = 0,
+      .material_index = SlotMap_decode_id(material_id).index,
+      .transform_index = SlotMap_decode_id(mesh_instance.transform_id).index,
+      .meshlet_instance_visibility_offset = scene.max_meshlet_instance_count,
+      .flags = mesh_instance.cast_shadows ? GPU::MeshInstanceFlag::CastShadows : GPU::MeshInstanceFlag::None,
+      .layer_mask = mesh_instance.layer_mask,
+    }
+  );
+  scene.max_meshlet_instance_count += lod0_meshlet_count;
+
+  const auto gpu_index = static_cast<u32>(scene.gpu_mesh_instances.size() - 1);
+  auto& index_by_slot = scene.gpu_mesh_instance_index_by_slot;
+  if (slot_index >= index_by_slot.size()) {
+    index_by_slot.resize(slot_index + 1, ~0_u32);
+  }
+
+  index_by_slot[slot_index] = gpu_index;
+  scene.gpu_mesh_instance_slot_by_index.push_back(slot_index);
+  return gpu_index;
+}
+
+// swaps the last entry into the hole. False when only a rebuild can remove it: a skinned entry's index is
+// also held by the skinned tables and its skinning job
+static auto remove_gpu_mesh_instance(Scene& scene, u32 slot_index) -> bool {
+  auto& index_by_slot = scene.gpu_mesh_instance_index_by_slot;
+  if (slot_index >= index_by_slot.size() || index_by_slot[slot_index] == ~0_u32) {
+    return true;
+  }
+
+  const auto hole = index_by_slot[slot_index];
+  if (hole >= scene.gpu_mesh_instances.size()) {
+    return false;
+  }
+
+  const auto last = static_cast<u32>(scene.gpu_mesh_instances.size() - 1);
+  if (is_skinned_gpu_mesh_instance(scene, hole) || is_skinned_gpu_mesh_instance(scene, last)) {
+    return false;
+  }
+
+  const auto mesh_index = scene.gpu_mesh_instances[hole].mesh_index;
+  scene.unused_meshlet_instance_count += scene.gpu_mesh_sources[mesh_index].lod0_meshlet_count;
+  if (hole != last) {
+    // the moved entry keeps its visibility range, so what culling learned about it carries over
+    scene.gpu_mesh_instances[hole] = scene.gpu_mesh_instances[last];
+    const auto moved_slot = scene.gpu_mesh_instance_slot_by_index[last];
+    scene.gpu_mesh_instance_slot_by_index[hole] = moved_slot;
+    index_by_slot[moved_slot] = hole;
+    scene.changed_mesh_instance_indices.push_back(hole);
+  }
+
+  scene.gpu_mesh_instances.pop_back();
+  scene.gpu_mesh_instance_slot_by_index.pop_back();
+  index_by_slot[slot_index] = ~0_u32;
+  return true;
 }
 
 static auto physics_debug_draw_enabled(const Scene& scene) -> bool {
@@ -138,6 +520,11 @@ struct JsonEntityDeserializer : IEntitySerializer {
   simdjson::ondemand::value json_value;
   memory::ScopedStack stack;
   std::vector<UUID> requested_assets = {};
+  // where the component being read lives, so a handle field can be found again once its asset loads
+  flecs::entity_t entity_id = 0;
+  flecs::entity_t component_id = 0;
+  const u8* component_data = nullptr;
+  std::vector<PendingAssetRef> pending_asset_refs = {};
 
   JsonEntityDeserializer(flecs::world& world_, simdjson::ondemand::value value_)
       : IEntitySerializer(world_),
@@ -239,11 +626,11 @@ struct JsonEntityDeserializer : IEntitySerializer {
       return;
     }
 
+    // the field owns its string and flecs frees it with the component, so it can't point into the scratch stack
     auto result = field_result.get_string();
     if (!result.error()) {
-      auto str_view = result.value_unsafe();
-      auto* str_copy = stack.null_terminate_cstr(str_view);
-      *str = str_copy;
+      ecs_os_free(const_cast<c8*>(*str));
+      *str = ecs_os_strdup(stack.null_terminate_cstr(result.value_unsafe()));
     }
   }
 
@@ -275,21 +662,39 @@ struct JsonEntityDeserializer : IEntitySerializer {
       return;
     }
 
-    if (
-      underlying_kind == EcsOpU8 || underlying_kind == EcsOpU16 || underlying_kind == EcsOpU32 ||
-      underlying_kind == EcsOpU64
-    ) {
-      auto result = field_result.get_uint64();
-      auto current = static_cast<u64*>(ptr);
-      *current = result.value_unsafe();
-    } else if (
-      underlying_kind == EcsOpI8 || underlying_kind == EcsOpI16 || underlying_kind == EcsOpI32 ||
-      underlying_kind == EcsOpI64
-    ) {
-      auto result = field_result.get_int64();
-      auto current = static_cast<i64*>(ptr);
-      *current = result.value_unsafe();
+    // Written at the enum's own width, the low bytes of the value: a wider write runs into whatever the component
+    // holds next. Every platform the engine targets is little endian.
+    auto width = 0_sz;
+    switch (underlying_kind) {
+      case EcsOpU8 :
+      case EcsOpI8 : width = 1; break;
+      case EcsOpU16:
+      case EcsOpI16: width = 2; break;
+      case EcsOpU32:
+      case EcsOpI32: width = 4; break;
+      case EcsOpU64:
+      case EcsOpI64: width = 8; break;
+      default      : return;
     }
+
+    const auto is_signed = underlying_kind == EcsOpI8 || underlying_kind == EcsOpI16 || underlying_kind == EcsOpI32 ||
+                           underlying_kind == EcsOpI64;
+    auto value = 0_u64;
+    if (is_signed) {
+      auto result = field_result.get_int64();
+      if (result.error()) {
+        return;
+      }
+      value = static_cast<u64>(result.value_unsafe());
+    } else {
+      auto result = field_result.get_uint64();
+      if (result.error()) {
+        return;
+      }
+      value = result.value_unsafe();
+    }
+
+    std::memcpy(ptr, &value, width);
   }
 
   auto on_component(std::string_view name, flecs::id_t* component) -> void override {
@@ -344,6 +749,28 @@ struct JsonEntityDeserializer : IEntitySerializer {
 
     auto* opaque_info = ecs_get(world, field_type, EcsOpaque);
     if (!opaque_info) {
+      return;
+    }
+
+    // loading here would ignore the scene's load order, so the field only names its asset for now
+    if (flecs::entity(world, field_type).has<AssetRefTag>()) {
+      auto result = field_result.get_string();
+      if (result.error()) {
+        return;
+      }
+
+      const auto uuid = UUID::from_string(result.value_unsafe()).value_or(UUID(nullptr));
+      static_cast<AssetRef*>(field_ptr)->set_unresolved(uuid);
+      if (uuid) {
+        requested_assets.push_back(uuid);
+        pending_asset_refs.push_back({
+          .entity = entity_id,
+          .component = component_id,
+          .offset = static_cast<u32>(static_cast<const u8*>(field_ptr) - component_data),
+          .uuid = uuid,
+        });
+      }
+
       return;
     }
 
@@ -412,6 +839,36 @@ auto world_pose_to_local(flecs::entity entity, glm::vec3& position, glm::quat& r
   auto skew = glm::vec3{};
   auto perspective = glm::vec4{};
   glm::decompose(local, scale, rotation, position, skew, perspective);
+}
+
+// a body at rest blends between two equal poses, and mix/slerp of equal endpoints still drifts by an
+// ulp as alpha changes, so it is taken as is or the transform is re-dirtied every frame
+static auto blend_physics_pose(
+  const glm::vec3& previous_position,
+  const glm::quat& previous_rotation,
+  const glm::vec3& position,
+  const glm::quat& rotation,
+  const f32 alpha
+) -> std::pair<glm::vec3, glm::quat> {
+  if (previous_position == position && previous_rotation == rotation) {
+    return {position, rotation};
+  }
+
+  return {glm::mix(previous_position, position, alpha), glm::slerp(previous_rotation, rotation, alpha)};
+}
+
+// only an actual change is written, `modified` re-uploads the transform, re-dirties every child and
+// invalidates the cached shadow pages of a caster
+static auto write_physics_pose(flecs::entity entity, TransformComponent& tc, glm::vec3 position, glm::quat rotation)
+  -> void {
+  world_pose_to_local(entity, position, rotation);
+  if (position == tc.position && rotation == tc.rotation) {
+    return;
+  }
+
+  tc.position = position;
+  tc.rotation = rotation;
+  entity.modified<TransformComponent>();
 }
 
 auto Scene::safe_entity_name(this const Scene& self, std::string prefix, flecs::entity parent) -> std::string {
@@ -509,28 +966,19 @@ Scene::~Scene() {
   tearing_down = true;
 
   {
-    auto& asset_man = App::mod<AssetManager>();
-    for (const auto& [entity, emitter_id] : entity_particle_emitters_map) {
-      if (const auto* state = particle_emitters.slot(emitter_id); state && state->asset) {
-        asset_man.unload_asset(state->asset);
-      }
-    }
+    // the components' handles hold the particle systems' references and give them back with the world
     entity_particle_emitters_map.clear();
     particle_emitters.reset();
 
-    // the AnimatorComponent observer skips the instance while tearing down, so the crossfade ref
-    // it may still hold goes back here
-    animation_instances.for_each_active([&asset_man](usize, AnimationInstance& instance) {
-      if (instance.fade_from_clip_uuid) {
-        asset_man.unload_asset(instance.fade_from_clip_uuid);
-      }
-    });
+    // the AnimatorComponent observer skips the instance while tearing down, so the references its
+    // handles hold go back with the reset
     entity_to_animation_instance_map.clear();
     animation_instances.reset();
 
     entity_to_cinematic_instance_map.clear();
     cinematic_instances.reset();
 
+    auto& asset_man = App::mod<AssetManager>();
     for (const auto& spawn : pending_model_spawns) {
       if (spawn.hierarchy_spawned) {
         asset_man.unload_asset(spawn.model_uuid);
@@ -540,17 +988,30 @@ Scene::~Scene() {
   }
 
   destroy_terrain_collision();
-  set_terrain_edits_ref({});
+  terrain_edits_ref = UUID(nullptr);
   terrain.reset();
 
-  for (auto& [_, system] : lua_systems) {
-    system->on_remove(this);
+  for (auto& [_, script] : scripts) {
+    script->on_remove(this);
   }
 
-  lua_systems.clear();
+  scripts.clear();
+
+  // last, the runtime is what the scripts above ran inside of
+  if (script_runtime) {
+    script_runtime->on_remove(this);
+    script_runtime.reset();
+  }
+
   rml_view.reset();
-  auto& lua_manager = App::mod<LuaManager>();
-  lua_manager.get_state()->collect_gc();
+
+  if (renderer_instance) {
+    renderer_instance->release_queries();
+  }
+
+  // ecs_fini removes every entity still alive, and the observers that runs reach transforms, mesh_instances and the
+  // rest, which are declared after the world and so would already be destroyed by the time its own destructor ran
+  world.release();
 }
 
 auto Scene::init(this Scene& self, const std::string& name) -> void {
@@ -561,6 +1022,7 @@ auto Scene::init(this Scene& self, const std::string& name) -> void {
   self.scene_name = name;
 
   self.component_db.import_module(self.world.import<CoreComponentsModule>());
+  import_game_components(self.world, self.component_db);
 
   if (App::has_mod<Renderer>()) {
     auto& renderer = App::mod<Renderer>();
@@ -590,41 +1052,40 @@ auto Scene::init(this Scene& self, const std::string& name) -> void {
       }
     });
 
-  // whoever writes the uuid owns the ref, the same way MeshComponent and AudioSourceComponent do:
-  // the spawner acquires, `from_json` acquires every deserialized uuid, and the inspector's asset
-  // field releases the old and takes the new, so only the release is keyed on component lifetime
+  // a new parent changes the world matrix of the whole subtree, even under an entity with no
+  // transform of its own, which `set_dirty` can't queue
+  self.world.observer()
+    .with(flecs::ChildOf, flecs::Wildcard)
+    .event(flecs::OnAdd)
+    .event(flecs::OnRemove)
+    .each([&self](flecs::entity entity) {
+      if (!self.tearing_down) {
+        self.pending_transform_entities.push_back(entity.id());
+      }
+    });
+
   self.world.observer<AnimatorComponent>()
     .event(flecs::OnSet)
     .each([&self](flecs::iter& it, usize i, AnimatorComponent&) { self.attach_animator(it.entity(i)); });
 
   self.world.observer<AnimatorComponent>()
     .event(flecs::OnRemove)
-    .each([&self](flecs::iter& it, usize i, AnimatorComponent& animator) {
+    .each([&self](flecs::iter& it, usize i, AnimatorComponent&) {
       // the instance maps are already destroyed when the world goes down, ~Scene released them
       if (!self.tearing_down) {
         self.detach_animator(it.entity(i));
       }
-
-      if (animator.clip_uuid) {
-        App::mod<AssetManager>().unload_asset(animator.clip_uuid);
-      }
     });
 
-  // same ownership rule as AnimatorComponent: whoever writes the uuid owns the ref, so only the
-  // release is keyed on component lifetime
   self.world.observer<CinematicPlayerComponent>()
     .event(flecs::OnSet)
     .each([&self](flecs::iter& it, usize i, CinematicPlayerComponent&) { self.attach_cinematic(it.entity(i)); });
 
   self.world.observer<CinematicPlayerComponent>()
     .event(flecs::OnRemove)
-    .each([&self](flecs::iter& it, usize i, CinematicPlayerComponent& player) {
+    .each([&self](flecs::iter& it, usize i, CinematicPlayerComponent&) {
       if (!self.tearing_down) {
         self.detach_cinematic(it.entity(i));
-      }
-
-      if (player.cinematic_uuid) {
-        App::mod<AssetManager>().unload_asset(player.cinematic_uuid);
       }
     });
 
@@ -653,13 +1114,9 @@ auto Scene::init(this Scene& self, const std::string& name) -> void {
 
   self.world.observer<SkinnedMeshComponent>()
     .event(flecs::OnRemove)
-    .each([&self](flecs::iter& it, usize i, SkinnedMeshComponent& skinned) {
+    .each([&self](flecs::iter& it, usize i, SkinnedMeshComponent&) {
       if (!self.tearing_down) {
         unlink_skinned_mesh(self, it.entity(i));
-      }
-
-      if (skinned.skeleton_uuid) {
-        App::mod<AssetManager>().unload_asset(skinned.skeleton_uuid);
       }
     });
 
@@ -673,7 +1130,7 @@ auto Scene::init(this Scene& self, const std::string& name) -> void {
       auto entity = it.entity(i);
 
       if (mc.model_uuid)
-        self.attach_mesh(entity, mc.model_uuid, mc.mesh_index, mc.material_uuid, mc.cast_shadows);
+        self.attach_mesh(entity, mc.model_uuid.uuid(), mc.mesh_index, mc.material_uuid.uuid(), mc.cast_shadows);
 
       if (auto id = self.get_entity_transform_id(entity)) {
         if (auto* transform = self.get_entity_transform(*id)) {
@@ -682,18 +1139,14 @@ auto Scene::init(this Scene& self, const std::string& name) -> void {
       }
     });
 
-  // the general TransformComponent observer above owns world-transform propagation, so this one
-  // only refreshes mesh-local derived data, with MeshComponent a filter so mesh edits do not run it
-  self.world.observer<TransformComponent, MeshComponent>()
+  // the layer bits are copied into the mesh instance, so a layer edit reattaches the mesh
+  self.world.observer<LayerComponent, MeshComponent>()
     .term_at<MeshComponent>()
     .filter()
     .event(flecs::OnSet)
-    .each([&self](flecs::iter& it, usize i, TransformComponent&, MeshComponent& mc) {
-      auto entity = it.entity(i);
-      if (auto id = self.get_entity_transform_id(entity)) {
-        if (auto* transform = self.get_entity_transform(*id)) {
-          mc.world_aabb = mc.baked_aabb.get_transformed(transform->world);
-        }
+    .each([&self](flecs::iter& it, usize i, LayerComponent&, MeshComponent& mc) {
+      if (mc.model_uuid) {
+        self.attach_mesh(it.entity(i), mc.model_uuid.uuid(), mc.mesh_index, mc.material_uuid.uuid(), mc.cast_shadows);
       }
     });
 
@@ -730,12 +1183,14 @@ auto Scene::init(this Scene& self, const std::string& name) -> void {
       }
     });
 
+  // `resolve_transforms` refreshes the rect when the transform moves, so only sprite edits land here
   self.world.observer<TransformComponent, SpriteComponent>()
+    .term_at<TransformComponent>()
+    .filter()
     .event(flecs::OnSet)
     .event(flecs::OnAdd)
     .each([&self](flecs::iter& it, usize i, TransformComponent&, SpriteComponent& sprite) {
       auto entity = it.entity(i);
-      // Set sprite rect
       if (auto id = self.get_entity_transform_id(entity)) {
         if (auto* transform = self.get_entity_transform(*id)) {
           sprite.rect = AABB(glm::vec3(-0.5, -0.5, -0.5), glm::vec3(0.5, 0.5, 0.5));
@@ -763,7 +1218,7 @@ auto Scene::init(this Scene& self, const std::string& name) -> void {
           self.terrain.reset();
           self.terrain_entity = {};
           self.terrain_dirty = false;
-          self.set_terrain_edits_ref({});
+          self.terrain_edits_ref = UUID(nullptr);
         }
         return;
       }
@@ -779,7 +1234,7 @@ auto Scene::init(this Scene& self, const std::string& name) -> void {
 
       self.terrain_entity = entity;
       self.terrain_dirty = true;
-      self.set_terrain_edits_ref(c.terrain_edits);
+      self.terrain_edits_ref = c.terrain_edits.uuid();
     });
 
   self.world.observer<SpriteComponent>()
@@ -797,19 +1252,8 @@ auto Scene::init(this Scene& self, const std::string& name) -> void {
         return;
       }
 
-      auto& asset_man = App::mod<AssetManager>();
-      c.material = asset_man.create_asset(AssetType::Material, {});
-      asset_man.load_asset(c.material);
+      c.material = AssetHandle<Material>::acquire(App::mod<AssetManager>().create_asset(AssetType::Material, {}));
     });
-
-  self.world.observer<SpriteComponent>().event(flecs::OnRemove).each([](flecs::iter& it, usize i, SpriteComponent& c) {
-    auto& asset_man = App::mod<AssetManager>();
-    if (it.event() == flecs::OnRemove) {
-      // Must not hold a registry read guard across unload_asset(): it takes the registry
-      // write lock (self-deadlock otherwise). unload_asset() no-ops on missing/unloaded.
-      asset_man.unload_asset(c.material);
-    }
-  });
 
   self.world.observer<AudioListenerComponent>()
     .event(flecs::OnSet)
@@ -823,8 +1267,7 @@ auto Scene::init(this Scene& self, const std::string& name) -> void {
     .event(flecs::OnSet)
     .event(flecs::OnAdd)
     .each([](flecs::iter& it, usize i, AudioSourceComponent& c) {
-      auto& asset_man = App::mod<AssetManager>();
-      auto audio_asset = asset_man.get_audio(c.audio_source);
+      auto audio_asset = c.audio_source.get();
       if (!audio_asset || !audio_asset->get_source())
         return;
 
@@ -835,19 +1278,6 @@ auto Scene::init(this Scene& self, const std::string& name) -> void {
     .event(flecs::OnSet)
     .event(flecs::OnAdd)
     .each([](flecs::iter& it, usize i, SpriteAnimationComponent& c) { c.reset(); });
-
-  self.world.observer<MeshComponent>().event(flecs::OnRemove).each([](flecs::iter& it, usize i, MeshComponent& c) {
-    auto& asset_man = App::mod<AssetManager>();
-    asset_man.unload_asset(c.model_uuid);
-    asset_man.unload_asset(c.material_uuid);
-  });
-
-  self.world.observer<AudioSourceComponent>()
-    .event(flecs::OnRemove)
-    .each([](flecs::iter& it, usize i, AudioSourceComponent& c) {
-      auto& asset_man = App::mod<AssetManager>();
-      asset_man.unload_asset(c.audio_source);
-    });
 
   self.world.observer<RigidBodyComponent>()
     .event(flecs::OnSet)
@@ -915,7 +1345,6 @@ auto Scene::init(this Scene& self, const std::string& name) -> void {
     .each([&self](flecs::iter& it, usize i, ParticleSystemComponent& c) {
       ZoneScopedN("Particle system observer");
 
-      auto& asset_man = App::mod<AssetManager>();
       const auto entity = it.entity(i);
 
       if (it.event() == flecs::OnRemove) {
@@ -928,18 +1357,8 @@ auto Scene::init(this Scene& self, const std::string& name) -> void {
           return;
         }
 
-        auto asset = UUID{};
-        if (const auto* state = self.particle_emitters.slot(emitter_it->second)) {
-          asset = state->asset;
-        }
-
         self.particle_emitters.destroy_slot(emitter_it->second);
         self.entity_particle_emitters_map.erase(emitter_it);
-
-        if (asset) {
-          asset_man.unload_asset(asset);
-        }
-
         return;
       }
 
@@ -953,11 +1372,11 @@ auto Scene::init(this Scene& self, const std::string& name) -> void {
         return;
       }
 
-      // whoever writes the uuid owns the ref, the same way MeshComponent and AudioSourceComponent
-      // do. acquiring here as well would double count every scene load, since `from_json` already
-      // acquires every deserialized asset uuid
-      if (state->asset != c.particle_system) {
-        state->asset = c.particle_system;
+      // the component's handle holds the reference, the emitter only names the asset. The id is taken on
+      // every set, the scene loader resolves the handle after the emitter first sees it
+      state->asset_id = static_cast<ParticleSystemID>(c.particle_system.payload_id());
+      if (state->asset != c.particle_system.uuid()) {
+        state->asset = c.particle_system.uuid();
         state->pool_valid = false;
         state->time = 0.0f;
         state->spawn_accumulator = 0.0f;
@@ -993,8 +1412,7 @@ auto Scene::init(this Scene& self, const std::string& name) -> void {
   self.world.system<const TransformComponent, AudioSourceComponent>("audio_source_update")
     .kind(flecs::PreUpdate)
     .each([](const flecs::entity& e, const TransformComponent&, const AudioSourceComponent& ac) {
-      auto& asset_man = App::mod<AssetManager>();
-      auto audio = asset_man.get_audio(ac.audio_source);
+      auto audio = ac.audio_source.get();
       if (audio && audio->get_source()) {
         apply_audio_source(audio->get_source(), ac, e);
       }
@@ -1009,7 +1427,7 @@ auto Scene::init(this Scene& self, const std::string& name) -> void {
   self.world.system<VehicleComponent>("vehicle_input")
     .kind(flecs::OnUpdate)
     .tick_source(physics_tick_source)
-    .each([&self](VehicleComponent& vehicle) {
+    .each([&self](flecs::entity entity, VehicleComponent& vehicle) {
       if (!vehicle.runtime_constraint)
         return;
 
@@ -1017,6 +1435,15 @@ auto Scene::init(this Scene& self, const std::string& name) -> void {
       auto* controller = static_cast<JPH::WheeledVehicleController*>(constraint->GetController());
       controller
         ->SetDriverInput(vehicle.input_forward, vehicle.input_right, vehicle.input_brake, vehicle.input_hand_brake);
+
+      if (auto* grip = reinterpret_cast<std::vector<f32>*>(constraint->GetUserData())) {
+        entity.children([grip](flecs::entity child) {
+          const auto* wheel = child.try_get<VehicleWheelComponent>();
+          if (wheel && wheel->runtime_wheel_index < grip->size()) {
+            (*grip)[wheel->runtime_wheel_index] = glm::max(0.0f, wheel->grip);
+          }
+        });
+      }
 
       // jolt puts the body to sleep on its own and a sleeping chassis ignores driver input, braking
       // alone leaves it asleep so parked cars on the handbrake stay cheap
@@ -1038,9 +1465,19 @@ auto Scene::init(this Scene& self, const std::string& name) -> void {
       const auto owed_steps = std::round(it.delta_system_time() / self.physics_interval);
       const auto steps = std::clamp(static_cast<i32>(owed_steps), 1, 4);
 
+      // a step at a time rather than one Update with several collision steps, so scripts see every fixed step
       p.debug_renderer->begin_step(self.debug_renderer, physics_debug_draw_enabled(self));
-      self.physics_system
-        ->Update(self.physics_interval * static_cast<f32>(steps), steps, p.get_temp_allocator(), p.get_job_system());
+      for (i32 step = 0; step < steps; step++) {
+        self.for_each_script([&self](SceneScript& script) {
+          script.on_scene_fixed_update(&self, self.physics_interval);
+        });
+
+        self.physics_system->Update(self.physics_interval, 1, p.get_temp_allocator(), p.get_job_system());
+
+        self.dispatch_contacts();
+        self.dispatch_body_activations();
+      }
+
       p.debug_renderer->end_step();
     });
 
@@ -1088,8 +1525,13 @@ auto Scene::init(this Scene& self, const std::string& name) -> void {
       const auto* body = static_cast<const JPH::Body*>(rb.runtime_body);
       const auto& body_interface = self.physics_system->GetBodyInterface();
 
-      if (!body_interface.IsActive(body->GetID()))
+      // a sleeping body holds its last pose, so the interpolation settles on it instead of blending
+      // between the last two active ticks forever
+      if (!body_interface.IsActive(body->GetID())) {
+        rb.previous_translation = rb.translation;
+        rb.previous_rotation = rb.rotation;
         return;
+      }
 
       const JPH::Vec3 position = body->GetPosition();
       const JPH::Quat rotation = body->GetRotation();
@@ -1100,25 +1542,26 @@ auto Scene::init(this Scene& self, const std::string& name) -> void {
       rb.rotation = glm::quat::wxyz(rotation.GetW(), rotation.GetX(), rotation.GetY(), rotation.GetZ());
     });
 
+  const auto physics_alpha = [physics_tick_source] {
+    const auto* timer = physics_tick_source.try_get<flecs::Timer>();
+    return (timer && timer->timeout > 0.f) ? std::clamp(static_cast<f32>(timer->time / timer->timeout), 0.0f, 1.0f)
+                                           : 1.0f;
+  };
+
   self.world.system<TransformComponent, const RigidBodyComponent>("physics_interpolate")
     .kind(flecs::OnUpdate)
-    .each([physics_tick_source](const flecs::entity& e, TransformComponent& tc, const RigidBodyComponent& rb) {
+    .each([physics_alpha](const flecs::entity& e, TransformComponent& tc, const RigidBodyComponent& rb) {
       if (!rb.runtime_body)
         return;
 
-      const auto* timer = physics_tick_source.try_get<flecs::Timer>();
-      const f32 alpha = (timer && timer->timeout > 0.f)
-                          ? std::clamp(static_cast<f32>(timer->time / timer->timeout), 0.0f, 1.0f)
-                          : 1.0f;
-
-      auto position = glm::mix(rb.previous_translation, rb.translation, alpha);
-      auto rotation = glm::slerp(rb.previous_rotation, rb.rotation, alpha);
-      world_pose_to_local(e, position, rotation);
-
-      tc.position = position;
-      tc.rotation = rotation;
-
-      e.modified<TransformComponent>();
+      const auto [position, rotation] = blend_physics_pose(
+        rb.previous_translation,
+        rb.previous_rotation,
+        rb.translation,
+        rb.rotation,
+        physics_alpha()
+      );
+      write_physics_pose(e, tc, position, rotation);
     });
 
   self.world.system<TransformComponent, CharacterControllerComponent>("character_controller_update")
@@ -1137,13 +1580,29 @@ auto Scene::init(this Scene& self, const std::string& name) -> void {
       ch.translation = {position.GetX(), position.GetY(), position.GetZ()};
       ch.rotation = glm::quat::wxyz(rotation.GetW(), rotation.GetX(), rotation.GetY(), rotation.GetZ());
 
-      auto local_position = ch.translation;
-      auto local_rotation = ch.rotation;
-      world_pose_to_local(e, local_position, local_rotation);
-      tc.position = local_position;
-      tc.rotation = local_rotation;
+      if (ch.interpolation) {
+        return;
+      }
 
-      e.modified<TransformComponent>();
+      write_physics_pose(e, tc, ch.translation, ch.rotation);
+    });
+
+  // declared after character_controller_update so a tick frame blends from the freshly recorded pair
+  self.world.system<TransformComponent, const CharacterControllerComponent>("character_interpolate")
+    .kind(flecs::OnUpdate)
+    .each([physics_alpha](const flecs::entity& e, TransformComponent& tc, const CharacterControllerComponent& ch) {
+      if (!ch.interpolation || !ch.character) {
+        return;
+      }
+
+      const auto [position, rotation] = blend_physics_pose(
+        ch.previous_translation,
+        ch.previous_rotation,
+        ch.translation,
+        ch.rotation,
+        physics_alpha()
+      );
+      write_physics_pose(e, tc, position, rotation);
     });
 
   // -- Renderer Systems ---
@@ -1156,27 +1615,36 @@ auto Scene::init(this Scene& self, const std::string& name) -> void {
         Camera::update(cc, tc, ri->get_viewport_size());
     });
 
-  self.world.system<SpriteComponent>("sprite_aabb")
+  // the cvar is checked once per frame rather than per entity, and an iterator left unfinished has to
+  // be finalized or its tables stay locked
+  const auto draw_bounding_boxes = [&self](flecs::iter& it) {
+    if (!self.renderer_cvar.cvar_draw_bounding_boxes.get()) {
+      it.fini();
+      return;
+    }
+
+    while (it.next()) {
+      it.each();
+    }
+  };
+
+  self.world.system<const SpriteComponent>("sprite_aabb")
     .kind(flecs::PostUpdate)
-    .each([&self](const flecs::entity entity, SpriteComponent& sprite) {
-      if (self.renderer_cvar.cvar_draw_bounding_boxes.get()) {
-        self.debug_renderer.draw_aabb(sprite.rect, glm::vec4(1, 1, 1, 1.0f));
-      }
+    .run(draw_bounding_boxes, [&self](const SpriteComponent& sprite) {
+      self.debug_renderer.draw_aabb(sprite.rect, glm::vec4(1.0f, 1.0f, 1.0f, 1.0f));
     });
 
-  self.world.system<MeshComponent>("mesh_aabb")
+  self.world.system<const MeshComponent>("mesh_aabb")
     .kind(flecs::PostUpdate)
-    .each([&self](const flecs::entity entity, MeshComponent& mc) {
-      if (self.renderer_cvar.cvar_draw_bounding_boxes.get()) {
-        self.debug_renderer.draw_aabb(mc.world_aabb, glm::vec4(0.f, 1.f, 0.f, 1.0f));
-      }
+    .run(draw_bounding_boxes, [&self](const MeshComponent& mc) {
+      self.debug_renderer.draw_aabb(mc.world_aabb, glm::vec4(0.0f, 1.0f, 0.0f, 1.0f));
     });
 
   self.world.system<SpriteComponent, SpriteAnimationComponent>("sprite_animation_update")
     .kind(flecs::PostUpdate)
     .each([](flecs::iter& it, size_t, SpriteComponent& sprite, SpriteAnimationComponent& sprite_animation) {
       auto& asset_manager = App::mod<AssetManager>();
-      auto material = asset_manager.get_material(sprite.material);
+      auto material = sprite.material.get();
 
       if (
         sprite_animation.num_frames < 1 || sprite_animation.fps < 1 || sprite_animation.columns < 1 || !material ||
@@ -1213,15 +1681,24 @@ auto Scene::init(this Scene& self, const std::string& name) -> void {
       const u32 frame_y = frame / sprite_animation.columns;
 
       const auto albedo_texture = asset_manager.get_texture(material->albedo_texture);
-      auto& uv_size = material->uv_size;
+      if (!albedo_texture) {
+        return;
+      }
 
-      auto texture_size = glm::vec2(albedo_texture->get_extent().width, albedo_texture->get_extent().height);
-      uv_size = {
-        sprite_animation.frame_size[0] * 1.f / texture_size[0],
-        sprite_animation.frame_size[1] * 1.f / texture_size[1]
-      };
-      material->uv_offset = material->uv_offset + glm::vec2{uv_size.x * frame_x, uv_size.y * frame_y};
+      // the frame lives on the sprite, the material is shared and never edited from here
+      const auto texture_size = glm::vec2(albedo_texture->get_extent().width, albedo_texture->get_extent().height);
+      const auto frame_uv_size = sprite_animation.frame_size / texture_size;
+      sprite_animation.frame_uv_size = frame_uv_size;
+      sprite_animation.frame_uv_offset = frame_uv_size * glm::vec2(frame_x, frame_y);
     });
+
+  // after every engine system, so systems the runtime registers run after the engine's within a phase
+  if (scene_script_host) {
+    self.script_runtime = scene_script_host->create_runtime(self);
+    if (self.script_runtime) {
+      self.script_runtime->on_add(&self);
+    }
+  }
 }
 
 auto Scene::physics_init(this Scene& self) -> void {
@@ -1230,7 +1707,7 @@ auto Scene::physics_init(this Scene& self) -> void {
   // Remove old bodies and reset callbacks
   self.physics_deinit();
 
-  self.body_activation_listener_3d = std::make_unique<Physics3DBodyActivationListener>();
+  self.body_activation_listener_3d = std::make_unique<Physics3DBodyActivationListener>(&self);
   self.contact_listener_3d = std::make_unique<Physics3DContactListener>(&self);
   self.physics_system->SetBodyActivationListener(self.body_activation_listener_3d.get());
   self.physics_system->SetContactListener(self.contact_listener_3d.get());
@@ -1295,8 +1772,19 @@ auto Scene::physics_deinit(this Scene& self) -> void {
     }
   );
 
+  // jolt keeps the raw pointers, and removing the bodies above queued deactivations nothing should see
+  self.physics_system->SetBodyActivationListener(nullptr);
+  self.physics_system->SetContactListener(nullptr);
   self.body_activation_listener_3d.reset();
   self.contact_listener_3d.reset();
+
+  {
+    auto lock = std::unique_lock(self.body_activations_mutex);
+    self.pending_body_activations.clear();
+  }
+
+  auto lock = std::unique_lock(self.contacts_mutex);
+  self.pending_contacts.clear();
 }
 
 auto Scene::runtime_start(this Scene& self) -> void {
@@ -1323,29 +1811,27 @@ auto Scene::runtime_start(this Scene& self) -> void {
     }
   );
 
-  auto& asset_man = App::mod<AssetManager>();
-  auto& audio_engine = App::mod<AudioEngine>();
-  self.world.query_builder<const AudioSourceComponent>().build().each(
-    [&](flecs::entity e, const AudioSourceComponent& ac) {
-      if (!ac.play_on_awake) {
-        return;
+  if (App::has_mod<AudioEngine>()) {
+    auto& audio_engine = App::mod<AudioEngine>();
+    self.world.query_builder<const AudioSourceComponent>().build().each(
+      [&](flecs::entity e, const AudioSourceComponent& ac) {
+        if (!ac.play_on_awake) {
+          return;
+        }
+
+        auto audio = ac.audio_source.get();
+        if (!audio || !audio->get_source()) {
+          return;
+        }
+
+        // settings first so a spatialized sound doesn't start at the origin
+        apply_audio_source(audio->get_source(), ac, e);
+        audio_engine.play_source(audio->get_source());
       }
-
-      auto audio = asset_man.get_audio(ac.audio_source);
-      if (!audio || !audio->get_source()) {
-        return;
-      }
-
-      // settings first so a spatialized sound doesn't start at the origin
-      apply_audio_source(audio->get_source(), ac, e);
-      audio_engine.play_source(audio->get_source());
-    }
-  );
-
-  // Scripting
-  for (auto& [_, system] : self.lua_systems) {
-    system->on_scene_start(&self);
+    );
   }
+
+  self.for_each_script([&self](SceneScript& script) { script.on_scene_start(&self); });
 }
 
 auto Scene::runtime_stop(this Scene& self) -> void {
@@ -1360,19 +1846,17 @@ auto Scene::runtime_stop(this Scene& self) -> void {
   self.physics_deinit();
 
   // the play scene shares each asset's sound with the edit scene, so it would keep playing after stop
-  auto& asset_man = App::mod<AssetManager>();
-  auto& audio_engine = App::mod<AudioEngine>();
-  self.world.query_builder<const AudioSourceComponent>().build().each([&](const AudioSourceComponent& ac) {
-    auto audio = asset_man.get_audio(ac.audio_source);
-    if (audio && audio->get_source()) {
-      audio_engine.stop_source(audio->get_source());
-    }
-  });
-
-  // Scripting
-  for (auto& [_, system] : self.lua_systems) {
-    system->on_scene_stop(&self);
+  if (App::has_mod<AudioEngine>()) {
+    auto& audio_engine = App::mod<AudioEngine>();
+    self.world.query_builder<const AudioSourceComponent>().build().each([&](const AudioSourceComponent& ac) {
+      auto audio = ac.audio_source.get();
+      if (audio && audio->get_source()) {
+        audio_engine.stop_source(audio->get_source());
+      }
+    });
   }
+
+  self.for_each_script([&self](SceneScript& script) { script.on_scene_stop(&self); });
 
   if (auto* rml_context = self.get_rml_context()) {
     auto doc_count = rml_context->GetNumDocuments();
@@ -1391,18 +1875,14 @@ auto Scene::runtime_update(this Scene& self, const Timestep& delta_time) -> void
   self.run_deferred_functions();
   self.update_pending_model_spawns();
 
-  if (auto* rml_context = self.get_rml_context()) {
-    rml_context->Update();
-  }
-
   auto pre_update_phase_enabled = !self.world.entity(flecs::PreUpdate).has(flecs::Disabled);
   auto on_update_phase_enabled = !self.world.entity(flecs::OnUpdate).has(flecs::Disabled);
   const auto gameplay_enabled = pre_update_phase_enabled && on_update_phase_enabled;
   self.last_step_delta = gameplay_enabled ? static_cast<f32>(delta_time.get_seconds()) : 0.0f;
   if (gameplay_enabled) {
-    for (auto& [_, system] : self.lua_systems) {
-      system->on_scene_update(&self, static_cast<f32>(delta_time.get_seconds()));
-    }
+    self.for_each_script([&self, &delta_time](SceneScript& script) {
+      script.on_scene_update(&self, static_cast<f32>(delta_time.get_seconds()));
+    });
   }
 
   // before progress(), not after: camera_update runs in flecs::PostUpdate and has to see the pose a
@@ -1414,6 +1894,9 @@ auto Scene::runtime_update(this Scene& self, const Timestep& delta_time) -> void
   // rendering, and a skinned mesh whose pose was never evaluated collapses to the origin, while
   // clips only play when the scene runs, which `update_animations` decides for itself
   self.update_animations(delta_time.get_seconds());
+
+  // before the terrain bake below, which reads its entity's world matrix
+  self.resolve_transforms();
 
   if (physics_debug_draw_enabled(self)) {
     App::mod<Physics>().debug_renderer->draw(*self.physics_system, self.debug_renderer);
@@ -1449,16 +1932,66 @@ auto Scene::runtime_update(this Scene& self, const Timestep& delta_time) -> void
 auto Scene::prepare_render(this Scene& self) -> void {
   ZoneScoped;
 
+  // anything edited since the update, like the editor's inspector and gizmo, is still only queued
+  self.resolve_transforms();
+
   if (self.renderer_instance) {
+    // dies with this scope, and the renderer copies what it keeps out of `update_info`
+    memory::ScopedStack stack;
     auto& asset_man = App::mod<AssetManager>();
-    auto meshlet_instance_visibility_offset = 0_u32;
-    auto max_meshlet_instance_count = 0_u32;
     auto& gpu_meshes = self.gpu_meshes;
     // Parallel to `gpu_meshes`, so the TLAS build can look a BLAS up by mesh index.
     auto& blas_addresses = self.gpu_mesh_blas_addresses;
     auto& mesh_sources = self.gpu_mesh_sources;
     auto& gpu_mesh_instances = self.gpu_mesh_instances;
-    auto mesh_slot_to_gpu_index = ankerl::unordered_dense::map<u32, u32>();
+    auto& gpu_index_by_slot = self.gpu_mesh_instance_index_by_slot;
+
+    // removals first, so an add that reuses a removed instance's slot finds it free
+    if (!self.meshes_dirty) {
+      for (const auto slot_index : self.removed_mesh_instance_slots) {
+        if (!remove_gpu_mesh_instance(self, slot_index)) {
+          self.meshes_dirty = true;
+          break;
+        }
+      }
+
+      // past half, a rebuild is cheaper than carrying a visibility mask that is mostly holes
+      if (self.unused_meshlet_instance_count * 2 > self.max_meshlet_instance_count) {
+        self.meshes_dirty = true;
+      }
+
+      auto lookup = MeshInstanceLookup();
+      for (const auto instance_id : self.added_mesh_instances) {
+        if (self.meshes_dirty) {
+          break;
+        }
+
+        const auto* mesh_instance = self.mesh_instances.slotc(instance_id);
+        if (mesh_instance == nullptr) {
+          continue;
+        }
+
+        const auto slot_index = static_cast<u32>(SlotMap_decode_id(instance_id).index);
+        if (slot_index < gpu_index_by_slot.size() && gpu_index_by_slot[slot_index] != ~0_u32) {
+          continue;
+        }
+
+        const auto gpu_index = mesh_instance->animator_entity == 0
+                                 ? append_gpu_mesh_instance(self, lookup, slot_index, *mesh_instance)
+                                 : nullopt;
+        if (!gpu_index.has_value()) {
+          self.meshes_dirty = true;
+          break;
+        }
+
+        self.changed_mesh_instance_indices.push_back(*gpu_index);
+      }
+
+      self.gpu_mesh_instance_count = static_cast<u32>(gpu_mesh_instances.size());
+    }
+
+    self.removed_mesh_instance_slots.clear();
+    self.added_mesh_instances.clear();
     const auto meshes_were_dirty = self.meshes_dirty;
 
     if (self.meshes_dirty) {
@@ -1466,96 +1999,58 @@ auto Scene::prepare_render(this Scene& self) -> void {
       blas_addresses.clear();
       mesh_sources.clear();
       gpu_mesh_instances.clear();
+      self.gpu_mesh_index_by_source.clear();
+      self.gpu_mesh_instance_slot_by_index.clear();
+      self.changed_mesh_instance_indices.clear();
       self.skinned_mesh_instances.clear();
       self.skinned_vertex_total = 0;
-      auto mesh_instances = self.mesh_instances.slots_unsafe();
-      auto unique_mesh_to_gpu_mesh = ankerl::unordered_dense::map<std::pair<UUID, usize>, u32>();
+      self.max_meshlet_instance_count = 0;
+      self.unused_meshlet_instance_count = 0;
+      gpu_index_by_slot.assign(self.mesh_instances.capacity(), ~0_u32);
 
+      auto lookup = MeshInstanceLookup();
       self.mesh_instances.for_each_active([&](usize index, const MeshInstance& mesh_instance) {
-        auto model_id = ModelID::Invalid;
-        {
-          // scoped, because `get_model` re-enters `get_asset` and the registry lock is not recursive
-          const auto model_asset = asset_man.get_asset(mesh_instance.model_uuid);
-          model_id = model_asset ? model_asset->model_id : ModelID::Invalid;
+        const auto gpu_index = append_gpu_mesh_instance(self, lookup, static_cast<u32>(index), mesh_instance);
+        if (!gpu_index.has_value()) {
+          return;
         }
-        const auto model = asset_man.get_model(model_id);
-        const auto& mesh = model->gpu_meshes[mesh_instance.mesh_node_index];
-        const auto material_asset = asset_man.get_asset(mesh_instance.material_uuid);
-        const auto material_id = material_asset ? material_asset->material_id
-                                                : asset_man.get_null_material()->material_id;
-
-        auto unique_mesh = std::pair(mesh_instance.model_uuid, mesh_instance.mesh_node_index);
-        auto mesh_index = 0_u32;
-        if (auto it = unique_mesh_to_gpu_mesh.find(unique_mesh); it != unique_mesh_to_gpu_mesh.end()) {
-          mesh_index = it->second;
-        } else {
-          mesh_index = static_cast<u32>(gpu_meshes.size());
-          gpu_meshes.emplace_back(mesh);
-          mesh_sources.emplace_back(
-            GPUMeshSource{
-              .model_id = model_id,
-              .mesh_node_index = static_cast<u32>(mesh_instance.mesh_node_index),
-            }
-          );
-          blas_addresses.emplace_back(0_u64);
-          unique_mesh_to_gpu_mesh.emplace(unique_mesh, mesh_index);
-        }
-
-        auto lod0_index = 0;
-        const auto lod0_meshlet_count = model->lod0_meshlet_counts[mesh_instance.mesh_node_index];
-
-        auto& gpu_mesh_instance = gpu_mesh_instances.emplace_back();
-        gpu_mesh_instance.mesh_index = mesh_index;
-        gpu_mesh_instance.lod_index = lod0_index;
-        gpu_mesh_instance.material_index = SlotMap_decode_id(material_id).index;
-        gpu_mesh_instance.transform_index = SlotMap_decode_id(mesh_instance.transform_id).index;
-        gpu_mesh_instance.meshlet_instance_visibility_offset = meshlet_instance_visibility_offset;
-        gpu_mesh_instance.flags = mesh_instance.cast_shadows ? GPU::MeshInstanceFlag::CastShadows
-                                                             : GPU::MeshInstanceFlag::None;
-
-        const auto gpu_index = static_cast<u32>(gpu_mesh_instances.size() - 1);
-        mesh_slot_to_gpu_index[static_cast<u32>(index)] = gpu_index;
 
         const auto animator = self.world.entity(mesh_instance.animator_entity);
         const auto animation_it = mesh_instance.animator_entity != 0
                                     ? self.entity_to_animation_instance_map.find(animator)
                                     : self.entity_to_animation_instance_map.end();
 
+        auto& gpu_mesh_instance = gpu_mesh_instances[*gpu_index];
+        const auto& mesh = gpu_meshes[gpu_mesh_instance.mesh_index];
         if (animation_it != self.entity_to_animation_instance_map.end() && mesh.skin_joint_indices != 0) {
           gpu_mesh_instance.skinned_instance_index = static_cast<u32>(self.skinned_mesh_instances.size());
           self.skinned_mesh_instances.emplace_back(
             SkinnedMeshInstance{
-              .gpu_instance_index = gpu_index,
+              .gpu_instance_index = *gpu_index,
               .vertex_count = mesh.vertex_count,
               .vertex_offset = self.skinned_vertex_total,
               .mesh_instance_slot = static_cast<u32>(index),
-              .model_id = model_id,
+              .model_id = mesh_sources[gpu_mesh_instance.mesh_index].model_id,
               .mesh_node_index = static_cast<u32>(mesh_instance.mesh_node_index),
               .animation_instance_id = animation_it->second,
             }
           );
           self.skinned_vertex_total += mesh.vertex_count;
         }
-
-        meshlet_instance_visibility_offset += lod0_meshlet_count;
-        max_meshlet_instance_count += lod0_meshlet_count;
       });
 
       self.gpu_mesh_instance_count = static_cast<u32>(gpu_mesh_instances.size());
-      self.max_meshlet_instance_count = max_meshlet_instance_count;
-    } else if (!self.dirty_mesh_instances.empty()) {
-      u32 gpu_idx = 0;
-      self.mesh_instances.for_each_active([&](usize slot_index, const MeshInstance&) {
-        mesh_slot_to_gpu_index[static_cast<u32>(slot_index)] = gpu_idx++;
-      });
     }
 
-    auto dirty_mesh_instance_gpu_indices = std::vector<u32>();
-    dirty_mesh_instance_gpu_indices.reserve(self.dirty_mesh_instances.size() + self.skinned_mesh_instances.size());
+    // every dirty instance, plus at most one entry per skinned instance below
+    auto dirty_mesh_instance_gpu_indices = stack.alloc<u32>(
+      self.dirty_mesh_instances.size() + self.skinned_mesh_instances.size()
+    );
+    auto dirty_mesh_instance_count = 0_sz;
     for (const auto mesh_instance_id : self.dirty_mesh_instances) {
       const auto slot_index = SlotMap_decode_id(mesh_instance_id).index;
-      if (const auto it = mesh_slot_to_gpu_index.find(slot_index); it != mesh_slot_to_gpu_index.end()) {
-        dirty_mesh_instance_gpu_indices.push_back(it->second);
+      if (slot_index < gpu_index_by_slot.size() && gpu_index_by_slot[slot_index] != ~0_u32) {
+        dirty_mesh_instance_gpu_indices[dirty_mesh_instance_count++] = gpu_index_by_slot[slot_index];
       }
     }
 
@@ -1565,9 +2060,10 @@ auto Scene::prepare_render(this Scene& self) -> void {
     auto any_skinned_advanced = false;
     {
       auto cached_model_id = ModelID::Invalid;
-      auto cached_model = ReadGuard<Model>();
+      auto cached_model = AssetView<Model>();
       for (auto& skinned : self.skinned_mesh_instances) {
         skinned.pose_advanced = false;
+        skinned.needs_skinning = false;
 
         const auto* animation_instance = self.animation_instances.slot(skinned.animation_instance_id);
         if (animation_instance == nullptr || skinned.gpu_instance_index >= gpu_mesh_instances.size()) {
@@ -1587,32 +2083,53 @@ auto Scene::prepare_render(this Scene& self) -> void {
           cached_model_id = skinned.model_id;
         }
 
+        const auto is_mesh_ready = cached_model && cached_model->is_mesh_ready(skinned.mesh_node_index);
         skinned.index_address = 0;
         skinned.index_count = 0;
-        if (
-          cached_model && skinned.mesh_node_index < cached_model->lod0_index_ranges.size() &&
-          cached_model->is_mesh_ready(skinned.mesh_node_index)
-        ) {
+        if (is_mesh_ready && skinned.mesh_node_index < cached_model->lod0_index_ranges.size()) {
           const auto& range = cached_model->lod0_index_ranges[skinned.mesh_node_index];
           skinned.index_address = range.device_address;
           skinned.index_count = range.count;
         }
 
+        // a still pose keeps its skinned vertices, except that the first frame its mesh is ready
+        // skins once more, because every earlier run may have read vertices still uploading
+        skinned.needs_skinning = skinned.pose_advanced || !skinned.is_skinned_from_ready_mesh;
+        skinned.is_skinned_from_ready_mesh = is_mesh_ready;
+
         if (animation_instance->advanced) {
           any_skinned_advanced = true;
           if (gpu_mesh_instances[skinned.gpu_instance_index].flags & GPU::MeshInstanceFlag::CastShadows) {
-            dirty_mesh_instance_gpu_indices.push_back(skinned.gpu_instance_index);
+            dirty_mesh_instance_gpu_indices[dirty_mesh_instance_count++] = skinned.gpu_instance_index;
           }
+        }
+      }
+
+      // cleared here and not in update_animations, so a pose that changed on a tick nothing rendered
+      // still reaches the GPU. One animator can drive several meshes, hence after the whole loop
+      for (const auto& skinned : self.skinned_mesh_instances) {
+        if (auto* animation_instance = self.animation_instances.slot(skinned.animation_instance_id)) {
+          animation_instance->advanced = false;
         }
       }
     }
 
     // a BLAS address is a raw pointer the TLAS build dereferences, and nothing promises that whatever
     // moves one also raises `meshes_dirty`, so the table is re-read from the models every frame
-    // instead of being captured once at rebuild
-    {
+    // instead of being captured once at rebuild. Only while something traces, because the TLAS build is
+    // its one reader and this runs before the renderer uploads it, so a frame that starts tracing
+    // refreshes whatever went stale meanwhile
+    auto& render_context = App::get_rendercontext();
+    const auto is_tracing = render_context.use_ray_tracing() &&
+                            self.renderer_instance->tlas_has_consumer(self.renderer_cvar);
+    if (is_tracing) {
+      // static structures are built only once something traces against the TLAS, and a mesh still
+      // without one keeps address zero, which leaves its instances out of the TLAS
+      auto build_budget = StaticBLASBudget{
+        .triangle_budget = static_cast<u64>(std::max(0, self.renderer_cvar.cvar_rt_static_build_budget.get())),
+      };
       auto cached_model_id = ModelID::Invalid;
-      auto cached_model = ReadGuard<Model>();
+      auto cached_model = AssetView<Model>();
       for (const auto& [source, address] : std::views::zip(mesh_sources, blas_addresses)) {
         if (source.model_id != cached_model_id) {
           cached_model.reset();
@@ -1620,32 +2137,39 @@ auto Scene::prepare_render(this Scene& self) -> void {
           cached_model_id = source.model_id;
         }
 
-        address = cached_model && source.mesh_node_index < cached_model->mesh_blases.size()
-                    ? cached_model->mesh_blases[source.mesh_node_index].device_address
-                    : 0_u64;
+        address = cached_model ? AssetManager::resolve_mesh_blas(
+                                   render_context,
+                                   *cached_model.value,
+                                   source.mesh_node_index,
+                                   &build_budget
+                                 )
+                               : 0_u64;
       }
     }
     // Upload this frame's dirty transforms plus last frame's: the `previous_world` fix-up below
     // runs after the upload, so a transform's corrected previous matrix only reaches the GPU on the
     // following frame. Duplicates are collapsed inside the uploader.
-    auto transform_upload_ids = self.dirty_transforms;
-    transform_upload_ids.insert(
-      transform_upload_ids.end(),
-      self.previously_dirty_transforms.begin(),
-      self.previously_dirty_transforms.end()
+    auto transform_upload_ids = stack.alloc<GPU::TransformID>(
+      self.dirty_transforms.size() + self.previously_dirty_transforms.size()
+    );
+    std::ranges::copy(
+      self.previously_dirty_transforms,
+      std::ranges::copy(self.dirty_transforms, transform_upload_ids.begin()).out
     );
 
     auto update_info = RendererInstanceUpdateInfo{
       .mesh_instance_count = self.gpu_mesh_instance_count,
       .max_meshlet_instance_count = self.max_meshlet_instance_count,
       .meshes_dirty = meshes_were_dirty,
-      .mesh_instances_dirty = meshes_were_dirty || any_skinned_advanced,
+      .skinned_mesh_instances_dirty = any_skinned_advanced,
       .dirty_transform_ids = transform_upload_ids,
       .gpu_transforms = self.transforms.slots_unsafe(),
       .gpu_meshes = gpu_meshes,
       .gpu_mesh_blas_addresses = blas_addresses,
       .gpu_mesh_instances = gpu_mesh_instances,
-      .dirty_mesh_instance_indices = dirty_mesh_instance_gpu_indices,
+      .dirty_mesh_instance_indices = dirty_mesh_instance_gpu_indices.first(dirty_mesh_instance_count),
+      .changed_mesh_instance_indices = self.changed_mesh_instance_indices,
+      .is_gpu_meshes_changed = self.is_gpu_meshes_changed,
       .skinned_mesh_instances = self.skinned_mesh_instances,
       .skinning_transforms = self.skinning_transforms,
       .skinned_vertex_total = self.skinned_vertex_total,
@@ -1663,63 +2187,127 @@ auto Scene::prepare_render(this Scene& self) -> void {
   }
 }
 
-auto Scene::get_lua_system(this const Scene& self, const UUID& lua_script) -> LuaSystem* {
+auto define_component(
+  flecs::world& world, ComponentDB* component_db, std::string_view name, std::span<const ComponentField> fields
+) -> flecs::entity {
   ZoneScoped;
 
-  const auto it = self.lua_systems.find(lua_script);
-
-  return it == self.lua_systems.end() ? nullptr : it->second.get();
-}
-
-auto Scene::get_lua_systems(this const Scene& self)
-  -> const ankerl::unordered_dense::map<UUID, std::unique_ptr<LuaSystem>>& {
-  ZoneScoped;
-
-  return self.lua_systems;
-}
-
-auto Scene::add_lua_system(this Scene& self, const UUID& lua_script) -> void {
-  ZoneScoped;
-
-  auto& asset_man = App::mod<AssetManager>();
-  if (!asset_man.get_asset(lua_script)->is_loaded()) {
-    asset_man.load_asset(lua_script);
+  memory::ScopedStack stack;
+  auto component = world.component(stack.null_terminate_cstr(name));
+  if (component.has<flecs::Struct>()) {
+    fields = {};
   }
 
-  // Copy the source out and drop the guard before running any Lua, which can reach back into the asset registry.
-  auto script = LuaScript{};
-  {
-    auto guard = asset_man.get_script(lua_script);
-    if (!guard) {
-      OX_LOG_ERROR("Failed to add lua system {}, script asset is not loaded.", lua_script.str());
-      return;
+  for (const auto& field : fields) {
+    const auto* field_name = stack.null_terminate_cstr(field.name);
+    switch (field.type) {
+      case ComponentFieldType::F32   : component.member<f32>(field_name); break;
+      case ComponentFieldType::F64   : component.member<f64>(field_name); break;
+      case ComponentFieldType::I8    : component.member<i8>(field_name); break;
+      case ComponentFieldType::I16   : component.member<i16>(field_name); break;
+      case ComponentFieldType::I32   : component.member<i32>(field_name); break;
+      case ComponentFieldType::I64   : component.member<i64>(field_name); break;
+      case ComponentFieldType::U8    : component.member<u8>(field_name); break;
+      case ComponentFieldType::U16   : component.member<u16>(field_name); break;
+      case ComponentFieldType::U32   : component.member<u32>(field_name); break;
+      case ComponentFieldType::U64   : component.member<u64>(field_name); break;
+      case ComponentFieldType::Bool  : component.member<bool>(field_name); break;
+      case ComponentFieldType::String: component.member<std::string>(field_name); break;
+      case ComponentFieldType::Vec2  : component.member<glm::vec2>(field_name); break;
+      case ComponentFieldType::Vec3  : component.member<glm::vec3>(field_name); break;
+      case ComponentFieldType::Vec4  : component.member<glm::vec4>(field_name); break;
+      case ComponentFieldType::Quat  : component.member<glm::quat>(field_name); break;
     }
-    script = guard.copy();
   }
 
-  auto [it, inserted] = self.lua_systems.try_emplace(lua_script, std::make_unique<LuaSystem>(script));
-  if (!inserted) {
-    return;
+  if (component_db && !component_db->is_component_known(component)) {
+    component_db->components.emplace_back(component);
   }
 
-  it->second->on_add(&self);
-
-  OX_LOG_TRACE("Added lua system to the scene {}", script.path);
+  return component;
 }
 
-auto Scene::remove_lua_system(this Scene& self, const UUID& lua_script) -> void {
+auto Scene::define_component(this Scene& self, std::string_view name, std::span<const ComponentField> fields)
+  -> flecs::entity {
+  return ox::define_component(self.world, &self.component_db, name, fields);
+}
+
+auto Scene::undefine_component(this Scene& self, flecs::entity component) -> void {
   ZoneScoped;
 
-  const auto it = self.lua_systems.find(lua_script);
-  if (it == self.lua_systems.end()) {
+  std::erase(self.component_db.components, flecs::id(component));
+  component.destruct();
+}
+
+auto Scene::get_scripts(this const Scene& self)
+  -> const ankerl::unordered_dense::map<ScriptKey, std::unique_ptr<SceneScript>>& {
+  ZoneScoped;
+
+  return self.scripts;
+}
+
+auto Scene::add_script_type(this Scene& self, std::string_view type_name) -> std::expected<void, std::string> {
+  ZoneScoped;
+
+  auto key = ScriptKey{.type_name = std::string(type_name)};
+  if (self.scripts.contains(key)) {
+    return {};
+  }
+
+  if (!scene_script_host) {
+    return std::unexpected(fmt::format("Can't add script {}, no scripting module is loaded", type_name));
+  }
+
+  auto script = scene_script_host->create_script(self, type_name);
+  if (!script) {
+    return std::unexpected(std::move(script.error()));
+  }
+
+  self.add_script(std::move(key), std::move(*script));
+
+  return {};
+}
+
+auto Scene::set_script_host(SceneScriptHost* host) -> void { scene_script_host = host; }
+
+auto Scene::add_component_module(std::string name, void (*bind)(ComponentRegistry& registry)) -> void {
+  ZoneScoped;
+
+  game_component_modules.push_back({.name = std::move(name), .bind = bind});
+}
+
+auto Scene::add_script(this Scene& self, ScriptKey key, std::unique_ptr<SceneScript> script) -> SceneScript* {
+  ZoneScoped;
+
+  auto [it, is_inserted] = self.scripts.try_emplace(std::move(key), std::move(script));
+  if (!is_inserted) {
+    return nullptr;
+  }
+
+  // on_add can add or remove scripts, which would move the entry out from under the iterator
+  auto* added = it->second.get();
+  added->on_add(&self);
+
+  return added;
+}
+
+auto Scene::remove_script(this Scene& self, const ScriptKey& key) -> void {
+  ZoneScoped;
+
+  const auto it = self.scripts.find(key);
+  if (it == self.scripts.end()) {
     return;
   }
 
-  it->second->on_remove(&self);
+  // taken out before on_remove runs, which may add or remove other scripts
+  auto script = std::move(it->second);
+  self.scripts.erase(it);
 
-  OX_LOG_TRACE("Removed lua system from the scene {}", it->second->get_path());
+  script->on_remove(&self);
 
-  self.lua_systems.erase(it);
+  OX_LOG_TRACE("Removed script {} from the scene", script->display_name());
+
+  script.reset();
 }
 
 auto Scene::get_physics_system(this const Scene& self) -> JPH::PhysicsSystem* {
@@ -1748,11 +2336,12 @@ auto Scene::defer_function(this Scene& self, const std::function<void(Scene* sce
 auto Scene::run_deferred_functions(this Scene& self) -> void {
   ZoneScoped;
 
-  if (!self.deferred_functions_.empty()) {
-    for (auto& func : self.deferred_functions_) {
-      func(&self);
-    }
-    self.deferred_functions_.clear();
+  // swapped out first, a deferred function that defers another would otherwise grow the vector under the loop. What
+  // it defers runs on the next call
+  auto functions = decltype(self.deferred_functions_){};
+  std::swap(functions, self.deferred_functions_);
+  for (auto& func : functions) {
+    func(&self);
   }
 }
 
@@ -1784,7 +2373,7 @@ auto Scene::create_entity(const std::string& name, bool safe_naming) const -> fl
   return e.add<TransformComponent>().add<LayerComponent>();
 }
 
-auto Scene::spawn_model_hierarchy(this Scene& self, Model& model, PendingModelSpawn& spawn) -> flecs::entity {
+auto Scene::spawn_model_hierarchy(this Scene& self, const Model& model, PendingModelSpawn& spawn) -> flecs::entity {
   ZoneScoped;
 
   const auto& root_node = model.mesh_groups.front();
@@ -1822,9 +2411,8 @@ auto Scene::spawn_model_hierarchy(this Scene& self, Model& model, PendingModelSp
         .intensity = node_light.intensity,
       };
 
-      if (node_light.range.has_value()) {
-        lc.radius = *node_light.range;
-      }
+      // glTF leaves range out for an infinite light, the renderer reads 0 as unbounded
+      lc.radius = node_light.range.value_or(0.0f);
       if (node_light.inner_cone_angle.has_value()) {
         lc.inner_cone_angle = *node_light.inner_cone_angle;
       }
@@ -1838,15 +2426,9 @@ auto Scene::spawn_model_hierarchy(this Scene& self, Model& model, PendingModelSp
 
   if (model.skeleton_uuid) {
     const auto clip_uuid = model.animations.empty() ? UUID(nullptr) : model.animations.front();
-    if (clip_uuid) {
-      // acquire_ref, not load_asset: the clip was published by the model load this is spawning
-      // from, and load_asset would re-enter load_model while the caller still holds a read guard
-      // on the model
-      auto& asset_man = App::mod<AssetManager>();
-      asset_man.acquire_ref(asset_man.get_asset(clip_uuid));
-    }
-
-    root_entity.set<AnimatorComponent>({.clip_uuid = clip_uuid});
+    // from_loaded, not acquire: the clip was published by the model load this is spawning from, and
+    // loading would re-enter load_model while the caller still holds a read guard on the model
+    root_entity.set<AnimatorComponent>({.clip_uuid = AssetHandle<AnimationClip>::from_loaded(clip_uuid)});
   }
 
   emit_group_contents(root_entity, root_node, 0);
@@ -1884,7 +2466,7 @@ auto Scene::spawn_model_hierarchy(this Scene& self, Model& model, PendingModelSp
   return root_entity;
 }
 
-auto Scene::resolve_mesh_spawn(this Scene& self, Model& model, const PendingModelSpawn::MeshEntity& mesh_entity)
+auto Scene::resolve_mesh_spawn(this Scene& self, const Model& model, const PendingModelSpawn::MeshEntity& mesh_entity)
   -> MeshSpawnInfo {
   ZoneScoped;
   memory::ScopedStack stack;
@@ -1910,25 +2492,20 @@ auto Scene::resolve_mesh_spawn(this Scene& self, Model& model, const PendingMode
 auto Scene::spawn_model_mesh_entity(this Scene& self, const UUID& model_uuid, const MeshSpawnInfo& info) -> void {
   ZoneScoped;
 
-  // the MeshComponent OnRemove observer releases once per mesh entity, so each one holds its own refs.
-  // the material is the model's own, but the component names it and the inspector swaps it as an
-  // owned ref, so it counts as one here too
-  auto& asset_man = App::mod<AssetManager>();
-  asset_man.acquire_ref(asset_man.get_asset(model_uuid));
-  asset_man.acquire_ref(asset_man.get_asset(info.material_uuid));
-
+  // every mesh entity holds its own references. The material is the model's own, but the component
+  // names it and the inspector swaps it, so it holds one too. from_loaded, because both were loaded by
+  // the model this spawns from
   auto entity = self.create_entity(self.safe_entity_name(info.name, info.parent), false);
   entity.set<TransformComponent>({});
   // before MeshComponent: attach_mesh reads it to decide which transform the instance follows
   if (info.skeleton_uuid) {
-    asset_man.acquire_ref(asset_man.get_asset(info.skeleton_uuid));
-    entity.set<SkinnedMeshComponent>({.skeleton_uuid = info.skeleton_uuid});
+    entity.set<SkinnedMeshComponent>({.skeleton_uuid = AssetHandle<Skeleton>::from_loaded(info.skeleton_uuid)});
   }
   entity.child_of(info.parent);
   entity.set<MeshComponent>({
-    .model_uuid = model_uuid,
+    .model_uuid = AssetHandle<Model>::from_loaded(model_uuid),
     .mesh_index = static_cast<u32>(info.mesh_index),
-    .material_uuid = info.material_uuid,
+    .material_uuid = AssetHandle<Material>::from_loaded(info.material_uuid),
     .baked_aabb = info.aabb,
   });
   entity.modified<TransformComponent>();
@@ -2019,13 +2596,14 @@ auto Scene::create_particle_system_entity(this Scene& self, const UUID& asset_uu
     }
   }
 
-  if (!asset_man.load_asset(asset_uuid)) {
+  auto particle_system = AssetHandle<ParticleSystem>::acquire(asset_uuid);
+  if (!particle_system.is_loaded()) {
     return {};
   }
 
   auto entity = self.create_entity(name, true);
   entity.set<ParticleSystemComponent>(ParticleSystemComponent{
-    .particle_system = asset_uuid,
+    .particle_system = std::move(particle_system),
   });
 
   return entity;
@@ -2128,55 +2706,102 @@ auto Scene::get_local_transform(flecs::entity entity) -> glm::mat4 {
 }
 
 auto Scene::set_dirty(this Scene& self, flecs::entity entity) -> void {
+  OX_ASSERT(entity.has<TransformComponent>());
+  self.pending_transform_entities.push_back(entity.id());
+}
+
+auto Scene::resolve_transforms(this Scene& self) -> void {
   ZoneScoped;
 
-  auto visit_parent = [](this auto& visitor, Scene& s, flecs::entity e) -> glm::mat4 {
-    auto local_mat = glm::mat4(1.0f);
-    if (e.has<TransformComponent>()) {
-      local_mat = s.get_local_transform(e);
-    }
-
-    auto parent = e.parent();
-    if (parent) {
-      return visitor(s, parent) * local_mat;
-    } else {
-      return local_mat;
-    }
-  };
-
-  OX_ASSERT(entity.has<TransformComponent>());
-  auto it = self.entity_transforms_map.find(entity);
-  if (it == self.entity_transforms_map.end()) {
+  auto& pending = self.pending_transform_entities;
+  if (pending.empty()) {
     return;
   }
 
-  auto transform_id = it->second;
-  auto* gpu_transform = self.transforms.slot(transform_id);
-  gpu_transform->world = visit_parent(self, entity);
-  self.dirty_transforms.push_back(transform_id);
+  std::ranges::sort(pending);
+  pending.erase(std::ranges::unique(pending).begin(), pending.end());
 
-  // Mark the entity's mesh instance (if any) as dirty so the VSM invalidate-pages
-  // pass can clear pages the mesh used to cover. Child entities are notified below,
-  // which re-enters `set_dirty` for each child that has a transform.
-  if (
-    const auto mesh_it = self.entity_to_mesh_instance_map.find(entity);
-    mesh_it != self.entity_to_mesh_instance_map.end()
-  ) {
-    // a non-caster is in no shadow page, moving it has nothing to invalidate
-    if (
-      const auto* mesh_instance = self.mesh_instances.slot(mesh_it->second);
-      mesh_instance && mesh_instance->cast_shadows
-    ) {
-      self.dirty_mesh_instances.push_back(mesh_it->second);
+  // top-down, so every matrix is one multiply off its parent's instead of a walk to the root. An
+  // entity without a transform passes its parent's matrix through, as if it had an identity one
+  auto resolve_subtree = [&self](this auto& resolve, flecs::entity entity, const glm::mat4& parent_world) -> void {
+    auto entity_world = parent_world;
+    if (const auto it = self.entity_transforms_map.find(entity); it != self.entity_transforms_map.end()) {
+      entity_world = parent_world * Scene::get_local_transform(entity);
+      if (auto* gpu_transform = self.transforms.slot(it->second)) {
+        gpu_transform->world = entity_world;
+        self.dirty_transforms.push_back(it->second);
+      }
+
+      // a non-caster is in no shadow page, moving it has nothing to invalidate
+      if (
+        const auto mesh_it = self.entity_to_mesh_instance_map.find(entity);
+        mesh_it != self.entity_to_mesh_instance_map.end()
+      ) {
+        if (
+          const auto* mesh_instance = self.mesh_instances.slot(mesh_it->second);
+          mesh_instance && mesh_instance->cast_shadows
+        ) {
+          self.dirty_mesh_instances.push_back(mesh_it->second);
+        }
+      }
+
+      if (auto* mc = entity.try_get_mut<MeshComponent>()) {
+        mc->world_aabb = mc->baked_aabb.get_transformed(entity_world);
+      }
+
+      if (auto* sprite = entity.try_get_mut<SpriteComponent>()) {
+        sprite->rect = AABB(glm::vec3(-0.5f), glm::vec3(0.5f)).get_transformed(entity_world);
+      }
+    }
+
+    entity.children([&resolve, &entity_world](flecs::entity child) { resolve(child, entity_world); });
+  };
+
+  for (const auto id : pending) {
+    const auto entity = flecs::entity(self.world, id);
+    if (!entity.is_alive()) {
+      continue;
+    }
+
+    // a pending ancestor's subtree already covers this one, otherwise the nearest ancestor with a
+    // transform is up to date, since a change to it would have queued it
+    auto is_covered = false;
+    auto is_parent_found = false;
+    auto parent_world = glm::mat4(1.0f);
+    for (auto ancestor = entity.parent(); ancestor; ancestor = ancestor.parent()) {
+      if (std::ranges::binary_search(pending, ancestor.id())) {
+        is_covered = true;
+        break;
+      }
+
+      if (is_parent_found) {
+        continue;
+      }
+
+      if (const auto it = self.entity_transforms_map.find(ancestor); it != self.entity_transforms_map.end()) {
+        if (const auto* gpu_transform = self.transforms.slotc(it->second)) {
+          parent_world = gpu_transform->world;
+          is_parent_found = true;
+        }
+      }
+    }
+
+    if (!is_covered) {
+      resolve_subtree(entity, parent_world);
     }
   }
 
-  // notify children
-  entity.children([](flecs::entity e) {
-    if (e.has<TransformComponent>()) {
-      e.modified<TransformComponent>();
+  pending.clear();
+}
+
+auto Scene::get_resolved_world_transform(this const Scene& self, flecs::entity entity) -> glm::mat4 {
+  if (const auto it = self.entity_transforms_map.find(entity); it != self.entity_transforms_map.end()) {
+    if (const auto* gpu_transform = self.transforms.slotc(it->second)) {
+      return gpu_transform->world;
     }
-  });
+  }
+
+  return Scene::get_world_transform(entity);
 }
 
 auto Scene::get_entity_transform_id(flecs::entity entity) const -> option<GPU::TransformID> {
@@ -2270,13 +2895,34 @@ auto Scene::bake_terrain(this Scene& self) -> void {
   terrain->collision_friction = c.collision_friction;
   terrain->collision_restitution = c.collision_restitution;
 
-  auto& asset_man = App::mod<AssetManager>();
-  const auto material_index = [&asset_man](const UUID& uuid) -> u32 {
-    if (!uuid || !asset_man.is_loaded(uuid)) {
+  const auto world_min = terrain->world_min();
+  terrain->track_points.clear();
+  for (const auto& waypoint : self.terrain_track) {
+    terrain->track_points.push_back({
+      .position = waypoint.position - world_min,
+      .half_width = waypoint.width * 0.5f,
+      .shoulder = waypoint.shoulder,
+    });
+  }
+  terrain->track_smoothing = self.terrain_track_smoothing;
+
+  const auto height_scale = terrain->height_scale();
+  terrain->stamps.clear();
+  for (const auto& stamp : self.terrain_stamps) {
+    terrain->stamps.push_back({
+      .start = stamp.start - world_min,
+      .end = stamp.end - world_min,
+      .radius = stamp.radius,
+      .height = height_scale > 0.0f ? stamp.height / height_scale : 0.0f,
+    });
+  }
+
+  const auto material_index = [](const AssetHandle<Material>& material) -> u32 {
+    if (!material.is_loaded()) {
       return GPU::TERRAIN_INVALID_LAYER_MATERIAL;
     }
-    const auto asset = asset_man.get_asset(uuid);
-    return asset ? SlotMap_decode_id(asset->material_id).index : GPU::TERRAIN_INVALID_LAYER_MATERIAL;
+
+    return SlotMap_decode_id(static_cast<MaterialID>(material.payload_id())).index;
   };
   terrain->layer_material_indices = {
     material_index(c.layer_grass),
@@ -2319,7 +2965,7 @@ auto Scene::bake_terrain(this Scene& self) -> void {
 
   // `create` only leaves the maps uninitialized when it had to allocate new ones, which is exactly
   // when the strokes have to come back off the asset.
-  self.set_terrain_edits_ref(c.terrain_edits);
+  self.terrain_edits_ref = c.terrain_edits.uuid();
   if (terrain->edits_uninitialized && self.terrain_edits_ref) {
     if (auto edits = App::mod<AssetManager>().get_terrain_edits(self.terrain_edits_ref)) {
       terrain->upload_edits(*edits.value);
@@ -2343,11 +2989,7 @@ auto Scene::find_animator_entity(flecs::entity entity) -> flecs::entity {
 }
 
 auto Scene::end_animation_fade(this Scene& self, AnimationInstance& instance) -> void {
-  if (instance.fade_from_clip_uuid) {
-    App::mod<AssetManager>().unload_asset(instance.fade_from_clip_uuid);
-    instance.fade_from_clip_uuid = UUID(nullptr);
-  }
-
+  instance.fade_from_clip = {};
   instance.fade_duration = 0.0f;
   instance.fade_elapsed = 0.0f;
 }
@@ -2360,13 +3002,9 @@ auto Scene::attach_animator(this Scene& self, flecs::entity entity) -> bool {
     return false;
   }
 
-  auto& asset_man = App::mod<AssetManager>();
-
   auto clip_skeleton_uuid = UUID(nullptr);
-  if (animator->clip_uuid) {
-    if (auto clip = asset_man.get_animation(animator->clip_uuid)) {
-      clip_skeleton_uuid = clip->skeleton_uuid;
-    }
+  if (const auto clip = animator->clip_uuid.get()) {
+    clip_skeleton_uuid = clip->skeleton_uuid;
   }
 
   // the skin is what the joint indices were built against, so it decides the skeleton, and a clip
@@ -2376,7 +3014,7 @@ auto Scene::attach_animator(this Scene& self, flecs::entity entity) -> bool {
     OX_LOG_WARN(
       "Animator '{}' plays clip {} whose skeleton does not match its skinned meshes; the clip is ignored.",
       entity.name().c_str(),
-      animator->clip_uuid.str()
+      animator->clip_uuid.uuid().str()
     );
   }
   const auto skeleton_uuid = skin_skeleton_uuid ? skin_skeleton_uuid : clip_skeleton_uuid;
@@ -2384,7 +3022,7 @@ auto Scene::attach_animator(this Scene& self, flecs::entity entity) -> bool {
   auto instance_it = self.entity_to_animation_instance_map.find(entity);
   if (instance_it == self.entity_to_animation_instance_map.end()) {
     const auto instance_id = self.animation_instances.create_slot(
-      AnimationInstance{.skeleton_uuid = skeleton_uuid, .clip_uuid = animator->clip_uuid}
+      AnimationInstance{.skeleton = AssetHandle<Skeleton>::from_loaded(skeleton_uuid), .clip = animator->clip_uuid}
     );
     self.entity_to_animation_instance_map.emplace(entity, instance_id);
     self.relink_skinned_meshes(entity);
@@ -2397,27 +3035,31 @@ auto Scene::attach_animator(this Scene& self, flecs::entity entity) -> bool {
     return false;
   }
 
-  if (instance->clip_uuid != animator->clip_uuid) {
+  if (instance->clip.uuid() != animator->clip_uuid.uuid()) {
     // a second swap mid-fade supersedes the first, so that clip's reference goes back now
     self.end_animation_fade(*instance);
 
     // assigning a different clip is what starts a crossfade, and the outgoing clip keeps its own
-    // clock so it carries on playing underneath, taking its own reference because by the time this
-    // runs the setter may already have released the component's
-    if (instance->clip_uuid && animator->blend_time > 0.0f && asset_man.load_asset(instance->clip_uuid)) {
-      instance->fade_from_clip_uuid = instance->clip_uuid;
+    // clock so it carries on playing underneath. The instance's own handle is what keeps it loaded,
+    // since by the time this runs the setter has already let go of the component's
+    if (instance->clip.is_loaded() && animator->blend_time > 0.0f) {
+      instance->fade_from_clip = std::move(instance->clip);
       instance->fade_from_time = instance->current_time;
       instance->fade_duration = animator->blend_time;
       instance->fade_elapsed = 0.0f;
     }
 
-    instance->clip_uuid = animator->clip_uuid;
+    instance->clip = animator->clip_uuid;
     instance->current_time = 0.0f;
+    instance->pose_dirty = true;
+  } else if (!instance->clip.is_loaded() && animator->clip_uuid.is_loaded()) {
+    // the scene loader hands the component its reference after the instance already copied it empty
+    instance->clip = animator->clip_uuid;
     instance->pose_dirty = true;
   }
 
-  if (skeleton_uuid && instance->skeleton_uuid != skeleton_uuid) {
-    instance->skeleton_uuid = skeleton_uuid;
+  if (skeleton_uuid && (instance->skeleton.uuid() != skeleton_uuid || !instance->skeleton.is_loaded())) {
+    instance->skeleton = AssetHandle<Skeleton>::from_loaded(skeleton_uuid);
     instance->pose_dirty = true;
     self.relink_skinned_meshes(entity);
   }
@@ -2433,8 +3075,9 @@ auto Scene::detach_animator(this Scene& self, flecs::entity entity) -> bool {
     return false;
   }
 
+  // a destroyed slot keeps its element until the slot is reused, handles and all, so they go back now
   if (auto* instance = self.animation_instances.slot(instance_it->second)) {
-    self.end_animation_fade(*instance);
+    *instance = AnimationInstance{};
   }
 
   self.animation_instances.destroy_slot(instance_it->second);
@@ -2499,9 +3142,10 @@ auto Scene::relink_skinned_meshes_under(this Scene& self, flecs::entity animator
                 // the skin is what the joint indices index into, so its skeleton wins over the clip's
                 if (
                   const auto* skinned = child.try_get<SkinnedMeshComponent>();
-                  skinned != nullptr && skinned->skeleton_uuid && instance->skeleton_uuid != skinned->skeleton_uuid
+                  skinned != nullptr && skinned->skeleton_uuid &&
+                  instance->skeleton.uuid() != skinned->skeleton_uuid.uuid()
                 ) {
-                  instance->skeleton_uuid = skinned->skeleton_uuid;
+                  instance->skeleton = skinned->skeleton_uuid;
                   instance->pose_dirty = true;
                 }
               }
@@ -2518,25 +3162,33 @@ auto Scene::relink_skinned_meshes_under(this Scene& self, flecs::entity animator
 auto Scene::update_animations(this Scene& self, const f32 delta_time) -> void {
   ZoneScoped;
 
+  // below this many changed poses a helper job's wake-up costs more than it saves
+  constexpr auto PARALLEL_MIN_INSTANCES = 8_sz;
+  constexpr auto CHUNK_SIZE = 4_u32;
+
   if (self.animation_instances.size() == 0) {
     self.skinning_transforms.clear();
     return;
   }
 
-  auto& asset_man = App::mod<AssetManager>();
-
   auto bone_offset = 0_u32;
   self.animation_instances.for_each_active([&](usize, AnimationInstance& instance) {
-    auto skeleton = asset_man.get_skeleton(instance.skeleton_uuid);
+    auto skeleton = instance.skeleton.get();
     instance.bone_count = skeleton ? skeleton->bone_count() : 0_u32;
     instance.bone_offset = bone_offset;
     bone_offset += instance.bone_count;
   });
 
-  if (self.skinning_transforms.size() != bone_offset) {
+  // a resize wipes every slice, so every instance has to write its own again
+  const auto is_skinning_reset = self.skinning_transforms.size() != bone_offset;
+  if (is_skinning_reset) {
     self.skinning_transforms.assign(bone_offset, GPU::SkinningTransform{});
   }
 
+  // the clocks, fades and asset lookups stay on this thread because they reach the flecs world and
+  // release asset refs. Only the sampling and skinning, the expensive part, fans out
+  auto& queue = self.animation_evaluation_queue;
+  queue.clear();
   for (const auto& [entity, instance_id] : self.entity_to_animation_instance_map) {
     auto* instance_ptr = self.animation_instances.slot(instance_id);
     if (instance_ptr == nullptr) {
@@ -2545,15 +3197,23 @@ auto Scene::update_animations(this Scene& self, const f32 delta_time) -> void {
 
     auto& instance = *instance_ptr;
     const auto entity_id = entity.id();
-    instance.advanced = false;
 
     if (instance.bone_count == 0) {
       continue;
     }
 
-    auto skeleton = asset_man.get_skeleton(instance.skeleton_uuid);
-    if (!skeleton || !skeleton->is_valid()) {
-      continue;
+    {
+      auto skeleton = instance.skeleton.get();
+      if (!skeleton || !skeleton->is_valid()) {
+        continue;
+      }
+
+      // reset only on a real shape change
+      if (instance.pose.bone_count() != instance.bone_count) {
+        instance.pose.reset(skeleton.value, Pose::State::ReferencePose);
+        instance.pose.skeleton = nullptr;
+        instance.pose_dirty = true;
+      }
     }
 
     const auto* animator = self.world.entity(entity_id).try_get<AnimatorComponent>();
@@ -2561,24 +3221,12 @@ auto Scene::update_animations(this Scene& self, const f32 delta_time) -> void {
       continue;
     }
 
-    // reset only on a real shape change, though the pointer is refreshed under the guard every
-    // frame because the slot map can move the skeleton out from under a stale one
-    if (instance.pose.bone_count() != instance.bone_count) {
-      instance.pose.reset(skeleton.value, Pose::State::ReferencePose);
-      instance.pose_dirty = true;
-    }
-    instance.pose.skeleton = skeleton.value;
-
-    auto& task_system = instance.task_system;
-    task_system.reset();
-    auto task = INVALID_POSE_TASK;
-
     // clips only play while the scene runs, so outside play mode an animated entity sits in its
     // bind pose rather than on the first frame of whatever clip it references, because editing a
     // character should not deform it
-    const auto advancing = self.running && animator->playing;
-    if (advancing != instance.was_advancing) {
-      instance.was_advancing = advancing;
+    const auto is_advancing = self.running && animator->playing;
+    if (is_advancing != instance.was_advancing) {
+      instance.was_advancing = is_advancing;
       instance.pose_dirty = true;
     }
 
@@ -2593,89 +3241,108 @@ auto Scene::update_animations(this Scene& self, const f32 delta_time) -> void {
       self.end_animation_fade(instance);
     }
 
-    // both guards outlive `execute`: the task system holds raw AnimationClip pointers into the
-    // slot map, so the read locks have to stay taken until the sampling is done
-    auto clip = self.running ? asset_man.get_animation(instance.clip_uuid) : ReadGuard<AnimationClip>();
-    if (clip && clip->skeleton_uuid != instance.skeleton_uuid) {
-      clip.reset();
-    }
-    auto fade_from = ReadGuard<AnimationClip>();
+    auto evaluation = AnimationEvaluation{
+      .influence_radius = instance.influence_radius,
+      .bone_offset = instance.bone_offset,
+    };
 
-    if (clip) {
-      if (animator->playing) {
-        instance.current_time = wrap_clip_time(
-          instance.current_time + delta_time * animator->speed,
-          clip->duration,
-          animator->loop
-        );
-      }
-
-      task = task_system.register_sample(clip.value, instance.current_time);
-
-      if (instance.fade_from_clip_uuid && instance.fade_duration > 0.0f) {
-        instance.fade_elapsed += delta_time;
-
-        if (instance.fade_elapsed >= instance.fade_duration) {
-          self.end_animation_fade(instance);
-        } else if (
-          (fade_from = asset_man.get_animation(instance.fade_from_clip_uuid)) &&
-          fade_from->skeleton_uuid == instance.skeleton_uuid
-        ) {
-          // the outgoing clip keeps running underneath, so the blend does not freeze mid-stride
-          if (animator->playing) {
-            instance.fade_from_time = wrap_clip_time(
-              instance.fade_from_time + delta_time * animator->speed,
-              fade_from->duration,
-              animator->loop
-            );
-          }
-
-          const auto weight = glm::clamp(instance.fade_elapsed / instance.fade_duration, 0.0f, 1.0f);
-          const auto fade_task = task_system.register_sample(fade_from.value, instance.fade_from_time);
-          // source is the outgoing clip, target the incoming one, so the weight runs 0 -> 1
-          task = task_system.register_blend(fade_task, task, weight);
+    // durations are copied out so no two animation read locks are held at once on this thread
+    auto clip_duration = option<f32>();
+    if (self.running) {
+      if (const auto clip = instance.clip.get()) {
+        if (clip->skeleton_uuid == instance.skeleton.uuid()) {
+          clip_duration = clip->duration;
         }
       }
     }
 
-    if (task == INVALID_POSE_TASK) {
-      // not playing, no clip yet, or it failed to load, so fall back to the reference pose because
-      // leaving the skinning transforms untouched would collapse every vertex onto the origin
-      instance.pose.parent_space_transforms = skeleton->parent_space_reference_pose;
-      instance.pose.clear_model_space_transforms();
-      instance.pose.state = Pose::State::ReferencePose;
-    } else {
-      task_system.execute(*skeleton.value, instance.pose);
+    if (clip_duration.has_value()) {
+      evaluation.has_clip = true;
+      if (animator->playing) {
+        instance.current_time = wrap_clip_time(
+          instance.current_time + delta_time * animator->speed,
+          *clip_duration,
+          animator->loop
+        );
+      }
+
+      if (instance.fade_from_clip && instance.fade_duration > 0.0f) {
+        instance.fade_elapsed += delta_time;
+
+        if (instance.fade_elapsed >= instance.fade_duration) {
+          self.end_animation_fade(instance);
+        } else {
+          auto fade_duration = option<f32>();
+          if (const auto fade_from = instance.fade_from_clip.get()) {
+            if (fade_from->skeleton_uuid == instance.skeleton.uuid()) {
+              fade_duration = fade_from->duration;
+            }
+          }
+
+          if (fade_duration.has_value()) {
+            // the outgoing clip keeps running underneath, so the blend does not freeze mid-stride
+            if (animator->playing) {
+              instance.fade_from_time = wrap_clip_time(
+                instance.fade_from_time + delta_time * animator->speed,
+                *fade_duration,
+                animator->loop
+              );
+            }
+
+            evaluation.has_fade = true;
+            evaluation.fade_weight = glm::clamp(instance.fade_elapsed / instance.fade_duration, 0.0f, 1.0f);
+          }
+        }
+      }
     }
 
-    instance.pose.calculate_model_space_transforms();
+    evaluation.current_time = instance.current_time;
+    evaluation.fade_from_time = evaluation.has_fade ? instance.fade_from_time : 0.0f;
 
-    // bone positions inflated by the model's widest bone influence: tight enough to cull with,
-    // loose enough to cover every pose the clip can reach
-    auto bounds_min = glm::vec3(std::numeric_limits<f32>::max());
-    auto bounds_max = glm::vec3(std::numeric_limits<f32>::lowest());
-    for (const auto& bone : instance.pose.model_space_transforms) {
-      bounds_min = glm::min(bounds_min, bone.translation());
-      bounds_max = glm::max(bounds_max, bone.translation());
-    }
-
-    // GPU::MeshBounds::aabb_extent is the full box size, not a half-extent (AABB::from_bounds
-    // halves it), so the influence radius contributes twice, once on each side
-    instance.bounds.aabb_center = (bounds_min + bounds_max) * 0.5f;
-    instance.bounds.aabb_extent = (bounds_max - bounds_min) + glm::vec3(2.0f * instance.influence_radius);
-
-    const auto writable = std::span(self.skinning_transforms).subspan(instance.bone_offset, instance.bone_count);
-    for (auto i = 0_u32; i < instance.bone_count; ++i) {
-      const auto skinning = instance.pose.model_space_transforms[i] * skeleton->inverse_bind_pose[i];
-      writable[i].rotation = {skinning.rotation.x, skinning.rotation.y, skinning.rotation.z, skinning.rotation.w};
-      writable[i].translation_scale = skinning.translation_scale;
-    }
-
-    instance.pose.skeleton = nullptr;
-    // a pose that is not moving must not keep marking itself dirty, which would re-upload the
-    // instance and invalidate its cached shadow pages every frame for a character standing still
-    instance.advanced = advancing || instance.pose_dirty;
+    // a pose whose inputs did not move keeps last frame's skinning, otherwise a character standing
+    // still would be re-sampled, re-uploaded and would invalidate its cached shadow pages every frame
+    const auto is_changed = !instance.is_evaluated || instance.pose_dirty || is_skinning_reset ||
+                            evaluation != instance.evaluation;
     instance.pose_dirty = false;
+    if (!is_changed) {
+      continue;
+    }
+
+    instance.evaluation = evaluation;
+    instance.is_evaluated = true;
+    instance.advanced = true;
+    queue.push_back(&instance);
+  }
+
+  const auto skinning_transforms = std::span(self.skinning_transforms);
+  auto& job_man = App::get_job_manager();
+  const auto worker_count = job_man.get_thread_count();
+  if (queue.size() < PARALLEL_MIN_INSTANCES || worker_count == 0) {
+    for (auto* instance : queue) {
+      evaluate_animation_instance(*instance, skinning_transforms);
+    }
+
+    return;
+  }
+
+  auto batch = Arc<AnimationEvaluationBatch>::create();
+  batch->instances = queue;
+  batch->skinning_transforms = skinning_transforms;
+  batch->chunk_size = CHUNK_SIZE;
+  batch->chunk_count = static_cast<u32>((queue.size() + CHUNK_SIZE - 1) / CHUNK_SIZE);
+
+  // this thread works through the chunks too, so a pool busy with long loads only costs the help it
+  // would have given rather than stalling the frame behind them
+  const auto helper_count = std::min(worker_count, batch->chunk_count - 1);
+  for (auto i = 0_u32; i < helper_count; i++) {
+    job_man.submit(Job::create([batch] { run_animation_chunks(*batch); }), true);
+  }
+
+  run_animation_chunks(*batch);
+  auto done = batch->done_chunks.load(std::memory_order_acquire);
+  while (done != batch->chunk_count) {
+    batch->done_chunks.wait(done, std::memory_order_acquire);
+    done = batch->done_chunks.load(std::memory_order_acquire);
   }
 }
 
@@ -2728,10 +3395,11 @@ auto Scene::attach_mesh(
   auto mesh_instances_it = self.entity_to_mesh_instance_map.find(entity);
   if (mesh_instances_it != self.entity_to_mesh_instance_map.end()) {
     const auto old_mesh_instance_id = mesh_instances_it->second;
+    queue_mesh_instance_removal(self, old_mesh_instance_id);
     self.mesh_instances.destroy_slot(old_mesh_instance_id);
-    self.meshes_dirty = true;
   }
 
+  const auto* layer = entity.try_get<LayerComponent>();
   auto instance_id = self.mesh_instances.create_slot(
     MeshInstance{
       .model_uuid = model_uuid,
@@ -2740,10 +3408,11 @@ auto Scene::attach_mesh(
       .transform_id = transform_id,
       .animator_entity = animator_entity ? animator_entity.id() : 0,
       .cast_shadows = cast_shadows,
+      .layer_mask = layer ? static_cast<u32>(layer->layer) : 1_u32,
     }
   );
   self.entity_to_mesh_instance_map.insert_or_assign(entity, instance_id);
-  self.meshes_dirty = true;
+  queue_mesh_instance_addition(self, instance_id);
   // attaching does not change a transform, so queue the exact GPU records that now reference it
   // without notifying descendants, because notifying from a skinned child would reach this observer
   // again through its animator ancestor and recursively reattach the mesh
@@ -2784,8 +3453,8 @@ auto Scene::detach_mesh(this Scene& self, flecs::entity entity) -> bool {
     return false;
   }
 
+  queue_mesh_instance_removal(self, instance_id);
   self.mesh_instances.destroy_slot(instance_id);
-  self.meshes_dirty = true;
 
   self.entity_to_mesh_instance_map.erase(instances_it);
 
@@ -2852,7 +3521,7 @@ auto Scene::set_particle_parameter(
     component.override_parameters = true;
 
     if (auto* state = self.particle_emitter_state(entity); state && state->asset) {
-      if (auto system = App::mod<AssetManager>().get_particle_system(state->asset)) {
+      if (auto system = App::mod<AssetManager>().get_particle_system(state->asset_id)) {
         for (auto i = 0_u32; i < GPU::PARTICLE_USER_PARAM_COUNT; i++) {
           component.parameter(i) = i < system->parameters.size() ? system->parameters[i].default_value
                                                                  : glm::vec4(0.0f);
@@ -2873,7 +3542,7 @@ auto Scene::set_particle_parameter(
   }
 
   auto index = [&]() -> option<u32> {
-    auto system = App::mod<AssetManager>().get_particle_system(state->asset);
+    auto system = App::mod<AssetManager>().get_particle_system(state->asset_id);
     return system ? system->find_parameter(name) : nullopt;
   }();
 
@@ -2886,63 +3555,118 @@ auto Scene::set_particle_parameter(
   return true;
 }
 
-auto Scene::on_contact_added(
-  const JPH::Body& body1,
-  const JPH::Body& body2,
-  const JPH::ContactManifold& manifold,
-  const JPH::ContactSettings& settings
-) -> void {
+auto Scene::on_contact_added(const JPH::Body& body1, const JPH::Body& body2, const JPH::ContactManifold& manifold)
+  -> void {
   ZoneScoped;
 
-  auto write_lock = std::unique_lock(physics_mutex);
-
-  for (auto& [_, system] : lua_systems) {
-    system->on_contact_added(this, body1, body2, manifold, settings);
-  }
+  auto lock = std::unique_lock(contacts_mutex);
+  pending_contacts.push_back(
+    {.entity1 = body1.GetUserData(),
+     .entity2 = body2.GetUserData(),
+     .point = math::from_jolt(manifold.GetWorldSpaceContactPointOn1(0)),
+     .penetration_depth = manifold.mPenetrationDepth,
+     .normal = math::from_jolt(manifold.mWorldSpaceNormal),
+     .event = ContactEvent::Added}
+  );
 }
 
-auto Scene::on_contact_persisted(
-  const JPH::Body& body1,
-  const JPH::Body& body2,
-  const JPH::ContactManifold& manifold,
-  const JPH::ContactSettings& settings
-) -> void {
+auto Scene::on_contact_persisted(const JPH::Body& body1, const JPH::Body& body2, const JPH::ContactManifold& manifold)
+  -> void {
   ZoneScoped;
 
-  auto write_lock = std::unique_lock(physics_mutex);
-
-  for (auto& [_, system] : lua_systems) {
-    system->on_contact_persisted(this, body1, body2, manifold, settings);
-  }
+  auto lock = std::unique_lock(contacts_mutex);
+  pending_contacts.push_back(
+    {.entity1 = body1.GetUserData(),
+     .entity2 = body2.GetUserData(),
+     .point = math::from_jolt(manifold.GetWorldSpaceContactPointOn1(0)),
+     .penetration_depth = manifold.mPenetrationDepth,
+     .normal = math::from_jolt(manifold.mWorldSpaceNormal),
+     .event = ContactEvent::Persisted}
+  );
 }
 
 auto Scene::on_contact_removed(const JPH::SubShapeIDPair& sub_shape_pair) -> void {
   ZoneScoped;
 
-  auto write_lock = std::unique_lock(physics_mutex);
+  // jolt gives no bodies here, so the body ids ride in the entity slots until dispatch_contacts resolves them
+  auto lock = std::unique_lock(contacts_mutex);
+  pending_contacts.push_back(
+    {.entity1 = sub_shape_pair.GetBody1ID().GetIndexAndSequenceNumber(),
+     .entity2 = sub_shape_pair.GetBody2ID().GetIndexAndSequenceNumber(),
+     .event = ContactEvent::Removed}
+  );
+}
 
-  for (auto& [_, system] : lua_systems) {
-    system->on_contact_removed(this, sub_shape_pair);
+auto Scene::on_body_activated(this Scene& self, const JPH::BodyID& body_id, JPH::uint64 body_user_data) -> void {
+  ZoneScoped;
+
+  auto lock = std::unique_lock(self.body_activations_mutex);
+  self.pending_body_activations.push_back({.body_id = body_id, .body_user_data = body_user_data, .is_activated = true});
+}
+
+auto Scene::on_body_deactivated(this Scene& self, const JPH::BodyID& body_id, JPH::uint64 body_user_data) -> void {
+  ZoneScoped;
+
+  auto lock = std::unique_lock(self.body_activations_mutex);
+  self.pending_body_activations.push_back(
+    {.body_id = body_id, .body_user_data = body_user_data, .is_activated = false}
+  );
+}
+
+auto Scene::dispatch_body_activations(this Scene& self) -> void {
+  ZoneScoped;
+
+  // swapped out first, a script that wakes another body queues it for the next step instead of looping here
+  auto activations = std::vector<BodyActivation>();
+  {
+    auto lock = std::unique_lock(self.body_activations_mutex);
+    std::swap(activations, self.pending_body_activations);
+  }
+
+  for (const auto& activation : activations) {
+    for (auto& [_, script] : self.scripts) {
+      if (activation.is_activated) {
+        script->on_body_activated(&self, activation.body_id, activation.body_user_data);
+      } else {
+        script->on_body_deactivated(&self, activation.body_id, activation.body_user_data);
+      }
+    }
+  }
+
+  // hand the capacity back so a steady stream of wakeups doesn't allocate every step
+  activations.clear();
+  auto lock = std::unique_lock(self.body_activations_mutex);
+  if (self.pending_body_activations.empty()) {
+    std::swap(activations, self.pending_body_activations);
   }
 }
 
-auto Scene::on_body_activated(const JPH::BodyID& body_id, JPH::uint64 body_user_data) -> void {
+auto Scene::dispatch_contacts(this Scene& self) -> void {
   ZoneScoped;
 
-  auto write_lock = std::unique_lock(physics_mutex);
-
-  for (auto& [_, system] : lua_systems) {
-    system->on_body_activated(this, body_id, (u64)body_user_data);
+  auto contacts = std::vector<PhysicsContact>();
+  {
+    auto lock = std::unique_lock(self.contacts_mutex);
+    std::swap(contacts, self.pending_contacts);
   }
-}
 
-auto Scene::on_body_deactivated(const JPH::BodyID& body_id, JPH::uint64 body_user_data) -> void {
-  ZoneScoped;
+  if (!contacts.empty()) {
+    // a body removed since has no user data left, and its side of the contact stays 0
+    const auto& body_interface = self.physics_system->GetBodyInterface();
+    for (auto& contact : contacts) {
+      if (contact.event == ContactEvent::Removed) {
+        contact.entity1 = body_interface.GetUserData(JPH::BodyID(static_cast<u32>(contact.entity1)));
+        contact.entity2 = body_interface.GetUserData(JPH::BodyID(static_cast<u32>(contact.entity2)));
+      }
+    }
 
-  auto write_lock = std::unique_lock(physics_mutex);
+    self.for_each_script([&self, &contacts](SceneScript& script) { script.on_contacts(&self, contacts); });
+  }
 
-  for (auto& [_, system] : lua_systems) {
-    system->on_body_deactivated(this, body_id, (u64)body_user_data);
+  contacts.clear();
+  auto lock = std::unique_lock(self.contacts_mutex);
+  if (self.pending_contacts.empty()) {
+    std::swap(contacts, self.pending_contacts);
   }
 }
 
@@ -2954,36 +3678,23 @@ auto build_mesh_collider_shape(
 ) -> JPH::ShapeSettings::ShapeResult {
   ZoneScoped;
 
-  const auto* mesh_component = entity.try_get<MeshComponent>();
-  if (!mesh_component) {
-    OX_LOG_ERROR("MeshColliderComponent on '{}' needs a MeshComponent to take triangles from.", entity.name().c_str());
-    return {};
+  // a spawned model's root has no mesh of its own, so it takes the triangles of every mesh entity right below it
+  auto mesh_entities = ankerl::svector<flecs::entity, 4>();
+  if (entity.has<MeshComponent>()) {
+    mesh_entities.push_back(entity);
+  } else {
+    entity.children([&mesh_entities](flecs::entity child) {
+      if (child.has<MeshComponent>()) {
+        mesh_entities.push_back(child);
+      }
+    });
   }
 
-  auto& asset_man = App::mod<AssetManager>();
-  auto model = asset_man.get_model(mesh_component->model_uuid);
-  if (!model) {
-    OX_LOG_ERROR("MeshColliderComponent on '{}' has no loaded model.", entity.name().c_str());
-    return {};
-  }
-
-  if (mesh_component->mesh_index >= model->collision_meshes.size()) {
+  if (mesh_entities.empty()) {
     OX_LOG_ERROR(
-      "MeshColliderComponent on '{}' points at mesh {}, which does not exist.",
-      entity.name().c_str(),
-      mesh_component->mesh_index
+      "MeshColliderComponent on '{}' needs a MeshComponent on it or on its children to take triangles from.",
+      entity.name().c_str()
     );
-    return {};
-  }
-
-  if (!model->is_mesh_ready(mesh_component->mesh_index)) {
-    OX_LOG_ERROR("MeshColliderComponent on '{}' ran before its mesh finished loading.", entity.name().c_str());
-    return {};
-  }
-
-  const auto& collision = model->collision_meshes[mesh_component->mesh_index];
-  if (collision.positions.empty() || collision.indices.size() < 3) {
-    OX_LOG_ERROR("MeshColliderComponent on '{}' has no triangles.", entity.name().c_str());
     return {};
   }
 
@@ -2991,11 +3702,69 @@ auto build_mesh_collider_shape(
   // vertices. A mirrored scale flips winding, which would leave every triangle facing inward.
   const auto flipped = scale.x * scale.y * scale.z < 0.f;
 
+  auto& asset_man = App::mod<AssetManager>();
   auto vertices = JPH::Array<JPH::Float3>();
-  vertices.reserve(collision.positions.size());
-  for (const auto& position : collision.positions) {
-    const auto scaled = position * scale;
-    vertices.push_back(JPH::Float3(scaled.x, scaled.y, scaled.z));
+  auto triangles = JPH::IndexedTriangleList();
+  for (const auto mesh_entity : mesh_entities) {
+    const auto& mesh_component = mesh_entity.get<MeshComponent>();
+    auto model = mesh_component.model_uuid.get();
+    if (!model) {
+      OX_LOG_ERROR("MeshColliderComponent on '{}' has no loaded model.", mesh_entity.name().c_str());
+      return {};
+    }
+
+    if (mesh_component.mesh_index >= model->gpu_meshes.size()) {
+      OX_LOG_ERROR(
+        "MeshColliderComponent on '{}' points at mesh {}, which does not exist.",
+        mesh_entity.name().c_str(),
+        mesh_component.mesh_index
+      );
+      return {};
+    }
+
+    if (!model->is_mesh_ready(mesh_component.mesh_index)) {
+      OX_LOG_ERROR("MeshColliderComponent on '{}' ran before its mesh finished loading.", mesh_entity.name().c_str());
+      return {};
+    }
+
+    // the first request of a pack's mesh decodes it, which takes a while for a big one
+    const auto collision_mesh = model->collision_mesh(mesh_component.mesh_index);
+    if (!collision_mesh) {
+      OX_LOG_ERROR(
+        "MeshColliderComponent on '{}' couldn't load the triangles of its mesh.",
+        mesh_entity.name().c_str()
+      );
+      return {};
+    }
+
+    const auto& collision = *collision_mesh;
+    if (collision.positions.empty() || collision.indices.size() < 3) {
+      OX_LOG_ERROR("MeshColliderComponent on '{}' has no triangles.", mesh_entity.name().c_str());
+      return {};
+    }
+
+    const auto to_collider = mesh_entity == entity ? glm::mat4(1.0f) : Scene::get_local_transform(mesh_entity);
+    const auto first_vertex = static_cast<u32>(vertices.size());
+    vertices.reserve(vertices.size() + collision.positions.size());
+    for (const auto& position : collision.positions) {
+      const auto scaled = glm::vec3(to_collider * glm::vec4(position, 1.0f)) * scale;
+      vertices.push_back(JPH::Float3(scaled.x, scaled.y, scaled.z));
+    }
+
+    if (component.convex) {
+      continue;
+    }
+
+    for (auto i = 0_sz; i + 2 < collision.indices.size(); i += 3) {
+      const auto i0 = collision.indices[i];
+      const auto i1 = collision.indices[flipped ? i + 2 : i + 1];
+      const auto i2 = collision.indices[flipped ? i + 1 : i + 2];
+      // Jolt rejects the whole shape on a degenerate triangle, and simplification does produce them.
+      if (i0 == i1 || i1 == i2 || i0 == i2) {
+        continue;
+      }
+      triangles.push_back(JPH::IndexedTriangle(first_vertex + i0, first_vertex + i1, first_vertex + i2, 0));
+    }
   }
 
   if (component.convex) {
@@ -3008,19 +3777,6 @@ auto build_mesh_collider_shape(
     auto shape_settings = JPH::ConvexHullShapeSettings(points, JPH::cDefaultConvexRadius, material);
     shape_settings.SetDensity(glm::max(0.001f, component.density));
     return shape_settings.Create();
-  }
-
-  auto triangles = JPH::IndexedTriangleList();
-  triangles.reserve(collision.indices.size() / 3);
-  for (auto i = 0_sz; i + 2 < collision.indices.size(); i += 3) {
-    const auto i0 = collision.indices[i];
-    const auto i1 = collision.indices[flipped ? i + 2 : i + 1];
-    const auto i2 = collision.indices[flipped ? i + 1 : i + 2];
-    // Jolt rejects the whole shape on a degenerate triangle, and simplification does produce them.
-    if (i0 == i1 || i1 == i2 || i0 == i2) {
-      continue;
-    }
-    triangles.push_back(JPH::IndexedTriangle(i0, i1, i2, 0));
   }
 
   if (triangles.empty()) {
@@ -3394,28 +4150,24 @@ auto Scene::clear_terrain_edits(this Scene& self) -> void {
   }
 }
 
-auto Scene::set_terrain_edits_ref(this Scene& self, const UUID& uuid) -> void {
+auto Scene::set_terrain_track(this Scene& self, std::span<const TerrainWaypoint> waypoints, f32 smoothing) -> void {
   ZoneScoped;
+  OX_CHECK_LE(waypoints.size(), static_cast<usize>(TERRAIN_TRACK_MAX_POINTS));
 
-  if (self.terrain_edits_ref == uuid) {
-    return;
+  self.terrain_track.assign(waypoints.begin(), waypoints.end());
+  self.terrain_track_smoothing = smoothing;
+  if (self.terrain_entity) {
+    self.terrain_dirty = true;
   }
+}
 
-  auto& asset_man = App::mod<AssetManager>();
-  const auto previous = std::exchange(self.terrain_edits_ref, uuid);
+auto Scene::set_terrain_stamps(this Scene& self, std::span<const TerrainStampDesc> stamps) -> void {
+  ZoneScoped;
+  OX_CHECK_LE(stamps.size(), static_cast<usize>(TERRAIN_STAMP_MAX));
 
-  // The scene holds exactly one ref, matched by the release below and by the OnRemove observer.
-  // `from_json` already took it for a UUID that came out of the scene file, so only an asset
-  // nothing has loaded yet is acquired here. is_loaded() takes and drops its own read guard; don't
-  // hold one across load_asset().
-  if (uuid && !asset_man.is_loaded(uuid)) {
-    asset_man.load_asset(uuid);
-  }
-
-  // Released after the acquire so re-pointing at the same underlying asset does not drop it to zero
-  // in between.
-  if (previous) {
-    asset_man.unload_asset(previous);
+  self.terrain_stamps.assign(stamps.begin(), stamps.end());
+  if (self.terrain_entity) {
+    self.terrain_dirty = true;
   }
 }
 
@@ -3451,6 +4203,7 @@ void Scene::create_character_controller(flecs::entity entity, CharacterControlle
   // Balances the Release in physics_deinit / the OnRemove observer.
   character->AddRef();
   component.character = character;
+  component.previous_translation = component.translation = world_position;
 
   character->AddToPhysicsSystem(JPH::EActivation::Activate);
 
@@ -3584,6 +4337,31 @@ auto Scene::create_vehicle(this Scene& self, flecs::entity entity, VehicleCompon
   auto* body = static_cast<JPH::Body*>(rb->runtime_body);
   auto* constraint = new JPH::VehicleConstraint(*body, settings);
 
+  // the controller reads this during the physics step and vehicle_input rewrites it on the main thread before each
+  // step, the two never overlap. The callback owns it, so it lives exactly as long as the constraint
+  auto grip = std::make_shared<std::vector<f32>>(wheel_entities.size(), 1.0f);
+  for (auto wheel_index = 0_sz; wheel_index < wheel_entities.size(); wheel_index++) {
+    (*grip)[wheel_index] = glm::max(0.0f, wheel_entities[wheel_index].get<VehicleWheelComponent>().grip);
+  }
+
+  constraint->SetUserData(reinterpret_cast<u64>(grip.get()));
+  static_cast<JPH::WheeledVehicleController*>(constraint->GetController())
+    ->SetTireMaxImpulseCallback([grip](
+                                  u32 wheel_index,
+                                  f32& longitudinal_impulse,
+                                  f32& lateral_impulse,
+                                  f32 suspension_impulse,
+                                  f32 longitudinal_friction,
+                                  f32 lateral_friction,
+                                  f32,
+                                  f32,
+                                  f32
+                                ) {
+      const auto scale = wheel_index < grip->size() ? (*grip)[wheel_index] : 1.0f;
+      longitudinal_impulse = longitudinal_friction * suspension_impulse * scale;
+      lateral_impulse = lateral_friction * suspension_impulse * scale;
+    });
+
   switch (component.collision_mode) {
     case VehicleComponent::CollisionMode::Ray:
       constraint->SetVehicleCollisionTester(new JPH::VehicleCollisionTesterRay(PhysicsLayers::MOVING));
@@ -3624,12 +4402,12 @@ auto Scene::destroy_vehicle(this Scene& self, VehicleComponent& component) -> vo
 
 auto Scene::render(
   this Scene& self,
-  vuk::Value<vuk::ImageAttachment>&& dst_attachment,
+  const vir::ImageAttachment& target,
   glm::ivec2 viewport_origin,
   glm::ivec2 viewport_size,
   glm::ivec2 surface_size,
   bool keyboard_focused
-) -> vuk::Value<vuk::ImageAttachment> {
+) -> std::expected<vir::SubmitTicket, VkResult> {
   ZoneScoped;
 
   auto ri = self.get_renderer_instance();
@@ -3646,33 +4424,49 @@ auto Scene::render(
     self.rml_view->set_viewport(viewport_origin, viewport_size, keyboard_focused);
   }
 
-  for (auto& [_, system] : self.lua_systems) {
-    system->on_scene_render(&self, dst_attachment->extent);
-  }
+  self.for_each_script([&self, &target](SceneScript& script) { script.on_scene_render(&self, target.extent); });
 
   // Paired with the render below: the GPU-side work is built here rather than in `runtime_update` so
   // that a scene which ticks without rendering never leaves an unsubmitted graph behind.
   self.prepare_render();
 
-  // The prepared frame is consumed here, so the dirty state it covers has now really been submitted.
-  self.dirty_transforms.clear();
-  self.dirty_mesh_instances.clear();
-  self.removed_mesh_bounds.clear();
-  self.meshes_dirty = false;
-
-  auto scene_surface = ri->render(
-    std::move(dst_attachment),
-    viewport_origin,
-    viewport_size,
-    surface_size,
-    self.renderer_cvar
-  );
-
-  if (!self.rml_view) {
-    return scene_surface;
+  if (self.rml_view) {
+    self.rml_view->render(App::get_rendercontext());
+    // registered whether or not there is UI this frame, the program skips the composite when there isn't
+    ri->add_stage_after(
+      RenderStage::FinalOutput,
+      "rmlui",
+      [view = self.rml_view.get()](RenderStageContext& ctx) {
+        auto variables = RmlCompositeVariables{};
+        ctx.set_image_resource(
+          "result_attachment",
+          view->record(
+            ctx.module,
+            ctx.render_context,
+            ctx.get_image_resource("result_attachment"),
+            {ctx.display_size.x, ctx.display_size.y, 1},
+            variables
+          )
+        );
+        ctx.variables["rmlui output"] = variables.image;
+        ctx.variables["rmlui visible"] = variables.is_visible;
+      },
+      [view = self.rml_view.get()](vir::Program& program, const StageVariables& variables) {
+        view->bind(program, {.image = variables.at("rmlui output"), .is_visible = variables.at("rmlui visible")});
+      }
+    );
   }
 
-  return self.rml_view->draw(App::get_rendercontext(), std::move(scene_surface));
+  const auto ticket = ri->render(target, viewport_origin, viewport_size, surface_size, self.renderer_cvar);
+  if (ticket) {
+    self.dirty_transforms.clear();
+    self.dirty_mesh_instances.clear();
+    self.removed_mesh_bounds.clear();
+    self.changed_mesh_instance_indices.clear();
+    self.is_gpu_meshes_changed = false;
+    self.meshes_dirty = false;
+  }
+  return ticket;
 }
 
 auto Scene::get_rml_context(this const Scene& self) -> Rml::Context* {
@@ -3683,6 +4477,12 @@ auto Scene::get_rml_context_name(this const Scene& self) -> std::string_view {
   ZoneScoped;
 
   return self.rml_view ? self.rml_view->name() : std::string_view{};
+}
+
+auto Scene::set_rml_accepts_mouse(this const Scene& self, bool accepts_mouse) -> void {
+  if (self.rml_view) {
+    self.rml_view->accepts_mouse = accepts_mouse;
+  }
 }
 
 auto Scene::set_rml_dpi_ratio(this const Scene& self, f32 ratio) -> void {
@@ -3701,6 +4501,27 @@ auto Scene::clear_rml_dpi_ratio_override(this const Scene& self) -> void {
   }
 }
 
+template <typename JsonValue>
+auto Scene::deserialize_component(
+  Scene& self, flecs::entity e, flecs::entity component, JsonValue json, std::vector<UUID>& requested_assets
+) -> void {
+  ZoneScoped;
+
+  // Observers must not fill in defaults for fields this is about to write.
+  const auto was_deserializing = std::exchange(self.deserializing_entity, true);
+  e.add(component);
+  auto* data = e.get_mut(component);
+  auto deserializer = JsonEntityDeserializer(self.world, std::move(json));
+  deserializer.entity_id = e.id();
+  deserializer.component_id = component.id();
+  deserializer.component_data = static_cast<const u8*>(data);
+  deserializer.serialize(component, data);
+  requested_assets.insert_range(requested_assets.end(), std::move(deserializer.requested_assets));
+  self.pending_asset_refs.insert_range(self.pending_asset_refs.end(), std::move(deserializer.pending_asset_refs));
+  self.deserializing_entity = was_deserializing;
+  e.modified(component);
+}
+
 auto Scene::entity_to_json(JsonWriter& writer, flecs::entity e) -> void {
   ZoneScoped;
 
@@ -3710,7 +4531,7 @@ auto Scene::entity_to_json(JsonWriter& writer, flecs::entity e) -> void {
   writer["tags"].begin_array();
   auto components = std::vector<flecs::entity>{};
   e.each([&](flecs::id component_id) {
-    if (!component_id.is_entity()) {
+    if (!component_id.is_entity() || component_id == world.id<UnresolvedComponents>()) {
       return;
     }
 
@@ -3734,6 +4555,28 @@ auto Scene::entity_to_json(JsonWriter& writer, flecs::entity e) -> void {
     serializer.serialize(component, component_data);
     writer.end_obj();
     writer.end_obj();
+  }
+
+  if (const auto* unresolved = e.try_get<UnresolvedComponents>()) {
+    for (const auto& component : unresolved->components) {
+      // defined and set on the entity since, which is newer than what the file said
+      if (const auto component_id = world.lookup(component.name.c_str()); component_id && e.has(component_id)) {
+        continue;
+      }
+
+      auto content = simdjson::padded_string(component.json);
+      auto parser = simdjson::ondemand::parser{};
+      auto doc = parser.iterate(content);
+      auto value = doc.get_value();
+      if (value.error()) {
+        continue;
+      }
+
+      writer.begin_obj();
+      writer.key(component.name);
+      copy_json_value(writer, value.value_unsafe());
+      writer.end_obj();
+    }
   }
   writer.end_array();
 
@@ -3796,25 +4639,25 @@ auto Scene::json_to_entity(
 
       const auto* component_name = stack.null_terminate_cstr(component_name_json.value_unsafe());
       auto component_id = world.lookup(component_name);
-      if (!component_id) {
-        OX_LOG_ERROR("Entity '{}' has invalid component named '{}'!", e.name().c_str(), component_name);
-        return flecs::entity::null();
-      }
+      if (!component_id || !self.component_db.is_component_known(component_id)) {
+        auto raw_component = field_json.value().raw_json();
+        if (raw_component.error()) {
+          OX_LOG_ERROR("Entity '{}' has corrupt components JSON array.", e.name().c_str());
+          return flecs::entity::null();
+        }
 
-      if (!self.component_db.is_component_known(component_id)) {
-        OX_LOG_WARN("Skipping unkown component {}:{}", component_name, (u64)component_id);
+        OX_LOG_WARN(
+          "Entity '{}' has component '{}' that nothing defines, it's kept as written",
+          e.name().c_str(),
+          component_name
+        );
+        e.ensure<UnresolvedComponents>().components.push_back(
+          {.name = std::string(component_name), .json = std::string(raw_component.value_unsafe())}
+        );
         continue;
       }
 
-      // Observers must not fill in defaults for fields this loop is about to write.
-      const auto was_deserializing = std::exchange(self.deserializing_entity, true);
-      e.add(component_id);
-      auto* component = e.get_mut(component_id);
-      auto deserializer = JsonEntityDeserializer(self.world, field_json.value());
-      deserializer.serialize(component_id, component);
-      requested_assets.insert_range(requested_assets.end(), std::move(deserializer.requested_assets));
-      self.deserializing_entity = was_deserializing;
-      e.modified(component_id);
+      deserialize_component(self, e, component_id, field_json.value().value_unsafe(), requested_assets);
     }
   }
 
@@ -3840,19 +4683,72 @@ auto Scene::json_to_entity(
   return e;
 }
 
+static auto is_data_component(flecs::entity component) -> bool {
+  const auto* info = component.try_get<flecs::Component>();
+  return info && info->size > 0;
+}
+
+auto Scene::component_to_json(flecs::entity e, flecs::entity component) -> std::string {
+  ZoneScoped;
+
+  auto world = e.world();
+  auto writer = JsonWriter{};
+  writer.begin_obj();
+  if (is_data_component(component)) {
+    if (auto* data = e.try_get_mut(component.id())) {
+      auto serializer = JsonEntitySerializer(world, writer);
+      serializer.serialize(component, data);
+    }
+  }
+
+  writer.end_obj();
+  return writer.stream.str();
+}
+
+auto Scene::json_to_component(this Scene& self, flecs::entity e, flecs::entity component, std::string_view json)
+  -> bool {
+  ZoneScoped;
+
+  if (!is_data_component(component)) {
+    e.add(component);
+    return true;
+  }
+
+  auto content = simdjson::padded_string(json);
+  auto parser = simdjson::ondemand::parser{};
+  auto doc = parser.iterate(content);
+  auto value = doc.get_value();
+  if (value.error()) {
+    OX_LOG_ERROR("Couldn't parse component '{}': {}", component.name().c_str(), simdjson::error_message(value.error()));
+    return false;
+  }
+
+  auto requested_assets = std::vector<UUID>{};
+  deserialize_component(self, e, component, value.value_unsafe(), requested_assets);
+
+  // pair observers such as (TransformComponent, MeshComponent) only fire on the transform, see json_to_entity
+  if (component.id() != self.world.id<TransformComponent>() && e.has<TransformComponent>()) {
+    e.modified<TransformComponent>();
+  }
+
+  self.load_requested_assets(requested_assets);
+  return true;
+}
+
 auto Scene::to_json(this const Scene& self) -> JsonWriter {
   JsonWriter writer{};
 
   writer.begin_obj();
 
   writer["name"] = self.scene_name;
+  writer["mesh_numbering"] = SCENE_MESH_NUMBERING;
 
   self.renderer_cvar.to_json(writer);
 
   writer["scripts"].begin_array();
-  for (auto& [script_uuid, system] : self.lua_systems) {
+  for (const auto& [key, _] : self.scripts) {
     writer.begin_obj();
-    writer["uuid"] = script_uuid.str();
+    writer["type"] = key.type_name;
     writer.end_obj();
   }
   writer.end_array();
@@ -3919,19 +4815,28 @@ auto Scene::from_json(this Scene& self, const std::string& json) -> bool {
     self.renderer_cvar.from_json(config_json.value());
   }
 
+  // only for this load: `load_requested_assets` also runs for duplicates and copies, whose JSON is current
+  auto mesh_numbering = doc["mesh_numbering"].get_uint64();
+  self.legacy_mesh_numbering = mesh_numbering.error() || mesh_numbering.value_unsafe() < SCENE_MESH_NUMBERING;
+  OX_DEFER(&) { self.legacy_mesh_numbering = false; };
+
   auto& asset_man = App::mod<AssetManager>();
 
   std::vector<UUID> requested_assets = {};
 
-  std::vector<UUID> requested_scripts = {};
+  std::vector<ScriptKey> requested_scripts = {};
   auto scripts_array = doc["scripts"];
   if (!scripts_array.error()) {
     for (auto script_json : scripts_array.get_array()) {
-      auto uuid_json = script_json.value_unsafe();
-      auto uuid_str = uuid_json["uuid"].get_string();
-      if (!uuid_str.error()) {
-        auto script_uuid = UUID::from_string(uuid_str.value_unsafe()).value();
-        requested_scripts.emplace_back(script_uuid);
+      auto script_obj = script_json.value_unsafe();
+      if (auto type_str = script_obj["type"].get_string(); !type_str.error()) {
+        requested_scripts.push_back({.type_name = std::string(type_str.value_unsafe())});
+      } else if (auto uuid_str = script_obj["uuid"].get_string(); !uuid_str.error()) {
+        OX_LOG_WARN(
+          "Skipping script {} in scene {}, Lua scene scripts were removed",
+          uuid_str.value_unsafe(),
+          self.scene_name
+        );
       }
     }
   } else {
@@ -3939,12 +4844,11 @@ auto Scene::from_json(this Scene& self, const std::string& json) -> bool {
   }
 
   // on_add callback of scripts should be called before entities are deserialized.
-  for (auto& script : requested_scripts) {
-    if (!asset_man.is_loaded(script)) {
-      asset_man.load_asset(script);
+  for (const auto& script : requested_scripts) {
+    auto result = self.add_script_type(script.type_name);
+    if (!result) {
+      OX_LOG_ERROR("{}", result.error());
     }
-
-    self.add_lua_system(script);
   }
 
   auto entities_array = doc["entities"];
@@ -3979,7 +4883,7 @@ auto Scene::load_requested_assets(this Scene& self, std::span<const UUID> reques
   auto deferred = ankerl::svector<UUID, 8>();
 
   for (const auto& asset_uuid : requested_assets) {
-    // Snapshot the type and release the read guard before load_asset()/add_lua_system(),
+    // Snapshot the type and release the read guard before load_asset(),
     // which re-lock the registry.
     auto type = option<AssetType>(nullopt);
     if (auto asset = asset_man.get_asset(asset_uuid)) {
@@ -4002,11 +4906,62 @@ auto Scene::load_requested_assets(this Scene& self, std::span<const UUID> reques
     asset_man.load_asset(asset_uuid);
   }
 
+  // each handle field the loader named takes over the reference its uuid's load took above, or the
+  // reference goes back when the field is gone or was written again since
+  const auto pending_asset_refs = std::exchange(self.pending_asset_refs, {});
+  for (usize i = 0; i < pending_asset_refs.size(); i++) {
+    const auto& pending = pending_asset_refs[i];
+    auto entity = flecs::entity(self.world, pending.entity);
+    const auto is_present = entity.is_alive() && entity.has(pending.component);
+    auto* data = is_present ? static_cast<u8*>(entity.get_mut(pending.component)) : nullptr;
+    auto* field = data != nullptr ? reinterpret_cast<AssetRef*>(data + pending.offset) : nullptr;
+    if (field == nullptr || field->uuid() != pending.uuid || field->is_loaded()) {
+      asset_man.unload_asset(pending.uuid);
+    } else {
+      field->take_over(pending.uuid);
+    }
+
+    // observers on the component saw its fields before their assets were in. A component's fields are
+    // queued together, so it is notified once, after the last of them
+    const auto is_last_of_component = i + 1 == pending_asset_refs.size() ||
+                                      pending_asset_refs[i + 1].entity != pending.entity ||
+                                      pending_asset_refs[i + 1].component != pending.component;
+    if (is_present && is_last_of_component) {
+      entity.modified(pending.component);
+    }
+  }
+
+  // a scene saved before models shared one mesh among their nodes names meshes by the old per-node
+  // numbering. Its models are in now, so map each index, reattaching any mesh that already went up
+  if (self.legacy_mesh_numbering) {
+    self.world.query_builder<MeshComponent>().build().each([&self, &asset_man](flecs::entity e, MeshComponent& mc) {
+      if (!mc.model_uuid) {
+        return;
+      }
+
+      auto mesh_index = mc.mesh_index;
+      if (
+        auto model = asset_man.get_model(mc.model_uuid.uuid()); model && mesh_index < model->legacy_mesh_indices.size()
+      ) {
+        mesh_index = model->legacy_mesh_indices[mesh_index];
+      }
+
+      if (mesh_index == mc.mesh_index) {
+        return;
+      }
+
+      mc.mesh_index = mesh_index;
+      if (self.entity_to_mesh_instance_map.contains(e)) {
+        self.attach_mesh(e, mc.model_uuid.uuid(), mc.mesh_index, mc.material_uuid.uuid(), mc.cast_shadows);
+      }
+    });
+  }
+
   // Assets are only requested after every entity exists, so meshes whose model was still unloaded
   // when their component was set could not be attached. Attach them now that the models are in.
   self.world.query_builder<MeshComponent>().build().each([&self](flecs::entity e, MeshComponent& mc) {
     if (mc.model_uuid && !self.entity_to_mesh_instance_map.contains(e)) {
-      self.attach_mesh(e, mc.model_uuid, mc.mesh_index, mc.material_uuid, mc.cast_shadows);
+      self.attach_mesh(e, mc.model_uuid.uuid(), mc.mesh_index, mc.material_uuid.uuid(), mc.cast_shadows);
     }
   });
 
@@ -4075,12 +5030,30 @@ auto Scene::save_to_file(this const Scene& self, const std::filesystem::path& pa
 auto Scene::load_from_file(this Scene& self, const std::filesystem::path& path) -> bool {
   ZoneScoped;
 
-  auto content = File::to_string(path);
-  if (content.empty()) {
-    OX_LOG_ERROR("Failed to read/open file {}!", path);
+  const auto json = read_scene_json(path);
+  if (!json.has_value()) {
     return false;
   }
 
-  return self.from_json(content);
+  return self.from_json(json.value());
+}
+
+auto Scene::load_from_asset(this Scene& self, const UUID& uuid) -> bool {
+  ZoneScoped;
+
+  auto path = std::filesystem::path{};
+  {
+    // only the path is wanted, so no reference is taken: the scene owns refs on what it names, not on its own file
+    auto asset = App::mod<AssetManager>().get_asset(uuid);
+    if (!asset || asset->type != AssetType::Scene) {
+      OX_LOG_ERROR("{} is not a scene asset.", uuid.str());
+      return false;
+    }
+
+    path = App::get_vfs().to_physical(asset->path);
+  }
+
+  // its pack once cooked, or the editor's JSON when the cook failed on it
+  return self.load_from_file(path);
 }
 } // namespace ox

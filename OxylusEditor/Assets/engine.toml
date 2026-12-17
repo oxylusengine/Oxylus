@@ -11,11 +11,49 @@ optimization = "default"
 name = "rmlui"
 path = "passes/rmlui.slang"
 entry_points = ["vs_main", "fs_main"]
+requires = ["bindless"]
 
 [[shader_sessions.programs]]
-name = "imgui_shadow"
-path = "passes/imgui_shadow.slang"
+name = "rmlui_clip"
+path = "passes/rmlui.slang"
+entry_points = ["vs_main", "fs_clip"]
+requires = ["bindless"]
+
+[[shader_sessions.programs]]
+name = "rmlui_composite"
+path = "passes/rmlui_composite.slang"
 entry_points = ["vs_main", "fs_main"]
+
+[[shader_sessions.programs]]
+name = "rmlui_passthrough"
+path = "passes/rmlui_passthrough.slang"
+entry_points = ["vs_main", "fs_main"]
+
+[[shader_sessions.programs]]
+name = "rmlui_color_matrix"
+path = "passes/rmlui_color_matrix.slang"
+entry_points = ["vs_main", "fs_main"]
+
+[[shader_sessions.programs]]
+name = "rmlui_blur"
+path = "passes/rmlui_blur.slang"
+entry_points = ["vs_main", "fs_main"]
+
+[[shader_sessions.programs]]
+name = "rmlui_drop_shadow"
+path = "passes/rmlui_drop_shadow.slang"
+entry_points = ["vs_main", "fs_main"]
+
+[[shader_sessions.programs]]
+name = "rmlui_mask"
+path = "passes/rmlui_mask.slang"
+entry_points = ["vs_main", "fs_main"]
+
+[[shader_sessions.programs]]
+name = "imgui"
+path = "passes/imgui.slang"
+entry_points = ["vs_main", "fs_main"]
+requires = ["bindless"]
 
 [[shader_sessions.programs]]
 name = "2d_forward"
@@ -97,6 +135,34 @@ entry_points = ["ts_main", "ms_main", "fs_main"]
 requires = ["bindless", "mesh_shaders"]
 
 [[shader_sessions.programs]]
+name = "transparent_forward"
+path = "passes/transparent_forward.slang"
+entry_points = ["vs_main", "fs_main"]
+requires = ["bindless"]
+
+[[shader_sessions.programs]]
+name = "transparent_forward_ms"
+path = "passes/transparent_forward_ms.slang"
+entry_points = ["ts_main", "ms_main", "fs_main"]
+requires = ["bindless", "mesh_shaders"]
+
+[[shader_sessions.programs]]
+name = "wboit_resolve"
+path = "passes/wboit_resolve.slang"
+entry_points = ["vs_main", "fs_main"]
+
+[[shader_sessions.programs]]
+name = "refractor_shade"
+path = "passes/refractor_shade.slang"
+entry_points = ["vs_main", "fs_main"]
+requires = ["bindless"]
+
+[[shader_sessions.programs]]
+name = "transmission_downsample"
+path = "passes/transmission_downsample.slang"
+entry_points = ["cs_main"]
+
+[[shader_sessions.programs]]
 name = "tlas_write_instances"
 path = "passes/tlas_write_instances.slang"
 entry_points = ["cs_main"]
@@ -112,6 +178,11 @@ name = "visbuffer_decode"
 path = "passes/visbuffer_decode.slang"
 entry_points = ["vs_main", "fs_main"]
 requires = ["bindless"]
+
+[[shader_sessions.programs]]
+name = "rmvsm_mark_froxel_pages"
+path = "passes/rmvsm_mark_froxel_pages.slang"
+entry_points = ["cs_main"]
 
 [[shader_sessions.programs]]
 name = "rmvsm_allocate_pages"
@@ -131,6 +202,11 @@ entry_points = ["cs_main"]
 [[shader_sessions.programs]]
 name = "rmvsm_clear_dirty_pages"
 path = "passes/rmvsm_clear_dirty_pages.slang"
+entry_points = ["cs_main"]
+
+[[shader_sessions.programs]]
+name = "rmvsm_cull_meshes"
+path = "passes/rmvsm_cull_meshes.slang"
 entry_points = ["cs_main"]
 
 [[shader_sessions.programs]]
@@ -161,11 +237,6 @@ entry_points = ["ts_main", "ms_main", "fs_main"]
 requires = ["bindless", "mesh_shaders"]
 
 [[shader_sessions.programs]]
-name = "rmvsm_free_invisible_pages"
-path = "passes/rmvsm_free_invisible_pages.slang"
-entry_points = ["cs_main"]
-
-[[shader_sessions.programs]]
 name = "rmvsm_invalidate_pages"
 path = "passes/rmvsm_invalidate_pages.slang"
 entry_points = ["cs_main"]
@@ -193,11 +264,6 @@ entry_points = ["cs_main"]
 [[shader_sessions.programs]]
 name = "rmvsm_pointspot_reset_page_visibility"
 path = "passes/rmvsm_pointspot_reset_page_visibility.slang"
-entry_points = ["cs_main"]
-
-[[shader_sessions.programs]]
-name = "rmvsm_pointspot_free_invisible_pages"
-path = "passes/rmvsm_pointspot_free_invisible_pages.slang"
 entry_points = ["cs_main"]
 
 [[shader_sessions.programs]]
@@ -263,14 +329,14 @@ entry_points = ["ts_main", "ms_main", "fs_main"]
 requires = ["bindless", "mesh_shaders"]
 
 [[shader_sessions.programs]]
-name = "resolve_shadowmaps"
-path = "passes/resolve_shadowmaps.slang"
-entry_points = ["vs_main", "fs_main"]
-
-[[shader_sessions.programs]]
 name = "debug_view"
 path = "passes/debug_view.slang"
 entry_points = ["vs_main", "fs_main"]
+
+[[shader_sessions.programs]]
+name = "contact_shadows"
+path = "passes/contact_shadows.slang"
+entry_points = ["cs_main"]
 
 [[shader_sessions.programs]]
 name = "pbr_apply"
@@ -288,14 +354,115 @@ path = "passes/light_grid.slang"
 entry_points = ["cs_main"]
 
 [[shader_sessions.programs]]
-name = "pbr_apply_lights"
-path = "passes/pbr_apply_lights.slang"
+name = "decal_cull"
+path = "passes/decal_cull.slang"
+entry_points = ["cs_main"]
+
+[[shader_sessions.programs]]
+name = "height_fog"
+path = "passes/height_fog.slang"
 entry_points = ["vs_main", "fs_main"]
+
+[[shader_sessions.programs]]
+name = "volumetric_fog_inject"
+path = "passes/volumetric_fog_inject.slang"
+entry_points = ["cs_main"]
+
+[[shader_sessions.programs]]
+name = "volumetric_fog_tile_depth"
+path = "passes/volumetric_fog_tile_depth.slang"
+entry_points = ["cs_main"]
+
+[[shader_sessions.programs]]
+name = "volumetric_fog_integrate"
+path = "passes/volumetric_fog_integrate.slang"
+entry_points = ["cs_main"]
 
 [[shader_sessions.programs]]
 name = "hiz"
 path = "passes/hiz.slang"
 entry_points = ["cs_main"]
+
+[[shader_sessions.programs]]
+name = "sssr_blue_noise"
+path = "passes/sssr/blue_noise.slang"
+entry_points = ["cs_main"]
+
+[[shader_sessions.programs]]
+name = "sssr_classify_ddgi"
+path = "passes/sssr/classify_ddgi.slang"
+entry_points = ["cs_main"]
+
+[[shader_sessions.programs]]
+name = "sssr_classify_sky"
+path = "passes/sssr/classify_sky.slang"
+entry_points = ["cs_main"]
+
+[[shader_sessions.programs]]
+name = "sssr_classify_ambient"
+path = "passes/sssr/classify_ambient.slang"
+entry_points = ["cs_main"]
+
+[[shader_sessions.programs]]
+name = "sssr_indirect_args"
+path = "passes/sssr/indirect_args.slang"
+entry_points = ["cs_main"]
+
+[[shader_sessions.programs]]
+name = "sssr_intersect_ddgi"
+path = "passes/sssr/intersect_ddgi.slang"
+entry_points = ["cs_main"]
+
+[[shader_sessions.programs]]
+name = "sssr_intersect_ddgi_sky"
+path = "passes/sssr/intersect_ddgi_sky.slang"
+entry_points = ["cs_main"]
+
+[[shader_sessions.programs]]
+name = "sssr_intersect_sky"
+path = "passes/sssr/intersect_sky.slang"
+entry_points = ["cs_main"]
+
+[[shader_sessions.programs]]
+name = "sssr_intersect_ambient"
+path = "passes/sssr/intersect_ambient.slang"
+entry_points = ["cs_main"]
+
+[[shader_sessions.programs]]
+name = "sssr_reproject"
+path = "passes/sssr/reproject.slang"
+entry_points = ["cs_main"]
+
+[[shader_sessions.programs]]
+name = "sssr_prefilter"
+path = "passes/sssr/prefilter.slang"
+entry_points = ["cs_main"]
+
+[[shader_sessions.programs]]
+name = "sssr_resolve_temporal"
+path = "passes/sssr/resolve_temporal.slang"
+entry_points = ["cs_main"]
+
+[[shader_sessions.programs]]
+name = "sssr_refractor_trace"
+path = "passes/sssr/refractor_trace.slang"
+entry_points = ["cs_main"]
+requires = ["bindless"]
+
+[[shader_sessions.programs]]
+name = "sssr_composite"
+path = "passes/sssr/composite.slang"
+entry_points = ["vs_main", "fs_main"]
+
+[[shader_sessions.programs]]
+name = "sssr_debug"
+path = "passes/sssr/debug.slang"
+entry_points = ["vs_main", "fs_main"]
+
+[[shader_sessions.programs]]
+name = "transparency_debug"
+path = "passes/transparency_debug.slang"
+entry_points = ["vs_main", "fs_main"]
 
 [[shader_sessions.programs]]
 name = "histogram_generate"
@@ -311,6 +478,12 @@ entry_points = ["cs_main"]
 name = "tonemap"
 path = "passes/tonemap.slang"
 entry_points = ["vs_main", "fs_main"]
+
+[[shader_sessions.programs]]
+name = "color_grading_bake"
+path = "passes/color_grading_bake.slang"
+entry_points = ["cs_main"]
+requires = ["bindless"]
 
 [[shader_sessions.programs]]
 name = "bloom_prefilter"
@@ -453,11 +626,6 @@ entry_points = ["cs_main"]
 name = "ddgi_debug_probes"
 path = "passes/ddgi_debug_probes.slang"
 entry_points = ["vs_main", "fs_main"]
-
-[[shader_sessions.programs]]
-name = "contact_shadows"
-path = "passes/contact_shadows.slang"
-entry_points = ["cs_main"]
 
 [[shader_sessions.programs]]
 name = "terrain_generate"

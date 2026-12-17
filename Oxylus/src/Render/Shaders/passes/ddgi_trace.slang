@@ -46,7 +46,7 @@ struct TraceConstants {
     f32 sun_intensity;
     f32x3 ambient_color;
     f32 max_ray_radiance;
-    u32x4 *light_grid;
+    LightGridCell *light_grid;
     VSMPointSpotView *pointspot_views;
     u32 radiance_atlas_y_offset;
     u32 distance_culling_enabled;
@@ -224,7 +224,7 @@ func shade_hit(
 
     let grid_cell = light_grid_cell_coords(hit.position, constants.light_grid_origin);
     let grid_cell_in_bounds = light_grid_cell_in_bounds(grid_cell);
-    let grid_mask = grid_cell_in_bounds ? constants.light_grid[light_grid_cell_index(grid_cell)] : u32x4(0);
+    let grid_mask = grid_cell_in_bounds ? constants.light_grid[light_grid_cell_index(grid_cell)].shadow_mask : u32x4(0);
 
     for (u32 light_index = 0; light_index < light_count; light_index++) {
         let light = lights[light_index];
@@ -338,15 +338,24 @@ func miss_main(inout ProbeRayPayload payload) -> void {
 [[require(spvRayTracingKHR, spvRayQueryKHR)]]
 func closesthit_main(inout ProbeRayPayload payload, in BuiltInTriangleIntersectionAttributes attributes) -> void {
     let hit_distance = RayTCurrent();
-    if (HitKind() != HIT_KIND_TRIANGLE_FRONT_FACE) {
-        payload.hit_distance = -hit_distance;
-        return;
+    let geometry = SceneGeometry(mesh_instances, meshes, transforms, materials);
+    let is_front_face = HitKind() == HIT_KIND_TRIANGLE_FRONT_FACE;
+    if (!is_front_face) {
+        let backface_triangle = resolve_ray_triangle(geometry, InstanceID(), PrimitiveIndex());
+        var is_two_sided = false;
+        if (backface_triangle.valid) {
+            is_two_sided = materials[backface_triangle.material_index].is_double_sided();
+        }
+
+        if (!is_two_sided) {
+            payload.hit_distance = -hit_distance;
+            return;
+        }
     }
 
     payload.hit_distance = hit_distance;
 
     let volume = probe_volumes[constants.volume_index];
-    let geometry = SceneGeometry(mesh_instances, meshes, transforms, materials);
     let direction = WorldRayDirection();
 
     let use_radiance_cache = constants.distance_culling_enabled != 0 &&
@@ -359,7 +368,7 @@ func closesthit_main(inout ProbeRayPayload payload, in BuiltInTriangleIntersecti
         }
 
         let hit_position = WorldRayOrigin() + direction * hit_distance;
-        let face_normal = triangle.face_normal();
+        let face_normal = (is_front_face ? 1.0 : -1.0) * triangle.face_normal();
 
         ProbeSampleParams params;
         params.world_position = hit_position;
@@ -391,7 +400,7 @@ func closesthit_main(inout ProbeRayPayload payload, in BuiltInTriangleIntersecti
         InstanceID(),
         PrimitiveIndex(),
         attributes.barycentrics,
-        true,
+        is_front_face,
         HIT_TEXTURE_LOD
     );
     if (!hit.valid) {

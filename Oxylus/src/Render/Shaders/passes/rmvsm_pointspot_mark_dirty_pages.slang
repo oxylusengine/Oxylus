@@ -24,7 +24,12 @@ func cs_main(
 
         let page = VSMPageMetadata(page_tables.Load(i32x4(thread_id, mip)));
         if (page.is_backed() && page.is_dirty()) {
-            push_dirty_physical_page(allocator[0], page.get_physical_coords(VSM_PHYSICAL_PAGE_TABLE_SIZE, VSM_PAGE_SIZE));
+            let last_texel = u32(VSM_PAGE_SIZE) - 1u;
+            push_dirty_physical_page(
+                allocator[0],
+                page.get_physical_coords(VSM_PHYSICAL_PAGE_TABLE_SIZE, VSM_PAGE_SIZE),
+                vsm_pack_page_rect(u32x4(0u, 0u, last_texel, last_texel))
+            );
             __atomic_add(clear_cmd[0].z, 1, MemoryOrder::Relaxed);
             __atomic_or(layer_dirty_mask[thread_id.z], 1u << u32(mip), MemoryOrder::Relaxed);
         }

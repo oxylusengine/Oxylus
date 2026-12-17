@@ -8,7 +8,6 @@
 
 #include "Asset/AssetImporter.hpp"
 #include "Core/App.hpp"
-#include "Core/VFS.hpp"
 #include "Editor.hpp"
 #include "Memory/Stack.hpp"
 #include "UI/PayloadData.hpp"
@@ -21,7 +20,6 @@ constexpr AssetType FILTERABLE_ASSET_TYPES[] = {
   AssetType::Material,
   AssetType::Scene,
   AssetType::Audio,
-  AssetType::Script,
   AssetType::ParticleSystem,
   AssetType::Terrain,
   AssetType::Shader,
@@ -29,6 +27,7 @@ constexpr AssetType FILTERABLE_ASSET_TYPES[] = {
   AssetType::Skeleton,
   AssetType::Animation,
   AssetType::Cinematic,
+  AssetType::UI,
 };
 
 constexpr auto asset_type_bit(const AssetType type) -> u32 { return 1u << static_cast<u32>(type); }
@@ -82,7 +81,8 @@ static auto asset_status_label(const Asset& asset) -> const c8* { return asset.i
 
 auto asset_type_icon(const AssetType type) -> const c8* {
   switch (type) {
-    case AssetType::None          : return ICON_MDI_HELP_CIRCLE_OUTLINE;
+    case AssetType::None          :
+    case AssetType::Script        : return ICON_MDI_HELP_CIRCLE_OUTLINE;
     case AssetType::Shader        : return ICON_MDI_IMAGE_FILTER_BLACK_WHITE;
     case AssetType::Model         : return ICON_MDI_VECTOR_POLYGON;
     case AssetType::Texture       : return ICON_MDI_FILE_IMAGE;
@@ -90,12 +90,12 @@ auto asset_type_icon(const AssetType type) -> const c8* {
     case AssetType::Font          : return ICON_MDI_FORMAT_FONT;
     case AssetType::Scene         : return ICON_MDI_FILE_TREE;
     case AssetType::Audio         : return ICON_MDI_VOLUME_HIGH;
-    case AssetType::Script        : return ICON_MDI_LANGUAGE_LUA;
     case AssetType::Terrain       : return ICON_MDI_TERRAIN;
     case AssetType::ParticleSystem: return ICON_MDI_SHIMMER;
     case AssetType::Skeleton      : return ICON_MDI_BONE;
     case AssetType::Animation     : return ICON_MDI_ANIMATION_PLAY;
     case AssetType::Cinematic     : return ICON_MDI_MOVIE_OPEN;
+    case AssetType::UI            : return ICON_MDI_LANGUAGE_HTML5;
   }
 
   return ICON_MDI_HELP_CIRCLE_OUTLINE;
@@ -628,7 +628,7 @@ AssetManagerPanel::AssetManagerPanel() : EditorPanelState("Asset Manager", ICON_
 
 auto AssetManagerPanel::on_update(this AssetManagerPanel& self) -> void {}
 
-auto AssetManagerPanel::on_render(this AssetManagerPanel& self, vuk::ImageAttachment swapchain_attachment) -> void {
+auto AssetManagerPanel::on_render(this AssetManagerPanel& self, const SwapchainInfo& swapchain_info) -> void {
   ZoneScoped;
 
   ImGui::SetNextWindowSize(UI::scale({900.0f, 560.0f}), ImGuiCond_FirstUseEver);

@@ -11,15 +11,18 @@
 #include <memory>
 #include <mutex>
 #include <ranges>
+#include <shared_mutex>
 #include <simdjson.h>
 #include <span>
 #include <utility>
 
 #include "Asset/AssetManifest.hpp"
 #include "Core/VFS.hpp"
+#include "GltfUri.hpp"
 #include "Memory/Hasher.hpp"
 #include "Memory/Stack.hpp"
 #include "OS/File.hpp"
+#include "SceneCompiler.hpp"
 #include "Utils/JsonWriter.hpp"
 
 namespace ox::rc {
@@ -106,6 +109,7 @@ static auto usage_name(TextureUsage usage) -> std::string_view {
     case TextureUsage::Linear: return "linear";
     case TextureUsage::Normal: return "normal";
     case TextureUsage::Mask  : return "mask";
+    case TextureUsage::Lut   : return "lut";
   }
 
   return "color";
@@ -124,6 +128,9 @@ static auto parse_usage(std::string_view name) -> option<TextureUsage> {
   }
   if (name == "mask") {
     return TextureUsage::Mask;
+  }
+  if (name == "lut") {
+    return TextureUsage::Lut;
   }
 
   return nullopt;
@@ -144,8 +151,8 @@ static auto header_matches(std::span<const u8> header, std::span<const u8> magic
   return header.size() >= offset + magic.size() && std::memcmp(header.data() + offset, magic.data(), magic.size()) == 0;
 }
 
-// What the file says it is, which a rename cannot change. Only formats that carry a signature are here: glTF, Lua,
-// JSON and the sidecars are text, and the two `ox` formats are ours to name.
+// What the file says it is, which a rename cannot change. Only formats that carry a signature are here: glTF,
+// JSON and the sidecars are text, and the `ox` formats are ours to name.
 static auto to_asset_file_signature(const std::filesystem::path& path) -> AssetFileType {
   ZoneScoped;
 
@@ -236,10 +243,15 @@ auto to_asset_file_type(const std::filesystem::path& path) -> AssetFileType {
     case fnv64_c(".JSON")      : return AssetFileType::JSON;
     case fnv64_c(".OXASSET")   : return AssetFileType::Meta;
     case fnv64_c(".KTX2")      : return AssetFileType::KTX2;
-    case fnv64_c(".LUA")       : return AssetFileType::LUA;
+    case fnv64_c(".CUBE")      : return AssetFileType::CUBE;
     case fnv64_c(".OXTERRAIN") : return AssetFileType::OXTERRAIN;
     case fnv64_c(".OXPARTICLE"): return AssetFileType::OXPARTICLE;
     case fnv64_c(".OXCINE")    : return AssetFileType::OXCINE;
+    case fnv64_c(".OXSCENE")   : return AssetFileType::OXSCENE;
+    case fnv64_c(".RML")       : return AssetFileType::RML;
+    case fnv64_c(".RCSS")      : return AssetFileType::RCSS;
+    case fnv64_c(".TTF")       : return AssetFileType::TTF;
+    case fnv64_c(".OTF")       : return AssetFileType::OTF;
     case fnv64_c(".WAV")       : return AssetFileType::WAV;
     case fnv64_c(".MP3")       : return AssetFileType::MP3;
     case fnv64_c(".FLAC")      : return AssetFileType::FLAC;
@@ -255,11 +267,16 @@ auto to_asset_type(AssetFileType file_type) -> AssetType {
     case AssetFileType::PNG       :
     case AssetFileType::JPEG      :
     case AssetFileType::DDS       :
-    case AssetFileType::KTX2      : return AssetType::Texture;
-    case AssetFileType::LUA       : return AssetType::Script;
+    case AssetFileType::KTX2      :
+    case AssetFileType::CUBE      : return AssetType::Texture;
     case AssetFileType::OXTERRAIN : return AssetType::Terrain;
     case AssetFileType::OXPARTICLE: return AssetType::ParticleSystem;
     case AssetFileType::OXCINE    : return AssetType::Cinematic;
+    case AssetFileType::OXSCENE   : return AssetType::Scene;
+    case AssetFileType::RML       :
+    case AssetFileType::RCSS      : return AssetType::UI;
+    case AssetFileType::TTF       :
+    case AssetFileType::OTF       : return AssetType::Font;
     case AssetFileType::WAV       :
     case AssetFileType::MP3       :
     case AssetFileType::FLAC      :
@@ -270,13 +287,19 @@ auto to_asset_type(AssetFileType file_type) -> AssetType {
 
 auto needs_compiling(AssetFileType file_type) -> bool {
   switch (file_type) {
-    case AssetFileType::GLB :
-    case AssetFileType::GLTF:
-    case AssetFileType::KTX2:
-    case AssetFileType::DDS :
-    case AssetFileType::PNG :
-    case AssetFileType::JPEG: return true;
-    default                 : return false;
+    case AssetFileType::GLB    :
+    case AssetFileType::GLTF   :
+    case AssetFileType::KTX2   :
+    case AssetFileType::CUBE   :
+    case AssetFileType::DDS    :
+    case AssetFileType::PNG    :
+    case AssetFileType::JPEG   :
+    case AssetFileType::OXSCENE:
+    case AssetFileType::RML    :
+    case AssetFileType::RCSS   :
+    case AssetFileType::TTF    :
+    case AssetFileType::OTF    : return true;
+    default                    : return false;
   }
 }
 
@@ -311,6 +334,86 @@ auto owns_meta_file(const std::filesystem::path& path) -> bool {
   return file_type == AssetFileType::None || file_type == AssetFileType::Meta;
 }
 
+struct ExternalBufferKey {
+  std::filesystem::path path = {};
+  usize size = 0;
+  i64 mtime = 0;
+
+  auto operator==(const ExternalBufferKey&) const -> bool = default;
+};
+
+struct ExternalBufferKeyHash {
+  using is_avalanching = void;
+
+  auto operator()(const ExternalBufferKey& key) const -> u64 {
+    auto hash = std::hash<std::filesystem::path>{}(key.path);
+    hash = ankerl::unordered_dense::detail::wyhash::mix(hash, key.size);
+
+    return ankerl::unordered_dense::detail::wyhash::mix(hash, static_cast<u64>(key.mtime));
+  }
+};
+
+static auto external_buffer_hashes = ankerl::unordered_dense::map<ExternalBufferKey, u64, ExternalBufferKeyHash>();
+static auto external_buffer_mutex = std::shared_mutex();
+
+// hashes one file a glTF points at. A file that is missing or can't be read hashes to a fixed value, so the model still
+// cooks and reports the problem itself, and fixing the file changes the hash
+static auto external_buffer_hash(const std::filesystem::path& path) -> u64 {
+  auto error = std::error_code{};
+  const auto size = std::filesystem::file_size(path, error);
+  if (error) {
+    return 0_u64;
+  }
+
+  const auto mtime = std::filesystem::last_write_time(path, error).time_since_epoch().count();
+  if (error) {
+    return 0_u64;
+  }
+
+  const auto key = ExternalBufferKey{.path = path, .size = static_cast<usize>(size), .mtime = static_cast<i64>(mtime)};
+  {
+    auto lock = std::shared_lock(external_buffer_mutex);
+    if (const auto it = external_buffer_hashes.find(key); it != external_buffer_hashes.end()) {
+      return it->second;
+    }
+  }
+
+  auto hash = 0_u64;
+  if (auto file = File(path, FileAccess::Read); file && file.size != 0) {
+    hash = ankerl::unordered_dense::detail::wyhash::hash(file.map(), file.size);
+  }
+
+  auto lock = std::unique_lock(external_buffer_mutex);
+  external_buffer_hashes.insert_or_assign(key, hash);
+
+  return hash;
+}
+
+// mixes the bytes of every external buffer a .gltf names, in buffer order, without loading any of them through fastgltf
+static auto mix_external_buffers(u64 hash, const std::filesystem::path& path, std::string_view gltf_json) -> u64 {
+  auto contents = simdjson::padded_string(gltf_json);
+  auto parser = simdjson::ondemand::parser();
+  auto doc = parser.iterate(contents);
+  auto buffers = doc["buffers"].get_array();
+  if (buffers.error()) {
+    return hash;
+  }
+
+  for (auto buffer : buffers) {
+    auto uri = buffer["uri"].get_string();
+    if (uri.error() || uri.value_unsafe().starts_with("data:")) {
+      continue;
+    }
+
+    const auto file_path = gltf_uri_path(path.parent_path(), uri.value_unsafe());
+    // mixing a zero would zero the whole hash, so a missing or empty file stands in as a fixed odd value
+    const auto buffer_hash = external_buffer_hash(file_path);
+    hash = ankerl::unordered_dense::detail::wyhash::mix(hash, buffer_hash != 0 ? buffer_hash : 0x9E3779B97F4A7C15_u64);
+  }
+
+  return hash;
+}
+
 auto source_hash(const std::filesystem::path& path) -> u64 {
   ZoneScoped;
 
@@ -320,6 +423,10 @@ auto source_hash(const std::filesystem::path& path) -> u64 {
   }
 
   auto hash = file.size == 0 ? 0_u64 : ankerl::unordered_dense::detail::wyhash::hash(file.map(), file.size);
+  if (file.size != 0 && path.extension() == ".gltf") {
+    hash = mix_external_buffers(hash, path, std::string_view(static_cast<const c8*>(file.map()), file.size));
+  }
+
   hash = ankerl::unordered_dense::detail::wyhash::mix(hash, ASSET_COMPILER_VERSION);
   hash = ankerl::unordered_dense::detail::wyhash::mix(hash, AssetFileHeader::VERSION);
 
@@ -374,18 +481,31 @@ auto write_material_asset_meta(JsonWriter& writer, const UUID& uuid, const Mater
   writer["alpha_mode"] = std::to_underlying(material.alpha_mode);
   writer["alpha_cutoff"] = material.alpha_cutoff;
   writer["flip_normal_y"] = material.flip_normal_y;
+  writer["double_sided"] = material.double_sided;
+  writer["transmission_factor"] = material.transmission_factor;
+  writer["ior"] = material.ior;
+  writer["thickness_factor"] = material.thickness_factor;
+  writer["attenuation_color"] = material.attenuation_color;
+  writer["attenuation_distance"] = material.attenuation_distance;
+  writer["shading_model"] = std::to_underlying(material.shading_model);
+  writer["water_scatter_color"] = material.water_scatter_color;
+  writer["water_flow"] = material.water_flow;
+  writer["water_detail_scale"] = material.water_detail_scale;
+  writer["water_shore_fade"] = material.water_shore_fade;
   writer["albedo_texture"] = material.albedo_texture.str().c_str();
   writer["normal_texture"] = material.normal_texture.str().c_str();
   writer["emissive_texture"] = material.emissive_texture.str().c_str();
   writer["metallic_roughness_texture"] = material.metallic_roughness_texture.str().c_str();
   writer["occlusion_texture"] = material.occlusion_texture.str().c_str();
+  writer["transmission_texture"] = material.transmission_texture.str().c_str();
+  writer["thickness_texture"] = material.thickness_texture.str().c_str();
 
   writer.end_obj();
 
   return true;
 }
 
-static auto read_material_asset_meta(simdjson::ondemand::value json, Material& material) -> void {
+static auto read_material_asset_meta(Session& session, simdjson::ondemand::value json, Material& material) -> void {
   ZoneScoped;
 
   const auto read_f32 = [&json](std::string_view key, f32& value) {
@@ -395,11 +515,20 @@ static auto read_material_asset_meta(simdjson::ondemand::value json, Material& m
     }
   };
 
-  const auto read_enum = [&json]<typename T>(std::string_view key, T& value) {
+  const auto read_enum = [&json, &session]<typename T>(std::string_view key, T& value, u64 count) {
     auto result = json[key].get_uint64();
-    if (!result.error()) {
-      value = static_cast<T>(result.value_unsafe());
+    if (result.error()) {
+      return;
     }
+
+    if (result.value_unsafe() >= count) {
+      session.push_error(
+        fmt::format("Material has an invalid `{}` of {}, using the default.", key, result.value_unsafe())
+      );
+      return;
+    }
+
+    value = static_cast<T>(result.value_unsafe());
   };
 
   const auto read_bool = [&json](std::string_view key, bool& value) {
@@ -435,8 +564,9 @@ static auto read_material_asset_meta(simdjson::ondemand::value json, Material& m
     }
   };
 
-  read_enum("sampling_mode", material.sampling_mode);
-  read_enum("alpha_mode", material.alpha_mode);
+  read_enum("sampling_mode", material.sampling_mode, 5);
+  read_enum("alpha_mode", material.alpha_mode, 3);
+  read_enum("shading_model", material.shading_model, 2);
   read_vec("albedo_color", material.albedo_color);
   read_vec("uv_size", material.uv_size);
   read_vec("uv_offset", material.uv_offset);
@@ -447,11 +577,42 @@ static auto read_material_asset_meta(simdjson::ondemand::value json, Material& m
   read_f32("occlusion_strength", material.occlusion_strength);
   read_f32("alpha_cutoff", material.alpha_cutoff);
   read_bool("flip_normal_y", material.flip_normal_y);
+  read_bool("double_sided", material.double_sided);
+  read_f32("transmission_factor", material.transmission_factor);
+  read_f32("ior", material.ior);
+  read_f32("thickness_factor", material.thickness_factor);
+  read_vec("attenuation_color", material.attenuation_color);
+  read_f32("attenuation_distance", material.attenuation_distance);
+  read_vec("water_scatter_color", material.water_scatter_color);
+  read_vec("water_flow", material.water_flow);
+  read_f32("water_detail_scale", material.water_detail_scale);
+  read_f32("water_shore_fade", material.water_shore_fade);
   read_uuid("albedo_texture", material.albedo_texture);
   read_uuid("normal_texture", material.normal_texture);
   read_uuid("emissive_texture", material.emissive_texture);
   read_uuid("metallic_roughness_texture", material.metallic_roughness_texture);
   read_uuid("occlusion_texture", material.occlusion_texture);
+  read_uuid("transmission_texture", material.transmission_texture);
+  read_uuid("thickness_texture", material.thickness_texture);
+}
+
+auto parse_material_asset_meta(Session& session, std::string_view json_text, Material& material) -> bool {
+  ZoneScoped;
+
+  auto contents = simdjson::padded_string(json_text);
+  auto parser = simdjson::ondemand::parser();
+  auto doc = parser.iterate(contents);
+  if (doc.error()) {
+    return false;
+  }
+
+  auto root = doc.get_value();
+  if (root.error()) {
+    return false;
+  }
+
+  read_material_asset_meta(session, root.value_unsafe(), material);
+  return true;
 }
 
 static auto read_meta_file(Session& session, const std::filesystem::path& path) -> std::unique_ptr<MetaFile> {
@@ -486,10 +647,39 @@ static auto string_to_hash(std::string_view text) -> u64 {
   return value;
 }
 
+// what the sidecar of a file cooked on its own records: its UUID, and the hash of the source it was last cooked from
+struct SimpleMeta {
+  UUID uuid = UUID(nullptr);
+  u64 source_hash = 0;
+};
+
+static auto read_simple_meta(Session& session, const std::filesystem::path& meta_path) -> SimpleMeta {
+  ZoneScoped;
+
+  auto meta = SimpleMeta{};
+  if (auto meta_json = read_meta_file(session, meta_path)) {
+    if (auto uuid_json = meta_json->doc["uuid"].get_string(); !uuid_json.error()) {
+      meta.uuid = UUID::from_string(uuid_json.value_unsafe()).value_or(UUID(nullptr));
+    }
+    if (auto hash_json = meta_json->doc["source_hash"].get_string(); !hash_json.error()) {
+      meta.source_hash = string_to_hash(hash_json.value_unsafe());
+    }
+  }
+
+  return meta;
+}
+
 static auto mix_hash(u64 hash, u64 value) -> u64 { return (hash ^ value) * 0x100000001B3_u64; }
 
 static auto cooked_path(const Importer& importer, const UUID& uuid) -> std::filesystem::path {
   return importer.cooked_dir / (uuid.str() + ".oxpack");
+}
+
+// whether this output's pack was cooked from `hash`. The sidecar's hash is shared by every output that cooks the asset,
+// the editor's cache and each build of a game, so it only says that one of them is current
+static auto is_cooked(const Importer& importer, const UUID& uuid, u64 hash) -> bool {
+  const auto cooked_hash = AssetFile::read_source_hash(cooked_path(importer, uuid));
+  return cooked_hash.has_value() && *cooked_hash == hash;
 }
 
 // a build that has to create one is writing into the source tree, so say so: the new UUID only stays put if the
@@ -498,8 +688,9 @@ static auto note_new_sidecar(Importer& importer, const std::filesystem::path& pa
   importer.session.push_message(fmt::format("Created {}, commit it so its UUID stays stable.", meta_file_path(path)));
 }
 
-static auto write_texture_pack(const std::filesystem::path& path, TextureData&& data, const UUID& uuid) -> bool {
-  auto file = AssetFile{};
+static auto write_texture_pack(const std::filesystem::path& path, TextureData&& data, const UUID& uuid, u64 source_hash)
+  -> bool {
+  auto file = AssetFile{.source_hash = source_hash};
   file.add_entry(std::move(data), PackedUUID::pack(uuid));
 
   return file.pack(path);
@@ -559,7 +750,7 @@ static auto read_model_meta(Session& session, const std::filesystem::path& meta_
       }
 
       auto material = Material{};
-      read_material_asset_meta(material_json.value_unsafe(), material);
+      read_material_asset_meta(session, material_json.value_unsafe(), material);
 
       meta.material_uuids.push_back(material_uuid);
       meta.materials.push_back(material);
@@ -660,8 +851,21 @@ static auto write_texture_meta(
 static auto compile_model(Importer& importer, const std::filesystem::path& path, ImportedModelMeta& meta) -> bool {
   ZoneScoped;
 
-  auto compiled = importer.session.process(ModelCompileRequest{.path = path, .name = path.filename().string()});
+  // opened before the compile, which hands every mesh to it as soon as it is built, so the model is never in memory
+  // whole. Nothing reaches the pack at `pack_path` until `finish`: every way out of here before then, a failed compile
+  // included, drops the writer, which removes its temp file and leaves the pack that was there
+  const auto pack_path = cooked_path(importer, meta.uuid);
+  auto writer = AssetFileWriter();
+  if (auto begun = writer.begin(pack_path); !begun) {
+    importer.session.push_error(fmt::format("Couldn't write the model pack for '{}': {}", path, begun.error()));
+    return false;
+  }
+
+  auto compiled = importer.session.process(
+    ModelCompileRequest{.path = path, .name = path.filename().string(), .mesh_writer = &writer}
+  );
   if (!compiled.has_value()) {
+    writer.abort();
     importer.session.push_error(fmt::format("Failed to compile model '{}'.", path));
     return false;
   }
@@ -723,7 +927,12 @@ static auto compile_model(Importer& importer, const std::filesystem::path& path,
     entry.uuid = is_previous_embedded ? previous_textures[texture_index].uuid : UUID::generate_random();
 
     entry.cache = entry.uuid.str() + ".oxpack";
-    if (!write_texture_pack(importer.cooked_dir / entry.cache, std::move(compiled_texture.data), entry.uuid)) {
+    if (!write_texture_pack(
+          importer.cooked_dir / entry.cache,
+          std::move(compiled_texture.data),
+          entry.uuid,
+          meta.source_hash
+        )) {
       importer.session.push_error(fmt::format("Couldn't write a texture pack for '{}'.", path));
       return false;
     }
@@ -776,10 +985,10 @@ static auto compile_model(Importer& importer, const std::filesystem::path& path,
     meta.animation_uuids.push_back(animation_uuid);
   }
 
-  auto file = AssetFile{};
+  auto file = AssetFile{.source_hash = meta.source_hash};
   file.add_entry(std::move(model), PackedUUID::pack(meta.uuid));
-  if (!file.pack(cooked_path(importer, meta.uuid))) {
-    importer.session.push_error(fmt::format("Couldn't write the model pack for '{}'.", path));
+  if (auto finished = writer.finish(file.entries, file.source_hash); !finished) {
+    importer.session.push_error(fmt::format("Couldn't write the model pack for '{}': {}", path, finished.error()));
     return false;
   }
 
@@ -893,7 +1102,7 @@ static auto import_model(Importer& importer, const std::filesystem::path& path) 
   }
 
   const auto hash = source_hash(path);
-  const auto stale = meta->source_hash != hash || !std::filesystem::exists(cooked_path(importer, meta->uuid));
+  const auto stale = meta->source_hash != hash || !is_cooked(importer, meta->uuid, hash);
   if (stale) {
     meta->source_hash = hash;
     if (!compile_model(importer, path, meta.value())) {
@@ -952,7 +1161,7 @@ static auto import_compiled_texture(
   const auto resolved = usage.has_value() ? usage : directive;
   const auto hash = mix_hash(source_hash(path), resolved.has_value() ? std::to_underlying(*resolved) + 1_u64 : 0_u64);
   const auto pack_path = cooked_path(importer, uuid);
-  if (recorded_hash != hash || !std::filesystem::exists(pack_path)) {
+  if (recorded_hash != hash || !is_cooked(importer, uuid, hash)) {
     auto data = importer.session.process(
       TextureCompileRequest{.path = path, .name = path.filename().string(), .usage = resolved}
     );
@@ -961,7 +1170,7 @@ static auto import_compiled_texture(
       return UUID(nullptr);
     }
 
-    if (!write_texture_pack(pack_path, std::move(data.value()), uuid)) {
+    if (!write_texture_pack(pack_path, std::move(data.value()), uuid, hash)) {
       importer.session.push_error(fmt::format("Failed to write the texture pack for '{}'.", path));
       return UUID(nullptr);
     }
@@ -990,8 +1199,156 @@ static auto import_compiled_texture(
   return uuid;
 }
 
+// A scene ships as its pack and its source stays behind, so the cook is where a broken one has to be caught rather
+// than partway through loading it in the game. For now the pack holds the editor's JSON, checked and minified.
+static auto import_scene(Importer& importer, const std::filesystem::path& path) -> UUID {
+  ZoneScoped;
+
+  const auto meta_path = meta_file_path(path);
+  const auto had_meta = std::filesystem::exists(meta_path);
+  const auto meta = had_meta ? read_simple_meta(importer.session, meta_path) : SimpleMeta{};
+  const auto uuid = meta.uuid ? meta.uuid : UUID::generate_random();
+  const auto recorded_hash = meta.source_hash;
+
+  const auto hash = source_hash(path);
+  const auto pack_path = cooked_path(importer, uuid);
+  auto compiled = true;
+  if (recorded_hash != hash || !is_cooked(importer, uuid, hash)) {
+    auto warnings = std::vector<std::string>{};
+    auto json = compile_scene(File::to_string(path), warnings);
+    for (auto& warning : warnings) {
+      importer.session.push_message(fmt::format("'{}': {}", path, std::move(warning)));
+    }
+
+    if (json.has_value()) {
+      auto file = AssetFile{.source_hash = hash};
+      file.add_entry(
+        SceneData{.name = path.filename().string(), .json = std::move(json.value())},
+        PackedUUID::pack(uuid)
+      );
+      if (!file.pack(pack_path)) {
+        importer.session.push_error(fmt::format("Failed to write the scene pack for '{}'.", path));
+        return UUID(nullptr);
+      }
+
+      if (!write_simple_meta(path, uuid, AssetType::Scene, hash)) {
+        importer.session.push_error(fmt::format("Couldn't write {}.", meta_path));
+        return UUID(nullptr);
+      }
+
+      if (!had_meta) {
+        note_new_sidecar(importer, path);
+      }
+    } else {
+      importer.session.push_error(fmt::format("Failed to cook scene '{}': {}", path, json.error()));
+      compiled = false;
+
+      // the recorded hash stays put so the next import tries again, and the sidecar has to exist for the UUID to hold
+      if (!had_meta) {
+        if (!write_simple_meta(path, uuid, AssetType::Scene, 0)) {
+          importer.session.push_error(fmt::format("Couldn't write {}.", meta_path));
+          return UUID(nullptr);
+        }
+
+        note_new_sidecar(importer, path);
+      }
+    }
+  }
+
+  // One that doesn't cook still registers against its source, which the loader reads as is and fails on with the real
+  // error. The UUID still comes back null, a cook must not ship it.
+  importer.result.assets.push_back(
+    ImportedAsset{
+      .uuid = uuid,
+      .type = AssetType::Scene,
+      .path = compiled ? pack_path : path,
+      .source_path = path,
+      .origin = path,
+      .name = path.filename().string(),
+    }
+  );
+
+  return compiled ? uuid : UUID(nullptr);
+}
+
+// Whether `bytes` start like a font FreeType will read: TrueType (its version tag, or Apple's), OpenType with CFF
+// outlines, or a collection. A renamed file is the likely mistake, and it would otherwise only fail in the game,
+// quietly falling back to another face.
+static auto is_font_file(std::span<const u8> bytes) -> bool {
+  constexpr u8 TRUETYPE[] = {0x00, 0x01, 0x00, 0x00};
+  constexpr u8 APPLE_TRUETYPE[] = {'t', 'r', 'u', 'e'};
+  constexpr u8 OPENTYPE[] = {'O', 'T', 'T', 'O'};
+  constexpr u8 COLLECTION[] = {'t', 't', 'c', 'f'};
+
+  return header_matches(bytes, TRUETYPE) || header_matches(bytes, APPLE_TRUETYPE) || header_matches(bytes, OPENTYPE) ||
+         header_matches(bytes, COLLECTION);
+}
+
+// Files whatever loads them reads as is: RmlUi documents and stylesheets, which RmlUi parses when a document loads and
+// can't run here to check, and fonts, which are rasterized at runtime. What the pack buys is that the source stays
+// behind, and that it is compressed.
+static auto import_as_written(Importer& importer, const std::filesystem::path& path, AssetType type) -> UUID {
+  ZoneScoped;
+
+  const auto meta_path = meta_file_path(path);
+  const auto had_meta = std::filesystem::exists(meta_path);
+  const auto meta = had_meta ? read_simple_meta(importer.session, meta_path) : SimpleMeta{};
+  const auto uuid = meta.uuid ? meta.uuid : UUID::generate_random();
+
+  const auto hash = source_hash(path);
+  const auto pack_path = cooked_path(importer, uuid);
+  if (meta.source_hash != hash || !is_cooked(importer, uuid, hash)) {
+    auto contents = File::try_to_string(path);
+    if (!contents.has_value()) {
+      importer.session.push_error(fmt::format("Couldn't read '{}'.", path));
+      return UUID(nullptr);
+    }
+
+    auto file = AssetFile{.source_hash = hash};
+    const auto name = path.filename().string();
+    if (type == AssetType::Font) {
+      const auto bytes = std::span(reinterpret_cast<const u8*>(contents->data()), contents->size());
+      if (!is_font_file(bytes)) {
+        importer.session.push_error(fmt::format("'{}' isn't a TrueType or OpenType font.", path));
+        return UUID(nullptr);
+      }
+
+      file.add_entry(FontData{.name = name, .bytes = {bytes.begin(), bytes.end()}}, PackedUUID::pack(uuid));
+    } else {
+      file.add_entry(UIData{.name = name, .text = std::move(contents.value())}, PackedUUID::pack(uuid));
+    }
+
+    if (!file.pack(pack_path)) {
+      importer.session.push_error(fmt::format("Failed to write the pack for '{}'.", path));
+      return UUID(nullptr);
+    }
+
+    if (!write_simple_meta(path, uuid, type, hash)) {
+      importer.session.push_error(fmt::format("Couldn't write {}.", meta_path));
+      return UUID(nullptr);
+    }
+
+    if (!had_meta) {
+      note_new_sidecar(importer, path);
+    }
+  }
+
+  importer.result.assets.push_back(
+    ImportedAsset{
+      .uuid = uuid,
+      .type = type,
+      .path = pack_path,
+      .source_path = path,
+      .origin = path,
+      .name = path.filename().string(),
+    }
+  );
+
+  return uuid;
+}
+
 // Everything that has no payload of its own to cook: a sidecar standing alone is the whole asset (a material), and a
-// source the engine reads directly (scripts, audio) is registered against itself.
+// source the engine reads directly (audio, particles) is registered against itself.
 static auto import_from_meta(Importer& importer, const std::filesystem::path& meta_path) -> UUID {
   ZoneScoped;
 
@@ -1022,9 +1379,18 @@ static auto import_from_meta(Importer& importer, const std::filesystem::path& me
     return UUID(nullptr);
   }
 
+  const auto asset_type = static_cast<AssetType>(type_json.value_unsafe().get_uint64());
+  if (asset_type == AssetType::Script) {
+    importer.session.push_message(
+      fmt::format("Skipped '{}', Lua script assets are no longer supported. The sidecar can be deleted.", meta_path)
+    );
+
+    return UUID(nullptr);
+  }
+
   auto asset = ImportedAsset{
     .uuid = uuid,
-    .type = static_cast<AssetType>(type_json.value_unsafe().get_uint64()),
+    .type = asset_type,
     .path = asset_path,
     .source_path = asset_path,
     .origin = asset_path,
@@ -1035,7 +1401,7 @@ static auto import_from_meta(Importer& importer, const std::filesystem::path& me
   if (asset.type == AssetType::Material) {
     auto material = Material{};
     if (auto material_json = meta_json->doc["material"]; !material_json.error()) {
-      read_material_asset_meta(material_json.value_unsafe(), material);
+      read_material_asset_meta(importer.session, material_json.value_unsafe(), material);
     }
 
     asset.material = material;
@@ -1087,6 +1453,14 @@ static auto import_asset(Importer& importer, const std::filesystem::path& path, 
       return import_model(importer, path);
     }
 
+    if (asset_type == AssetType::Scene) {
+      return import_scene(importer, path);
+    }
+
+    if (asset_type == AssetType::UI || asset_type == AssetType::Font) {
+      return import_as_written(importer, path, asset_type);
+    }
+
     return import_compiled_texture(importer, path, usage_directive);
   }
 
@@ -1132,8 +1506,9 @@ auto import_asset(
   return result;
 }
 
-auto cook_assets(Session& session, const std::filesystem::path& assets_dir, const std::filesystem::path& output_dir)
-  -> bool {
+auto cook_assets(
+  Session& session, const std::filesystem::path& assets_dir, const std::filesystem::path& output_dir, bool is_forced
+) -> bool {
   ZoneScoped;
 
   auto error = std::error_code{};
@@ -1141,6 +1516,22 @@ auto cook_assets(Session& session, const std::filesystem::path& assets_dir, cons
   if (error) {
     session.push_error(fmt::format("Couldn't create {}: {}", output_dir, error.message()));
     return false;
+  }
+
+  // gone rather than skipped per asset, so a texture several models name is still cooked only once
+  if (is_forced) {
+    auto packs = std::vector<std::filesystem::path>{};
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(output_dir, error)) {
+      if (entry.is_regular_file() && entry.path().extension() == ".oxpack") {
+        packs.push_back(entry.path());
+      }
+    }
+
+    for (const auto& pack : packs) {
+      std::filesystem::remove(pack, error);
+    }
+
+    session.push_message(fmt::format("Removed {} packs from {}, cooking everything again.", packs.size(), output_dir));
   }
 
   // sorted, so two cooks of the same tree produce the same manifest
@@ -1178,6 +1569,9 @@ auto cook_assets(Session& session, const std::filesystem::path& assets_dir, cons
 
   auto manifest = AssetManifest{};
   auto seen = ankerl::unordered_dense::set<UUID>{};
+  // what actually made it into the manifest, which is all the game will be able to resolve
+  auto shipped = ankerl::unordered_dense::set<UUID>{};
+  auto scene_sources = std::vector<std::filesystem::path>{};
   auto cooked_packs = ankerl::unordered_dense::set<std::string>{};
   auto succeeded = true;
   for (const auto& source : sources) {
@@ -1213,9 +1607,38 @@ auto cook_assets(Session& session, const std::filesystem::path& assets_dir, cons
           .source_path = vfs.to_virtual(asset.source_path).generic_string(),
         }
       );
+      shipped.emplace(asset.uuid);
+      if (asset.type == AssetType::Scene && !asset.source_path.empty()) {
+        scene_sources.push_back(asset.source_path);
+      }
 
       if (asset.material.has_value()) {
         manifest.materials.push_back(AssetManifest::MaterialEntry::pack(asset.uuid, *asset.material));
+      }
+    }
+  }
+
+  // A scene names its assets by UUID and the loader only finds one missing when the game opens it, as a warning and a
+  // component left without its asset. Checked once everything is cooked, against what this cook ships.
+  for (const auto& scene_path : scene_sources) {
+    // a scene that doesn't parse was already reported by its import
+    const auto references = scene_references(File::to_string(scene_path));
+    if (!references.has_value()) {
+      continue;
+    }
+
+    for (const auto& reference : references.value()) {
+      if (!shipped.contains(reference.uuid)) {
+        session.push_error(
+          fmt::format(
+            "'{}' uses asset {} ({}), which isn't in this cook. Its source was removed or lives outside {}.",
+            scene_path,
+            reference.uuid.str(),
+            reference.where,
+            assets_dir
+          )
+        );
+        succeeded = false;
       }
     }
   }

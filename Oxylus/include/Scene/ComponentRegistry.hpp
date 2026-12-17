@@ -4,16 +4,11 @@
 #include <array>
 #include <cstring>
 #include <flecs.h>
-#include <span>
+#include <string>
 #include <string_view>
 #include <type_traits>
 
-#ifdef OX_LUA_BINDINGS
-  #include <sol/sol.hpp>
-#endif
-
 #include "Core/Types.hpp"
-#include "Scene/ComponentReflection.hpp"
 
 namespace ox {
 // Compile time reflection over pointers to members. Component and member names are derived from the
@@ -91,6 +86,32 @@ auto short_type_name() -> const c8* {
   return last_scope != nullptr ? last_scope + 1 : full_name;
 }
 
+// "ox::CameraComponent::Projection" -> "CameraProjection", "ox::GPU::TonemapType" -> "TonemapType". Only an enum nested
+// in a component needs its owner's name, every component may have a `Mode`
+template <typename E>
+auto default_enum_name() -> std::string {
+  constexpr auto component_suffix = std::string_view("Component");
+
+  const auto full_name = std::string_view(flecs::_::type_name<E>());
+  const auto name_scope = full_name.rfind("::");
+  if (name_scope == std::string_view::npos) {
+    return std::string(full_name);
+  }
+
+  const auto name = full_name.substr(name_scope + 2);
+  auto owner = full_name.substr(0, name_scope);
+  if (const auto owner_scope = owner.rfind("::"); owner_scope != std::string_view::npos) {
+    owner.remove_prefix(owner_scope + 2);
+  }
+
+  if (!owner.ends_with(component_suffix)) {
+    return std::string(name);
+  }
+
+  owner.remove_suffix(component_suffix.size());
+  return std::string(owner).append(name);
+}
+
 struct ComponentBuilder {
   flecs::untyped_component component;
 
@@ -105,33 +126,18 @@ struct ComponentBuilder {
     return self;
   }
 
-  // flecs keeps the span, so `fields` has to be static storage
-  auto asset_fields(this ComponentBuilder self, std::span<const AssetField> fields) -> ComponentBuilder {
-    self.component.set<AssetFields>({fields});
-    return self;
-  }
-
   operator flecs::entity() const { return component; }
 };
 
-// Registers types with flecs and, when scripting is enabled, mirrors components into a Lua module table.
+// Registers types with flecs.
 struct ComponentRegistry {
   flecs::world& world;
 
-#ifdef OX_LUA_BINDINGS
-  sol::state* state = nullptr;
-  sol::table module_table = {};
-
-  ComponentRegistry(flecs::world& world_, sol::state* state_, sol::table module_table_)
-      : world(world_),
-        state(state_),
-        module_table(module_table_) {}
-#else
   explicit ComponentRegistry(flecs::world& world_) : world(world_) {}
-#endif
 
   // Registers a component together with its members. The component type is deduced from the member
-  // pointers, and both it and the member names are derived from the pointers.
+  // pointers, and both it and the member names are derived from the pointers. Enum members get their type
+  // registered first, under `default_enum_name` unless `bind_enum` named it already.
   template <auto... Members>
   auto bind(this ComponentRegistry& self, const c8* name = nullptr) -> ComponentBuilder {
     using T = refl::owner_t<Members...>;
@@ -140,22 +146,15 @@ struct ComponentRegistry {
       "all members must belong to the same component"
     );
 
+    (self.template bind_member_enum<refl::member_type_t<Members>>(), ...);
+
     auto component = self.world.template component<T>(name != nullptr ? name : short_type_name<T>());
     (component.member(refl::member_cstr<Members>(), Members), ...);
-
-#ifdef OX_LUA_BINDINGS
-    if (self.state != nullptr) {
-      auto usertype = self.state->create_named_table(component.name().c_str());
-      usertype["component_id"] = static_cast<u64>(component.id());
-      ((usertype[refl::member_cstr<Members>()] = Members), ...);
-      self.module_table[component.name().c_str()] = usertype;
-    }
-#endif
 
     return ComponentBuilder{component};
   }
 
-  // Value types (glm and friends) need flecs meta for serialization, but no Lua module entry. Their
+  // Value types (glm and friends) need flecs meta for serialization, but no component of their own. Their
   // real type names are template ids, so they're always named explicitly.
   template <auto... Members>
   auto bind_value(this ComponentRegistry& self, const c8* name) -> flecs::untyped_component {
@@ -189,7 +188,16 @@ struct ComponentRegistry {
   template <typename E>
   auto bind_enum(this ComponentRegistry& self, const c8* name = nullptr) -> flecs::untyped_component {
     static_assert(std::is_enum_v<E>, "bind_enum requires an enum type");
-    return self.world.template component<E>(name != nullptr ? name : short_type_name<E>());
+    return self.world.template component<E>(name != nullptr ? name : default_enum_name<E>().c_str());
+  }
+
+  template <typename M>
+  auto bind_member_enum(this ComponentRegistry& self) -> void {
+    if constexpr (std::is_enum_v<M>) {
+      if (!flecs::_::type<M>::registered(self.world)) {
+        self.template bind_enum<M>();
+      }
+    }
   }
 };
 } // namespace ox

@@ -40,6 +40,9 @@ struct AccelerationStructureInstance {
 
 // --- Mesh ---
 
+// on a static mesh the box is snorm16 relative to `Mesh::bounds`: `aabb_center` holds the centre as a signed value in
+// units of half the mesh extent / 32767, and `aabb_extent` the box's half extent in the same unit, rounded outwards.
+// On a skinned mesh, whose bounds change per instance, both are half floats in mesh space (a full extent)
 struct MeshletBounds {
   u16x3 aabb_center = {};
   i8x2 cone_axis_xy = {};
@@ -126,6 +129,14 @@ enum class DebugView : i32 {
   RMVSM,
   RMVSMPointSpot,
   DDGIProbes,
+  SSSRReflection,
+  SSSRConfidence,
+  SSSRVariance,
+  SSSRSampleCount,
+  TransparencyCoverage,
+  Refractors,
+  RefractorDepth,
+  ReactiveMask,
 
   Count,
 };
@@ -145,8 +156,18 @@ enum class MaterialFlag : u32 {
   AlphaOpaque = 1 << 7,
   AlphaMask = 1 << 8,
   AlphaBlend = 1 << 9,
+  DoubleSided = 1 << 10,
+  HasTransmissionImage = 1 << 11,
+  HasThicknessImage = 1 << 12,
+  Water = 1 << 13,
 };
 OX_BITMASK(MaterialFlag)
+
+enum class MaterialClass : u32 {
+  Opaque = 0,
+  Blend = 1,
+  Refractor = 2,
+};
 
 struct Material {
   u16x4 albedo_color = {};
@@ -165,6 +186,17 @@ struct Material {
   u32 occlusion_image_index = 0;
   u16x2 uv_size = {};
   u16x2 uv_offset = {};
+  u16 transmission_factor = 0;
+  u16 ior = 0;
+  u16 thickness_factor = 0;
+  u16 attenuation_distance = 0;
+  u16x3 attenuation_color = {};
+  u16 water_detail_scale = 0;
+  u16x3 water_scatter_color = {};
+  u16 water_shore_fade = 0;
+  u16x2 water_flow = {};
+  u32 transmission_image_index = 0;
+  u32 thickness_image_index = 0;
 };
 
 struct MeshletInstanceVisibility {
@@ -174,6 +206,10 @@ struct MeshletInstanceVisibility {
   u32 early_visible_meshlet_instances = 0;
   // Same as above, but if requested (used for two pass occlusion tests)
   u32 late_visible_meshlet_instances = 0;
+  u32 total_blend_meshlet_instances = 0;
+  u32 total_refractor_meshlet_instances = 0;
+  u32 visible_blend_meshlet_instances = 0;
+  u32 visible_refractor_meshlet_instances = 0;
 };
 
 struct MeshletInstance {
@@ -188,12 +224,22 @@ struct SkinningTransform {
   f32x4 translation_scale = f32x4(0.0f, 0.0f, 0.0f, 1.0f);
 };
 
+OX_CONST u32 SKIN_GROUP_SIZE = 64;
+
 struct SkinJob {
   u32 mesh_instance_index = 0;
   u32 vertex_offset = 0;
   u32 bone_offset = 0;
   u32 vertex_count = 0;
   u32 bone_count = 0;
+  // every job's workgroups follow the previous job's in the one skinning dispatch
+  u32 first_group = 0;
+};
+
+struct SkinPush {
+  u32 job_count = 0;
+  // the dispatch wraps into rows past the per-dimension workgroup limit
+  u32 groups_x = 0;
 };
 
 enum class MeshInstanceFlag : u32 {
@@ -212,6 +258,8 @@ struct MeshInstance {
   // table. Meaningless unless `skinned_vertex_positions` is set
   u32 skinned_instance_index = 0;
   MeshInstanceFlag flags = MeshInstanceFlag::None;
+  // the entity's LayerComponent bits, matched against decal layer masks
+  u32 layer_mask = 1;
   // per-instance override of the mesh's bind-pose vertex data, written by the skinning pass, and
   // zero for a static instance so the mesh's own pointers and bounds are used
   OX_PTR(u16x4) skinned_vertex_positions = {};
@@ -223,26 +271,36 @@ OX_CONST f32 CAMERA_SCALE_UNIT = 0.01f;
 OX_CONST f32 INV_CAMERA_SCALE_UNIT = 1.0f / CAMERA_SCALE_UNIT;
 OX_CONST f32 PLANET_RADIUS_OFFSET = 0.001f;
 
+struct DensityProfileLayer {
+  f32 width = 0.0f;
+  f32 exp_term = 0.0f;
+  f32 exp_scale = 0.0f;
+  f32 linear_term = 0.0f;
+  f32 constant_term = 0.0f;
+};
+
 struct Atmosphere {
-  f32x3 rayleigh_scatter = f32x3(0.005802f, 0.013558f, 0.033100f);
-  f32 rayleigh_density = 8.0f;
+  f32x3 rayleigh_scatter = f32x3(0.006604931f, 0.012344918f, 0.039412623f);
+  f32 base_altitude_km = 6.0f;
 
   f32x3 mie_scatter = f32x3(0.003996f, 0.003996f, 0.003996f);
-  f32 mie_density = 1.2f;
   f32 mie_extinction = 0.004440f;
   f32 mie_asymmetry = 3.6f;
-  f32 mie_haze_amount = 0.7f;
-  f32 mie_haze_scale_height = 11.0f;
 
-  f32x3 ozone_absorption = f32x3(0.000650f, 0.001881f, 0.000085f);
-  f32 ozone_height = 25.0f;
-  f32 ozone_thickness = 15.0f;
+  f32x3 ozone_absorption = f32x3(0.00129072f, 0.00254036f, 0.0f);
 
   f32x3 terrain_albedo = f32x3(0.3f, 0.3f, 0.3f);
   f32 planet_radius = 6360.0f;
   f32 atmos_radius = 6460.0f;
   f32 aerial_perspective_start_km = 8.0f;
   f32 aerial_perspective_exposure = 1.0f;
+
+  DensityProfileLayer rayleigh_layer_0 = {23.1f, 2.0f, -0.325f, 0.0f, 0.166f};
+  DensityProfileLayer rayleigh_layer_1 = {100.0f, 0.0f, -0.085f, 0.0f, 0.021f};
+  DensityProfileLayer mie_layer_0 = {11.0f, 1.19f, -0.530f, 0.0f, 0.266f};
+  DensityProfileLayer mie_layer_1 = {74.7f, 0.730f, -0.090f, 0.0f, 0.0f};
+  DensityProfileLayer ozone_layer_0 = {52.9f, 0.00182376393f, 0.122f, 0.0f, 0.0f};
+  DensityProfileLayer ozone_layer_1 = {52.2f, 20.6245170027f, -0.06666666666f, 0.0f, 0.0f};
 
   i32x3 transmittance_lut_size = {};
   i32x3 sky_view_lut_size = {};
@@ -254,6 +312,74 @@ struct Sky {
   f32x4 solid_color = f32x4(0.0f, 0.0f, 0.0f, 1.0f);
   f32x3 ambient_color = f32x3(0.03f, 0.03f, 0.03f);
   u32 has_texture = 0;
+};
+
+// exponential in height, so a ray's optical depth through it has a closed form
+struct HeightFog {
+  f32x3 ambient_radiance = {};
+  // 0 when the scene has no fog
+  f32 density = 0.0f;
+  // the sun's illuminance after the atmosphere, times albedo and the scattering scale
+  f32x3 sun_radiance = {};
+  f32 height_falloff = 0.0f;
+  // toward the sun
+  f32x3 sun_direction = {};
+  f32 base_height = 0.0f;
+  f32 start_distance = 0.0f;
+  f32 max_opacity = 1.0f;
+  f32 anisotropy = 0.0f;
+  f32 sky_distance = 0.0f;
+  // view depth the froxels reach, 0 without volumetric fog. The analytic fog only starts past it
+  f32 volumetric_distance = 0.0f;
+  f32 volumetric_near = 0.0f;
+  // where in its froxel this frame samples, in [0, 1). Fog injection and the shadow page marking both read it
+  f32x3 volumetric_jitter = {};
+  u32x3 pad = {};
+};
+
+// --- Volumetric fog ---
+
+OX_CONST u32 FROXEL_TILE_SIZE = 8;
+OX_CONST u32 FROXEL_DEPTH_SLICES = 64;
+// one texel past the last slice holds each column's ambient at the far end, for the analytic fog beyond it
+OX_CONST u32 FROXEL_DEPTH_TEXELS = FROXEL_DEPTH_SLICES + 1;
+OX_CONST u32 MAX_FOG_VOLUMES = 64;
+// the volume noise repeats every this many cells, so its drift can wrap without a jump
+OX_CONST u32 FOG_NOISE_PERIOD = 256;
+
+struct FogVolume {
+  // world to the unit box [-0.5, 0.5]^3
+  mat4 world_to_volume = {};
+  f32x3 albedo = {};
+  f32 density = 0.0f;
+  f32x3 emissive = {};
+  // in box space, 0.5 fades over the whole half size
+  f32 edge_fade = 0.0f;
+  // where the wind has carried the noise, in noise cells and wrapped to FOG_NOISE_PERIOD
+  f32x3 noise_offset = {};
+  // noise cells per meter, 0 without noise
+  f32 noise_frequency = 0.0f;
+  f32 noise_strength = 0.0f;
+  u32x3 pad = {};
+};
+
+struct VolumetricFogParams {
+  // the height fog's albedo, which HeightFog folds into its radiances
+  f32x3 height_albedo = {};
+  // scales the probe or sky light the fog scatters
+  f32 ambient_intensity = 0.0f;
+  // the sun after the atmosphere, times the scattering scale, before any albedo
+  f32x3 sun_illuminance = {};
+  f32 local_light_scattering = 0.0f;
+  u32x3 grid_size = {};
+  f32 history_weight = 0.0f;
+  // the ambient without an atmosphere or probes, the scene's sky ambient or the renderer's base one
+  f32x3 sky_ambient = {};
+  u32 fog_volume_count = 0;
+  u32 is_history_valid = 0;
+  // the lighting passes dim the sky's light by the same amount as the sun sets
+  f32 horizon_darkening = 0.0f;
+  u32x2 pad = {};
 };
 
 struct Camera {
@@ -289,6 +415,7 @@ struct Camera {
   f32 acceptable_lod_error = 2.0f; // TODO: Make this configurable
   // negative when upscaling, so material textures keep display resolution detail
   f32 texture_mip_bias = 0.0f;
+  HeightFog fog = {};
 };
 
 struct CullCamera {
@@ -301,6 +428,7 @@ struct CullCamera {
   // only the main geometry pass sets this, culling and shadow users leave it zero
   f32x2 jitter = {};
   f32 texture_mip_bias = {};
+  u32 meshlet_instance_capacity = {};
 };
 
 // --- Lights ---
@@ -316,6 +444,14 @@ OX_CONST u32 MAX_SHADOW_SPOT_LIGHTS = 64;
 OX_CONST i32x3 LIGHT_GRID_RESOLUTION = i32x3(64, 32, 64);
 OX_CONST f32 LIGHT_GRID_CELL_SIZE = 8.0f;
 OX_CONST u32 LIGHT_GRID_CELL_COUNT = 64u * 32u * 64u;
+OX_CONST u32 LIGHT_GRID_LIGHT_WORDS = MAX_LIGHTS / 32;
+
+struct LightGridCell {
+  u32x4 shadow_mask = {};
+  // bit i is light index i, lo holds lights 0-127 and hi 128-255
+  u32x4 light_mask_lo = {};
+  u32x4 light_mask_hi = {};
+};
 
 struct DirectionalLight {
   f32x3 color = f32x3(0.02f, 0.02f, 0.02f);
@@ -334,9 +470,40 @@ struct Light {
   f32 inner_cone_angle = 0.0f; // spot only (radians)
   f32 outer_cone_angle = 0.0f; // spot only (radians)
   LightKind kind = LightKind::Point;
-  // -1 disables shadows
+  // -1 disables virtual shadow maps
   i32 shadow_map_index = -1;
-  u32 pad = 0;
+  f32 contact_shadow_strength = 0.0f;
+};
+
+// --- Decals ---
+
+OX_CONST u32 MAX_DECALS = 256;
+// one cull thread per pixel of a tile and one per decal, so a tile has as many pixels as there are decals
+OX_CONST u32 DECAL_TILE_SIZE = 16;
+OX_CONST u32 DECAL_TILE_WORDS = MAX_DECALS / 32;
+
+enum class DecalFlag : u32 {
+  None = 0,
+  AffectAlbedo = 1 << 0,
+  AffectNormal = 1 << 1,
+  AffectMetallicRoughness = 1 << 2,
+  AffectEmissive = 1 << 3,
+};
+OX_BITMASK(DecalFlag)
+
+struct Decal {
+  // world to the unit box [-0.5, 0.5]^3, which projects along its -z
+  mat4 world_to_decal = {};
+  f32x3 world_axis_z = {};
+  u32 material_index = 0;
+  f32 opacity = 1.0f;
+  f32 angle_fade_start_cos = 0.0f;
+  f32 angle_fade_end_cos = 0.0f;
+  // in box space, so 0.5 fades over the whole half depth
+  f32 depth_fade = 0.0f;
+  DecalFlag flags = DecalFlag::None;
+  u32 layer_mask = ~0u;
+  u32x2 pad = {};
 };
 
 // --- DDGI ---
@@ -413,6 +580,10 @@ enum class SceneFlags : u32 {
   HasParticleSorting = 1 << 14,
   HasLetterbox = 1 << 15,
   HasScreenFade = 1 << 16,
+  HasTemporalUpscaler = 1 << 17,
+  HasSSSR = 1 << 18,
+  HasColorGrading = 1 << 19,
+  HasLocalContactShadows = 1 << 20,
 };
 OX_BITMASK(SceneFlags)
 
@@ -431,6 +602,40 @@ struct VBGTAOSettings {
   f32 final_power = 2.2f;
 };
 
+struct FilmicSettings {
+  f32 max_brightness = 1.0f;
+  f32 contrast = 1.0f;
+  f32 linear_start = 0.22f;
+  f32 linear_length = 0.4f;
+  f32 black_tightness = 1.33f;
+  f32 pedestal = 0.0f;
+  f32 hue_preservation = 0.0f;
+};
+
+struct SSSRSettings {
+  u32x2 render_size = {};
+  f32 roughness_threshold = 0.2f;
+  f32 depth_thickness = 0.015f;
+  u32 max_traversal_intersections = 128;
+  u32 min_traversal_occupancy = 4;
+  u32 most_detailed_mip = 0;
+  u32 samples_per_quad = 1;
+  u32 is_temporal_variance_guided = 1;
+  f32 variance_threshold = 0.0f;
+  f32 temporal_stability = 0.7f;
+  u32 frame_index = 0;
+  u32 ddgi_volume_count = 0;
+  f32 ddgi_normal_bias = 0.0f;
+  f32 ddgi_view_bias = 0.0f;
+  f32 ddgi_intensity = 1.0f;
+  f32 horizon_darkening = 1.0f;
+  f32x3 sky_ambient_color = {};
+  f32x3 base_ambient_color = {};
+  f32x3 sun_direction = {};
+  u32 is_eye_adapted = 0;
+  f32 fixed_exposure = 1.0f;
+};
+
 struct PostProcessSettings {
   f32 exposure = 1.0f;
   f32 chromatic_aberration_amount = 0.5f;
@@ -443,6 +648,23 @@ struct PostProcessSettings {
   f32x3 letterbox_color = {};
   f32 fade_amount = 0.0f;
   f32x3 fade_color = {};
+  FilmicSettings filmic = {};
+};
+
+// a 32 grid bent smooth gradients by more than one 8-bit step between nodes
+OX_CONST u32 COLOR_GRADING_LUT_SIZE = 64;
+
+struct ColorGradingSettings {
+  f32 temperature = 6500.0f;
+  f32 tint = 0.0f;
+  f32 saturation = 1.0f;
+  f32 contrast = 1.0f;
+  f32x3 lift = {};
+  f32x3 gamma = {1.0f, 1.0f, 1.0f};
+  f32x3 gain = {1.0f, 1.0f, 1.0f};
+  f32 lut_contribution = 1.0f;
+  u32 user_lut_view_index = ~0u;
+  FilmicSettings filmic = {};
 };
 
 // same field order as the SDK's cbFSR3Upscaler so the port stays comparable against the reference
@@ -485,9 +707,19 @@ enum class TonemapType : u32 {
   ACES,
   AgX,
   GT7,
+  Filmic,
 };
 
 // --- Virtual shadow maps ---
+
+// evictable pages are sorted into this many age buckets, oldest handed out first
+OX_CONST u32 VSM_EVICTION_BUCKET_COUNT = 8;
+
+OX_CONST u32 VSM_MAX_DIRECTIONAL_CLIPMAP_COUNT = 10;
+
+OX_CONST u32 VSM_DIRTY_TILE_PAGES = 8;
+
+OX_CONST u32 VSM_DIRTY_TILES_PER_SIDE = 8;
 
 struct VSMAllocRequest {
   i32x3 page_table_address = {};
@@ -501,10 +733,14 @@ struct VSMPageAllocator {
   u32 free_page_count = 0;
   u32 alloc_cursor = 0;
   u32 request_capacity = 0;
-  u32 pad = 0;
+  u32 evictable_page_count = 0;
   OX_PTR(VSMAllocRequest) requests = {};
   OX_PTR(u32x2) dirty_physical_page_coords = {};
   OX_PTR(u32) free_page_list = {};
+  // backed pages nothing sees this frame, oldest first, taken once the free pages run out
+  OX_PTR(u32) evictable_page_list = {};
+  // page-local texel rect per dirty physical page, packed x0 | y0 << 8 | x1 << 16 | y1 << 24
+  OX_PTR(u32) dirty_physical_page_rects = {};
 };
 
 // point layer = light * 6 + face, spot layers follow all point layers
@@ -548,6 +784,35 @@ struct VSMContext {
   f32x3 directional_light_dir = {};
 };
 
+OX_CONST u32 CONTACT_SHADOW_MAX_STEPS = 64;
+
+struct ContactShadowTraceSettings {
+  f32x3 depth_unpack = {};
+  f32 length_ws = 0.0f;
+  f32 thickness = 0.0f;
+  u32 steps = 0;
+};
+
+struct ContactShadowSettings {
+  f32x4 light_clip = {};
+  ContactShadowTraceSettings trace = {};
+};
+
+struct PBRLighting {
+  VSMContext vsm = {};
+  f32x3 sun_direction = {};
+  f32 sun_intensity = 0.0f;
+  f32x3 base_ambient_color = {};
+  u32 light_count = 0;
+  f32x3 light_grid_origin = {};
+  u32 vsm_mip_bias_min = 0;
+  u32 frame_index = 0;
+  // seconds, wrapped hourly so f32 keeps sub-millisecond precision
+  f32 time = 0.0f;
+  ContactShadowTraceSettings contact_shadows = {};
+  f32 sun_contact_shadow_strength = 0.0f;
+};
+
 struct VirtualClipmap {
   mat4 projection_view_mat = {};
   i32x2 page_offset = {};
@@ -562,6 +827,12 @@ enum class CullFlag : u32 {
   LatePass = 1 << 3,
   // drops instances without `MeshInstanceFlag::CastShadows`, for the shadow map passes
   ShadowCastersOnly = 1 << 4,
+  RouteBlend = 1 << 5,
+  RouteRefractors = 1 << 6,
+  // the cull pass processes a transparent list instead of the opaque one
+  Transparent = 1 << 7,
+  // with `Transparent`, selects the refractor list, otherwise the blend list
+  RefractorList = 1 << 8,
 
   TestAll = (1 << 0) | (1 << 1) | (1 << 2),
 };
@@ -623,6 +894,29 @@ struct TerrainRegion {
   u32x2 patch_origin = {};
 };
 
+struct TerrainTrack {
+  u32 point_count = 0;
+  // metres along the track, either side of the nearest point, that the track's height is averaged over
+  f32 smoothing = 0.0f;
+  f32x2 world_size = {};
+  u32 stamp_count = 0;
+};
+
+// metres from the terrain's minimum corner, height in normalized heightmap units
+struct TerrainStamp {
+  f32x2 start = {};
+  f32x2 end = {};
+  f32 radius = 0.0f;
+  f32 height = 0.0f;
+};
+
+// metres from the terrain's minimum corner
+struct TerrainTrackPoint {
+  f32x2 position = {};
+  f32 half_width = 0.0f;
+  f32 shoulder = 0.0f;
+};
+
 enum class TerrainBrushMode : u32 {
   Raise = 0,
   Smooth,
@@ -669,6 +963,8 @@ struct TerrainData {
   f32 triplanar_begin = 0.5f;
   u32x4 layer_material_indices = u32x4(TERRAIN_INVALID_LAYER_MATERIAL);
   f32 brush_radius = 0.0f;
+  // the terrain entity's LayerComponent bits, matched against decal layer masks
+  u32 layer_mask = 1;
 };
 
 // --- 2D ---
@@ -682,6 +978,10 @@ struct SpriteGPUData {
   u32 material_id16_ypos16 = 0;
   u32 flags16_distance16 = 0;
   u32 transform_id = 0;
+  // half2 each: an animated sprite's frame rect in texture uv, applied before the material's own uv
+  // transform. 0x3c003c00 is (1.0, 1.0), the whole texture
+  u32 frame_uv_size16x2 = 0x3c003c00;
+  u32 frame_uv_offset16x2 = 0;
 };
 
 // --- Particles ---
@@ -837,6 +1137,33 @@ struct ParticleCounters {
   u32 alive_count_next = 0;
   u32 draw_count = 0;
   u32 pad = 0;
+};
+
+// --- RmlUi ---
+
+OX_CONST u32 RML_GRADIENT_MAX_STOPS = 16;
+
+enum class RmlGradientFunction : u32 {
+  Linear = 0,
+  Radial,
+  Conic,
+  RepeatingLinear,
+  RepeatingRadial,
+  RepeatingConic,
+};
+
+struct RmlGradient {
+  RmlGradientFunction function = RmlGradientFunction::Linear;
+  u32 stop_count = 0;
+  // linear: start point, radial and conic: center
+  f32x2 p = {};
+  // linear: start to end, radial: inverse radius, conic: unit vector at the start angle
+  f32x2 v = {};
+  f32x2 pad = {};
+  // premultiplied
+  f32x4 stop_colors[RML_GRADIENT_MAX_STOPS] = {};
+  // 0 at the start point, 1 at the end
+  f32 stop_positions[RML_GRADIENT_MAX_STOPS] = {};
 };
 
 OX_GPU_END

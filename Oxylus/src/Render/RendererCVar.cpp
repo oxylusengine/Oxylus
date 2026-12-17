@@ -3,6 +3,8 @@
 #include "Scene/SceneGPU.hpp"
 
 namespace ox {
+constexpr static auto CONTACT_SHADOW_STEPS = 32;
+constexpr static auto CONTACT_SHADOW_LENGTH = 0.35f;
 
 RendererCVar::RendererCVar() { init(); }
 
@@ -37,10 +39,16 @@ auto RendererCVar::init(this RendererCVar& self) -> void {
   );
 
   self.cvar_contact_shadows_enabled.init(self.system, "pp.contact_shadows", "enable contact shadows", 1);
-  self.cvar_contact_shadows_steps.init(self.system, "pp.contact_shadows_steps", "contact shadows steps", 8);
+  self.cvar_contact_shadows_steps.init(
+    self.system,
+    "pp.contact_shadows_steps",
+    "maximum traced pixels toward each contact-shadow light",
+    CONTACT_SHADOW_STEPS
+  );
   self.cvar_contact_shadows_thickness
-    .init(self.system, "pp.contact_shadows_thickness", "contact shadows thickness", 0.1f);
-  self.cvar_contact_shadows_length.init(self.system, "pp.contact_shadows_length", "contact shadows length", 0.01f);
+    .init(self.system, "pp.contact_shadows_thickness", "caster depth thickness in world units", 0.1f);
+  self.cvar_contact_shadows_length
+    .init(self.system, "pp.contact_shadows_length", "maximum contact ray length in world units", CONTACT_SHADOW_LENGTH);
 
   self.cvar_vbgtao_enable.init(self.system, "pp.vbgtao", "use vbgtao", 1);
   self.cvar_vbgtao_quality_level
@@ -61,12 +69,38 @@ auto RendererCVar::init(this RendererCVar& self) -> void {
     "refits a skinned acceleration structure takes before its tree is rebuilt, subject to the budget",
     8
   );
+  self.cvar_rt_static_build_budget.init(
+    self.system,
+    "rr.rt_static_build_budget",
+    "triangles a frame may spend building static mesh acceleration structures, 0 for no cap. One build always runs",
+    100000
+  );
 
   self.cvar_rtao_enable
     .init(self.system, "pp.rtao", "trace ambient occlusion against the scene TLAS instead of screen space", 0);
   self.cvar_rtao_ray_count.init(self.system, "pp.rtao_ray_count", "rays traced per pixel", 2);
   self.cvar_rtao_radius.init(self.system, "pp.rtao_radius", "rtao world space ray length", 1.0f);
   self.cvar_rtao_power.init(self.system, "pp.rtao_power", "rtao final power", 1.0f);
+
+  self.cvar_sssr_enable.init(self.system, "rr.sssr", "enable stochastic screen space reflections", 0);
+  self.cvar_sssr_roughness_threshold
+    .init(self.system, "sssr.roughness_threshold", "GGX alpha above which pixels get no reflection ray", 0.2f);
+  self.cvar_sssr_depth_thickness
+    .init(self.system, "sssr.depth_thickness", "depth thickness used to validate hits", 0.015f);
+  self.cvar_sssr_max_traversal_intersections
+    .init(self.system, "sssr.max_traversal_intersections", "hierarchical traversal iteration cap", 128);
+  self.cvar_sssr_min_traversal_occupancy
+    .init(self.system, "sssr.min_traversal_occupancy", "wave occupancy below which rough rays stop traversing", 4);
+  self.cvar_sssr_most_detailed_mip
+    .init(self.system, "sssr.most_detailed_mip", "most detailed depth hierarchy mip the traversal starts from", 0);
+  self.cvar_sssr_samples_per_quad
+    .init(self.system, "sssr.samples_per_quad", "rays traced per 2x2 quad, one of 1, 2 or 4", 1);
+  self.cvar_sssr_temporal_variance_guided
+    .init(self.system, "sssr.temporal_variance_guided", "trace extra rays where last frame's variance is high", 1);
+  self.cvar_sssr_variance_threshold
+    .init(self.system, "sssr.variance_threshold", "variance above which a pixel gets an extra ray", 0.0f);
+  self.cvar_sssr_temporal_stability
+    .init(self.system, "sssr.temporal_stability", "how strongly the temporal pass favours history", 0.7f);
 
   self.cvar_ddgi_enable.init(self.system, "rr.ddgi", "enable dynamic diffuse global illumination probe volumes", 1);
   self.cvar_ddgi_rays_per_probe
@@ -190,6 +224,7 @@ auto RendererCVar::to_json(this const RendererCVar& self, JsonWriter& writer) ->
   writer["raytracing"].begin_obj();
   writer["skinned_rebuild_budget"] = self.cvar_rt_skinned_rebuild_budget.get();
   writer["skinned_max_refits"] = self.cvar_rt_skinned_max_refits.get();
+  writer["static_build_budget"] = self.cvar_rt_static_build_budget.get();
   writer.end_obj();
 
   writer["rtao"].begin_obj();
@@ -197,6 +232,19 @@ auto RendererCVar::to_json(this const RendererCVar& self, JsonWriter& writer) ->
   writer["ray_count"] = self.cvar_rtao_ray_count.get();
   writer["radius"] = self.cvar_rtao_radius.get();
   writer["power"] = self.cvar_rtao_power.get();
+  writer.end_obj();
+
+  writer["sssr"].begin_obj();
+  writer["enabled"] = self.cvar_sssr_enable.as_bool();
+  writer["roughness_threshold"] = self.cvar_sssr_roughness_threshold.get();
+  writer["depth_thickness"] = self.cvar_sssr_depth_thickness.get();
+  writer["max_traversal_intersections"] = self.cvar_sssr_max_traversal_intersections.get();
+  writer["min_traversal_occupancy"] = self.cvar_sssr_min_traversal_occupancy.get();
+  writer["most_detailed_mip"] = self.cvar_sssr_most_detailed_mip.get();
+  writer["samples_per_quad"] = self.cvar_sssr_samples_per_quad.get();
+  writer["temporal_variance_guided"] = self.cvar_sssr_temporal_variance_guided.as_bool();
+  writer["variance_threshold"] = self.cvar_sssr_variance_threshold.get();
+  writer["temporal_stability"] = self.cvar_sssr_temporal_stability.get();
   writer.end_obj();
 
   writer["ddgi"].begin_obj();
@@ -245,6 +293,7 @@ auto RendererCVar::to_json(this const RendererCVar& self, JsonWriter& writer) ->
   writer.end_obj();
 
   writer["contact_shadows"].begin_obj();
+  writer["version"] = 2;
   writer["enabled"] = self.cvar_contact_shadows_enabled.as_bool();
   writer["steps"] = self.cvar_contact_shadows_steps.get();
   writer["thickness"] = self.cvar_contact_shadows_thickness.get();
@@ -288,6 +337,10 @@ auto RendererCVar::from_json(this const RendererCVar& self, simdjson::ondemand::
     if (auto max_refits = raytracing_obj["skinned_max_refits"]; !max_refits.error()) {
       self.cvar_rt_skinned_max_refits.set(static_cast<i32>(max_refits.get_int64()));
     }
+
+    if (auto budget = raytracing_obj["static_build_budget"]; !budget.error()) {
+      self.cvar_rt_static_build_budget.set(static_cast<i32>(budget.get_int64()));
+    }
   }
 
   auto rtao_obj = json["rtao"];
@@ -296,6 +349,22 @@ auto RendererCVar::from_json(this const RendererCVar& self, simdjson::ondemand::
     self.cvar_rtao_ray_count.set(static_cast<i32>(rtao_obj["ray_count"].get_int64()));
     self.cvar_rtao_radius.set(static_cast<f32>(rtao_obj["radius"].get_double()));
     self.cvar_rtao_power.set(static_cast<f32>(rtao_obj["power"].get_double()));
+  }
+
+  auto sssr_obj = json["sssr"];
+  if (!sssr_obj.error()) {
+    self.cvar_sssr_enable.set(sssr_obj["enabled"].get_bool());
+    self.cvar_sssr_roughness_threshold.set(static_cast<f32>(sssr_obj["roughness_threshold"].get_double()));
+    self.cvar_sssr_depth_thickness.set(static_cast<f32>(sssr_obj["depth_thickness"].get_double()));
+    self.cvar_sssr_max_traversal_intersections.set(
+      static_cast<i32>(sssr_obj["max_traversal_intersections"].get_int64())
+    );
+    self.cvar_sssr_min_traversal_occupancy.set(static_cast<i32>(sssr_obj["min_traversal_occupancy"].get_int64()));
+    self.cvar_sssr_most_detailed_mip.set(static_cast<i32>(sssr_obj["most_detailed_mip"].get_int64()));
+    self.cvar_sssr_samples_per_quad.set(static_cast<i32>(sssr_obj["samples_per_quad"].get_int64()));
+    self.cvar_sssr_temporal_variance_guided.set(sssr_obj["temporal_variance_guided"].get_bool());
+    self.cvar_sssr_variance_threshold.set(static_cast<f32>(sssr_obj["variance_threshold"].get_double()));
+    self.cvar_sssr_temporal_stability.set(static_cast<f32>(sssr_obj["temporal_stability"].get_double()));
   }
 
   auto ddgi_obj = json["ddgi"];
@@ -356,9 +425,15 @@ auto RendererCVar::from_json(this const RendererCVar& self, simdjson::ondemand::
   auto cs_obj = json["contact_shadows"];
   if (!cs_obj.error()) {
     self.cvar_contact_shadows_enabled.set(cs_obj["enabled"].get_bool());
-    self.cvar_contact_shadows_steps.set(static_cast<i32>(cs_obj["steps"].get_int64()));
-    self.cvar_contact_shadows_thickness.set(static_cast<f32>(cs_obj["thickness"].get_double()));
-    self.cvar_contact_shadows_length.set(static_cast<f32>(cs_obj["length"].get_double()));
+    const auto steps = static_cast<i32>(cs_obj["steps"].get_int64());
+    const auto thickness = static_cast<f32>(cs_obj["thickness"].get_double());
+    const auto length = static_cast<f32>(cs_obj["length"].get_double());
+    // scenes saved all three settings even when the artist had never touched them
+    const auto old_defaults = cs_obj["version"].error() == simdjson::NO_SUCH_FIELD && steps == 8 && thickness == 0.1f &&
+                              length == 0.01f;
+    self.cvar_contact_shadows_steps.set(old_defaults ? CONTACT_SHADOW_STEPS : steps);
+    self.cvar_contact_shadows_thickness.set(thickness);
+    self.cvar_contact_shadows_length.set(old_defaults ? CONTACT_SHADOW_LENGTH : length);
   }
 }
 } // namespace ox

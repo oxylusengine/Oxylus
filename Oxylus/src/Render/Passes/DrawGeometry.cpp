@@ -1,286 +1,273 @@
-#include <vuk/runtime/CommandBuffer.hpp>
+#include <vir/RenderGraph.hpp>
+#include <vir/Types.hpp>
 
 #include "Core/Enum.hpp"
 #include "Memory/Stack.hpp"
+#include "Render/RenderContext.hpp"
 #include "Render/RendererInstance.hpp"
+#include "Render/Utils/Samplers.hpp"
 
 namespace ox {
-auto RendererInstance::draw_for_visbuffer_ms(this RendererInstance& self, MainGeometryContext& context) -> void {
+static constexpr auto VISBUFFER_RASTERIZATION = vir::RasterizationState{.cull_mode = VK_CULL_MODE_NONE};
+static constexpr auto VISBUFFER_DEPTH = vir::DepthState{
+  .is_test_enabled = true,
+  .is_write_enabled = true,
+  .compare_op = VK_COMPARE_OP_GREATER_OR_EQUAL,
+};
+
+auto RendererInstance::draw_for_visbuffer_ms(
+  this RendererInstance& self, vir::Module& module, FrameRecording& recording, MainGeometryContext& context
+) -> void {
   ZoneScoped;
+  auto& prepared = recording.prepared;
+  auto& values = recording.values;
   memory::ScopedStack stack;
 
-  auto encode_pass = vuk::make_pass(
-    stack.format("vis encode ms {}", context.cull_flags & GPU::CullFlag::LatePass ? "late" : "early"),
-    [&descriptor_set = *context.bindless_set,
-     draw_overdraw = context.draw_overdraw,
-     cull_flags = context.cull_flags,
-     cull_camera = context.cull_camera](
-      vuk::CommandBuffer& cmd_list,
-      VUK_BA(vuk::eIndirectRead) mesh_tasks_indirect,
-      VUK_IA(vuk::eMeshSampled) hiz,
-      VUK_BA(vuk::eMeshRead) meshes,
-      VUK_BA(vuk::eMeshRead) mesh_instances,
-      VUK_BA(vuk::eMeshRead) meshlet_instances,
-      VUK_BA(vuk::eMeshRead) transforms,
-      VUK_BA(vuk::eMeshRead) visibility,
-      VUK_BA(vuk::eMemoryRW) meshlet_instance_visibility_mask,
-      VUK_BA(vuk::eFragmentRead) materials,
-      VUK_IA(vuk::eColorRW) visbuffer,
-      VUK_IA(vuk::eDepthStencilRW) depth,
-      VUK_IA(vuk::eFragmentRW) overdraw
-    ) {
-      cmd_list //
-        .bind_graphics_pipeline("visbuffer_encode_ms")
-        .set_rasterization({.cullMode = vuk::CullModeFlagBits::eBack})
-        .set_depth_stencil(
-          {.depthTestEnable = true, .depthWriteEnable = true, .depthCompareOp = vuk::CompareOp::eGreaterOrEqual}
-        )
-        .set_color_blend(visbuffer, vuk::BlendPreset::eOff)
-        .set_dynamic_state(vuk::DynamicStateFlagBits::eViewport | vuk::DynamicStateFlagBits::eScissor)
-        .set_viewport(0, vuk::Rect2D::framebuffer())
-        .set_scissor(0, vuk::Rect2D::framebuffer())
-        .bind_image(0, 0, hiz)
-        .bind_buffer(0, 1, meshes)
-        .bind_buffer(0, 2, mesh_instances)
-        .bind_buffer(0, 3, meshlet_instances)
-        .bind_buffer(0, 4, transforms)
-        .bind_buffer(0, 5, visibility)
-        .bind_buffer(0, 6, meshlet_instance_visibility_mask)
-        .bind_buffer(0, 7, materials)
-        .bind_image(0, 8, overdraw)
-        .specialize_constants(0, std::to_underlying(cull_flags))
-        .specialize_constants(1, draw_overdraw)
-        .bind_persistent(1, descriptor_set)
-        .push_constants(vuk::ShaderStageFlagBits::eTaskEXT | vuk::ShaderStageFlagBits::eMeshEXT, 0, cull_camera)
-        .draw_mesh_tasks_indirect(mesh_tasks_indirect);
+  if (prepared.cull.camera == vir::ValueID::Invalid) {
+    prepared.cull.camera = module.declare_bytes_var("cull camera", sizeof(GPU::CullCamera));
+  }
 
-      return std::make_tuple(
-        mesh_tasks_indirect,
-        hiz,
-        meshes,
-        mesh_instances,
-        meshlet_instances,
-        transforms,
-        visibility,
-        meshlet_instance_visibility_mask,
-        materials,
-        visbuffer,
-        depth,
-        overdraw
-      );
-    }
+  auto& render_context = *self.renderer.render_context;
+  const auto is_late = static_cast<bool>(context.cull_flags & GPU::CullFlag::LatePass);
+  const auto is_refractor = static_cast<bool>(context.cull_flags & GPU::CullFlag::RefractorList);
+  const auto is_blend = !is_refractor && static_cast<bool>(context.cull_flags & GPU::CullFlag::Transparent);
+  const auto name = stack.format(
+    "vis encode ms {}",
+    is_refractor ? "refractor" : (is_blend ? "blend" : (is_late ? "late" : "early"))
   );
+  static constexpr auto scene_access = vir::Access::TaskRead | vir::Access::MeshRead;
 
   std::tie(
-    context.draw_geometry_cmd_buffer,
+    std::ignore,
     context.hiz_attachment,
-    self.prepared_frame.meshes_buffer,
-    self.prepared_frame.mesh_instances_buffer,
-    self.prepared_frame.meshlet_instances_buffer,
-    self.prepared_frame.transforms_world_buffer,
+    values.meshes,
+    values.mesh_instances,
+    values.meshlet_instances,
+    values.transforms_world,
     context.visibility_buffer,
-    self.prepared_frame.meshlet_instance_visibility_mask_buffer,
-    self.prepared_frame.materials_buffer,
+    values.meshlet_instance_visibility_mask,
+    values.materials,
     context.visbuffer_attachment,
     context.depth_attachment,
     context.overdraw_attachment
-  ) =
-    encode_pass(
-      std::move(context.draw_geometry_cmd_buffer),
-      std::move(context.hiz_attachment),
-      std::move(self.prepared_frame.meshes_buffer),
-      std::move(self.prepared_frame.mesh_instances_buffer),
-      std::move(self.prepared_frame.meshlet_instances_buffer),
-      std::move(self.prepared_frame.transforms_world_buffer),
-      std::move(context.visibility_buffer),
-      std::move(self.prepared_frame.meshlet_instance_visibility_mask_buffer),
-      std::move(self.prepared_frame.materials_buffer),
-      std::move(context.visbuffer_attachment),
-      std::move(context.depth_attachment),
-      std::move(context.overdraw_attachment)
-    );
+  ) = std::tuple_cat( //
+    module
+      .begin_rendering(
+        {{context.draw_geometry_cmd_buffer, vir::Access::IndirectRead},
+         {context.hiz_attachment, vir::Access::TaskSampled},
+         {values.meshes, scene_access},
+         {values.mesh_instances, scene_access},
+         {values.meshlet_instances, scene_access},
+         {values.transforms_world, scene_access},
+         {context.visibility_buffer, vir::Access::TaskRead},
+         {values.meshlet_instance_visibility_mask, vir::Access::TaskRW},
+         {values.materials, scene_access | vir::Access::FragmentRead},
+         {context.visbuffer_attachment, vir::Access::ColorRW},
+         {context.depth_attachment, vir::Access::DepthStencilRW},
+         {context.overdraw_attachment, vir::Access::FragmentRW}}
+      )
+      .with_name(name)
+      .bind_graphics_pipeline(render_context.pipeline("visbuffer_encode_ms"))
+      .set_rasterization(VISBUFFER_RASTERIZATION)
+      .set_depth(VISBUFFER_DEPTH)
+      .set_viewport(0, vir::Rect2D::framebuffer())
+      .set_scissor(0, vir::Rect2D::framebuffer())
+      .bind_image(0, 0, context.hiz_attachment)
+      .bind_buffer(0, 1, values.meshes)
+      .bind_buffer(0, 2, values.mesh_instances)
+      .bind_buffer(0, 3, values.meshlet_instances)
+      .bind_buffer(0, 4, values.transforms_world)
+      .bind_buffer(0, 5, context.visibility_buffer)
+      .bind_buffer(0, 6, values.meshlet_instance_visibility_mask)
+      .bind_buffer(0, 7, values.materials)
+      .bind_image(0, 8, context.overdraw_attachment)
+      .bind_sampler(0, 9, render_context.cached_sampler_handle(MinReductionSamplerClamped))
+      .specialize_constant(0, std::to_underlying(context.cull_flags))
+      .specialize_constant(1, context.draw_overdraw)
+      .push_constants_from(prepared.cull.camera)
+      .draw_mesh_tasks_indirect(context.draw_geometry_cmd_buffer, 1)
+      .end_rendering()
+  );
 }
 
-auto RendererInstance::draw_for_visbuffer(this RendererInstance& self, MainGeometryContext& context) -> void {
+auto RendererInstance::draw_for_visbuffer(
+  this RendererInstance& self, vir::Module& module, FrameRecording& recording, MainGeometryContext& context
+) -> void {
   ZoneScoped;
+  auto& prepared = recording.prepared;
+  auto& values = recording.values;
 
-  if (self.prepared_frame.use_mesh_shaders) {
-    self.draw_for_visbuffer_ms(context);
+  if (recording.shape.use_mesh_shaders) {
+    self.draw_for_visbuffer_ms(module, recording, context);
     return;
   }
 
-  auto encode_pass = vuk::make_pass(
-    "vis encode",
-    [&descriptor_set = *context.bindless_set, draw_overdraw = context.draw_overdraw](
-      vuk::CommandBuffer& cmd_list,
-      VUK_BA(vuk::eIndirectRead) triangle_indirect,
-      VUK_BA(vuk::eIndexRead) index_buffer,
-      VUK_BA(vuk::eVertexRead) camera,
-      VUK_BA(vuk::eVertexRead) meshes,
-      VUK_BA(vuk::eVertexRead) mesh_instances,
-      VUK_BA(vuk::eVertexRead) meshlet_instances,
-      VUK_BA(vuk::eVertexRead) transforms,
-      VUK_BA(vuk::eFragmentRead) materials,
-      VUK_IA(vuk::eColorRW) visbuffer,
-      VUK_IA(vuk::eDepthStencilRW) depth,
-      VUK_IA(vuk::eFragmentRW) overdraw
-    ) {
-      cmd_list //
-        .bind_graphics_pipeline("visbuffer_encode")
-        .set_rasterization({.cullMode = vuk::CullModeFlagBits::eBack})
-        .set_depth_stencil(
-          {.depthTestEnable = true, .depthWriteEnable = true, .depthCompareOp = vuk::CompareOp::eGreaterOrEqual}
-        )
-        .set_color_blend(visbuffer, vuk::BlendPreset::eOff)
-        .set_dynamic_state(vuk::DynamicStateFlagBits::eViewport | vuk::DynamicStateFlagBits::eScissor)
-        .set_viewport(0, vuk::Rect2D::framebuffer())
-        .set_scissor(0, vuk::Rect2D::framebuffer())
-        .bind_buffer(0, 0, camera)
-        .bind_buffer(0, 1, meshes)
-        .bind_buffer(0, 2, mesh_instances)
-        .bind_buffer(0, 3, meshlet_instances)
-        .bind_buffer(0, 4, transforms)
-        .bind_buffer(0, 5, materials)
-        .bind_image(0, 6, overdraw)
-        .specialize_constants(0, draw_overdraw)
-        .bind_index_buffer(index_buffer, vuk::IndexType::eUint32)
-        .bind_persistent(1, descriptor_set)
-        .draw_indexed_indirect(1, triangle_indirect);
-
-      return std::make_tuple(
-        index_buffer, //
-        camera,
-        meshes,
-        mesh_instances,
-        meshlet_instances,
-        transforms,
-        materials,
-        visbuffer,
-        depth,
-        overdraw
-      );
-    }
-  );
-
+  auto& render_context = *self.renderer.render_context;
+  const auto is_refractor = static_cast<bool>(context.cull_flags & GPU::CullFlag::RefractorList);
+  const auto is_blend = !is_refractor && static_cast<bool>(context.cull_flags & GPU::CullFlag::Transparent);
   std::tie(
-    self.prepared_frame.reordered_indices_buffer,
-    self.prepared_frame.camera_buffer,
-    self.prepared_frame.meshes_buffer,
-    self.prepared_frame.mesh_instances_buffer,
-    self.prepared_frame.meshlet_instances_buffer,
-    self.prepared_frame.transforms_world_buffer,
-    self.prepared_frame.materials_buffer,
+    std::ignore,
+    values.reordered_indices,
+    values.camera,
+    values.meshes,
+    values.mesh_instances,
+    values.meshlet_instances,
+    values.transforms_world,
+    values.materials,
     context.visbuffer_attachment,
     context.depth_attachment,
     context.overdraw_attachment
-  ) =
-    encode_pass(
-      std::move(context.draw_geometry_cmd_buffer),
-      std::move(self.prepared_frame.reordered_indices_buffer),
-      std::move(self.prepared_frame.camera_buffer),
-      std::move(self.prepared_frame.meshes_buffer),
-      std::move(self.prepared_frame.mesh_instances_buffer),
-      std::move(self.prepared_frame.meshlet_instances_buffer),
-      std::move(self.prepared_frame.transforms_world_buffer),
-      std::move(self.prepared_frame.materials_buffer),
-      std::move(context.visbuffer_attachment),
-      std::move(context.depth_attachment),
-      std::move(context.overdraw_attachment)
-    );
+  ) = std::tuple_cat( //
+    module
+      .begin_rendering(
+        {{context.draw_geometry_cmd_buffer, vir::Access::IndirectRead},
+         {values.reordered_indices, vir::Access::IndexRead},
+         {values.camera, vir::Access::VertexUniformRead | vir::Access::FragmentUniformRead},
+         {values.meshes, vir::Access::VertexRead},
+         {values.mesh_instances, vir::Access::VertexRead},
+         {values.meshlet_instances, vir::Access::VertexRead},
+         {values.transforms_world, vir::Access::VertexRead},
+         {values.materials, vir::Access::FragmentRead},
+         {context.visbuffer_attachment, vir::Access::ColorRW},
+         {context.depth_attachment, vir::Access::DepthStencilRW},
+         {context.overdraw_attachment, vir::Access::FragmentRW}}
+      )
+      .with_name(is_refractor ? "vis encode refractor" : (is_blend ? "vis encode blend" : "vis encode"))
+      .bind_graphics_pipeline(render_context.pipeline("visbuffer_encode"))
+      .set_rasterization(VISBUFFER_RASTERIZATION)
+      .set_depth(VISBUFFER_DEPTH)
+      .set_viewport(0, vir::Rect2D::framebuffer())
+      .set_scissor(0, vir::Rect2D::framebuffer())
+      .bind_buffer(0, 0, values.camera)
+      .bind_buffer(0, 1, values.meshes)
+      .bind_buffer(0, 2, values.mesh_instances)
+      .bind_buffer(0, 3, values.meshlet_instances)
+      .bind_buffer(0, 4, values.transforms_world)
+      .bind_buffer(0, 5, values.materials)
+      .bind_image(0, 6, context.overdraw_attachment)
+      .specialize_constant(0, context.draw_overdraw)
+      .bind_index_buffer(values.reordered_indices, VK_INDEX_TYPE_UINT32)
+      .draw_indexed_indirect(context.draw_geometry_cmd_buffer, 1)
+      .end_rendering()
+  );
 }
 
-auto RendererInstance::decode_visbuffer(this RendererInstance& self, MainGeometryContext& context) -> void {
+auto RendererInstance::draw_transparent_visbuffer(
+  this RendererInstance& self,
+  vir::Module& module,
+  FrameRecording& recording,
+  CullGeometryContext& cull_context,
+  MainGeometryContext& main_context,
+  bool is_refractor_list
+) -> std::pair<vir::ValueID, vir::ValueID> {
   ZoneScoped;
+  auto& values = recording.values;
+  auto& render_context = *self.renderer.render_context;
+  const auto render_extent = vir::Extent3D{recording.shape.render_size.x, recording.shape.render_size.y, 1};
 
-  auto vis_decode_pass = vuk::make_pass(
-    "vis decode",
-    [&descriptor_set = *context.bindless_set](
-      vuk::CommandBuffer& cmd_list,
-      VUK_BA(vuk::eFragmentRead) camera,
-      VUK_BA(vuk::eFragmentRead) meshlet_instances,
-      VUK_BA(vuk::eFragmentRead) mesh_instances,
-      VUK_BA(vuk::eFragmentRead) meshes,
-      VUK_BA(vuk::eFragmentRead) transforms,
-      VUK_BA(vuk::eFragmentRead) transforms_previous,
-      VUK_BA(vuk::eFragmentRead) materials,
-      VUK_IA(vuk::eFragmentSampled) visbuffer,
-      VUK_IA(vuk::eColorRW) albedo,
-      VUK_IA(vuk::eColorRW) normal,
-      VUK_IA(vuk::eColorRW) emissive,
-      VUK_IA(vuk::eColorRW) metallic_roughness_occlusion,
-      VUK_IA(vuk::eColorRW) velocity
-    ) {
-      cmd_list //
-        .bind_graphics_pipeline("visbuffer_decode")
-        .set_rasterization({.cullMode = vuk::CullModeFlagBits::eNone})
-        .set_depth_stencil({})
-        .set_color_blend(albedo, vuk::BlendPreset::eOff)
-        .set_color_blend(normal, vuk::BlendPreset::eOff)
-        .set_color_blend(emissive, vuk::BlendPreset::eOff)
-        .set_color_blend(metallic_roughness_occlusion, vuk::BlendPreset::eOff)
-        .set_color_blend(velocity, vuk::BlendPreset::eOff)
-        .set_dynamic_state(vuk::DynamicStateFlagBits::eViewport | vuk::DynamicStateFlagBits::eScissor)
-        .set_viewport(0, vuk::Rect2D::framebuffer())
-        .set_scissor(0, vuk::Rect2D::framebuffer())
-        .bind_persistent(1, descriptor_set)
-        .bind_buffer(0, 0, camera)
-        .bind_buffer(0, 1, meshlet_instances)
-        .bind_buffer(0, 2, mesh_instances)
-        .bind_buffer(0, 3, meshes)
-        .bind_buffer(0, 4, transforms)
-        .bind_buffer(0, 5, transforms_previous)
-        .bind_buffer(0, 6, materials)
-        .bind_image(0, 7, visbuffer)
-        .draw(3, 1, 0, 1);
+  cull_context.hiz_attachment = main_context.hiz_attachment;
+  cull_context.visibility_buffer = main_context.visibility_buffer;
+  const auto draw_cmd_buffer = cull_transparent(module, render_context, recording, cull_context, is_refractor_list);
 
-      return std::make_tuple(
-        camera,
-        meshlet_instances,
-        mesh_instances,
-        meshes,
-        transforms,
-        transforms_previous,
-        materials,
-        visbuffer,
-        albedo,
-        normal,
-        emissive,
-        metallic_roughness_occlusion,
-        velocity
-      );
-    }
+  auto depth = module.transient_image(
+    {.extent = render_extent,
+     .format = vir::Format::D32Sfloat,
+     .name = is_refractor_list ? "refractor depth" : "blend depth"}
   );
+  depth = module.copy_image(main_context.depth_attachment, depth);
+  auto visbuffer = module.transient_image(
+    {.extent = render_extent,
+     .format = vir::Format::R32Uint,
+     .name = is_refractor_list ? "refractor visbuffer" : "blend visbuffer"}
+  );
+  visbuffer = module.clear(visbuffer, vir::ClearValue::rgba_u32(~0_u32, ~0_u32, ~0_u32, ~0_u32));
 
+  auto refractor_context = MainGeometryContext{
+    .draw_overdraw = false,
+    .cull_flags = GPU::CullFlag::Transparent | GPU::CullFlag::TestFrustum |
+                  (is_refractor_list ? GPU::CullFlag::RefractorList : GPU::CullFlag::None),
+    .depth_attachment = depth,
+    .hiz_attachment = cull_context.hiz_attachment,
+    .visbuffer_attachment = visbuffer,
+    .overdraw_attachment = main_context.overdraw_attachment,
+    .draw_geometry_cmd_buffer = draw_cmd_buffer,
+    .visibility_buffer = cull_context.visibility_buffer,
+  };
+
+  // the encoders read their meshlets from the opaque list's slot
+  std::swap(values.meshlet_instances, cull_context.transparent_meshlet_instances);
+  self.draw_for_visbuffer(module, recording, refractor_context);
+  std::swap(values.meshlet_instances, cull_context.transparent_meshlet_instances);
+  values.transparent_meshlet_instances = cull_context.transparent_meshlet_instances;
+
+  main_context.hiz_attachment = refractor_context.hiz_attachment;
+  main_context.overdraw_attachment = refractor_context.overdraw_attachment;
+  main_context.visibility_buffer = refractor_context.visibility_buffer;
+  cull_context.hiz_attachment = refractor_context.hiz_attachment;
+  cull_context.visibility_buffer = refractor_context.visibility_buffer;
+
+  return {refractor_context.visbuffer_attachment, refractor_context.depth_attachment};
+}
+
+auto RendererInstance::decode_visbuffer(
+  this RendererInstance& self, vir::Module& module, FrameRecording& recording, MainGeometryContext& context
+) -> void {
+  ZoneScoped;
+  auto& values = recording.values;
+
+  auto& render_context = *self.renderer.render_context;
   std::tie(
-    self.prepared_frame.camera_buffer,
-    self.prepared_frame.meshlet_instances_buffer,
-    self.prepared_frame.mesh_instances_buffer,
-    self.prepared_frame.meshes_buffer,
-    self.prepared_frame.transforms_world_buffer,
-    self.prepared_frame.transforms_previous_buffer,
-    self.prepared_frame.materials_buffer,
+    values.camera,
+    values.meshlet_instances,
+    values.mesh_instances,
+    values.meshes,
+    values.transforms_world,
+    values.transforms_previous,
+    values.materials,
+    values.decals,
+    values.decal_tiles,
     context.visbuffer_attachment,
     context.albedo_attachment,
     context.normal_attachment,
     context.emissive_attachment,
     context.metallic_roughness_occlusion_attachment,
     context.velocity_attachment
-  ) =
-    vis_decode_pass(
-      std::move(self.prepared_frame.camera_buffer),
-      std::move(self.prepared_frame.meshlet_instances_buffer),
-      std::move(self.prepared_frame.mesh_instances_buffer),
-      std::move(self.prepared_frame.meshes_buffer),
-      std::move(self.prepared_frame.transforms_world_buffer),
-      std::move(self.prepared_frame.transforms_previous_buffer),
-      std::move(self.prepared_frame.materials_buffer),
-      std::move(context.visbuffer_attachment),
-      std::move(context.albedo_attachment),
-      std::move(context.normal_attachment),
-      std::move(context.emissive_attachment),
-      std::move(context.metallic_roughness_occlusion_attachment),
-      std::move(context.velocity_attachment)
-    );
+  ) = std::tuple_cat( //
+    module
+      .begin_rendering(
+        {{values.camera, vir::Access::FragmentUniformRead},
+         {values.meshlet_instances, vir::Access::FragmentRead},
+         {values.mesh_instances, vir::Access::FragmentRead},
+         {values.meshes, vir::Access::FragmentRead},
+         {values.transforms_world, vir::Access::FragmentRead},
+         {values.transforms_previous, vir::Access::FragmentRead},
+         {values.materials, vir::Access::FragmentRead},
+         {values.decals, vir::Access::FragmentRead},
+         {values.decal_tiles, vir::Access::FragmentRead},
+         {context.visbuffer_attachment, vir::Access::FragmentSampled},
+         {context.albedo_attachment, vir::Access::ColorRW},
+         {context.normal_attachment, vir::Access::ColorRW},
+         {context.emissive_attachment, vir::Access::ColorRW},
+         {context.metallic_roughness_occlusion_attachment, vir::Access::ColorRW},
+         {context.velocity_attachment, vir::Access::ColorRW}}
+      )
+      .with_name("vis decode")
+      .bind_graphics_pipeline(render_context.pipeline("visbuffer_decode"))
+      .set_viewport(0, vir::Rect2D::framebuffer())
+      .set_scissor(0, vir::Rect2D::framebuffer())
+      .bind_buffer(0, 0, values.camera)
+      .bind_buffer(0, 1, values.meshlet_instances)
+      .bind_buffer(0, 2, values.mesh_instances)
+      .bind_buffer(0, 3, values.meshes)
+      .bind_buffer(0, 4, values.transforms_world)
+      .bind_buffer(0, 5, values.transforms_previous)
+      .bind_buffer(0, 6, values.materials)
+      .bind_image(0, 7, context.visbuffer_attachment)
+      .push_constant_address(0, values.decals)
+      .push_constant_address(8, values.decal_tiles)
+      .push_constants_from_at(16, recording.prepared.decal_count)
+      .draw_range(3, 1, 0, 1)
+      .end_rendering()
+  );
 }
-
 } // namespace ox

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "Memory/SlotMap.hpp"
+
 // clang-format off
 #include <Jolt/Jolt.h>
 #include <Jolt/Core/Core.h>
@@ -9,7 +11,11 @@
 #include <Jolt/Physics/PhysicsSystem.h>
 // clang-format on
 
+#include <expected>
+#include <mutex>
 #include <simdjson.h>
+#include <span>
+#include <vector>
 
 #include "Animation/Pose.hpp"
 #include "Animation/PoseTaskSystem.hpp"
@@ -24,7 +30,7 @@
 #include "Scene/Components.hpp"
 #include "Scene/SceneGPU.hpp"
 #include "Scene/Terrain.hpp"
-#include "Scripting/LuaSystem.hpp"
+#include "Scripting/SceneScript.hpp"
 #include "Utils/Timestep.hpp"
 
 namespace Rml {
@@ -49,6 +55,7 @@ struct ankerl::unordered_dense::hash<flecs::entity> {
 
 namespace ox {
 struct JsonWriter;
+struct ComponentRegistry;
 class RmlView;
 
 struct ComponentDB {
@@ -60,11 +67,65 @@ struct ComponentDB {
   auto get_components(this ComponentDB&) -> std::span<flecs::id>;
 };
 
+enum class ComponentFieldType : u8 {
+  F32,
+  F64,
+  I8,
+  I16,
+  I32,
+  I64,
+  U8,
+  U16,
+  U32,
+  U64,
+  Bool,
+  String,
+  Vec2,
+  Vec3,
+  Vec4,
+  Quat,
+};
+
+struct ComponentField {
+  std::string_view name = {};
+  ComponentFieldType type = ComponentFieldType::F32;
+};
+
+// a component a script defines at runtime. Registering it in `component_db` is what makes serialization and the
+// inspector see it, and defining one that already exists keeps its members, so data survives a script reload
+auto define_component(
+  flecs::world& world, ComponentDB* component_db, std::string_view name, std::span<const ComponentField> fields
+) -> flecs::entity;
+
+// an asset handle field the scene loader wrote by uuid alone. `load_requested_assets` loads every
+// requested uuid in its own order, models before their skeletons and clips, and then each of these
+// takes over the reference its load took. Entities and components by id, because storage moves
+struct PendingAssetRef {
+  flecs::entity_t entity = 0;
+  flecs::entity_t component = 0;
+  u32 offset = 0;
+  UUID uuid = {};
+};
+
+// everything a pose is computed from, so an instance whose inputs did not change keeps last frame's pose
+struct AnimationEvaluation {
+  f32 current_time = 0.0f;
+  f32 fade_from_time = 0.0f;
+  f32 fade_weight = 0.0f;
+  f32 influence_radius = 0.0f;
+  u32 bone_offset = 0;
+  bool has_clip = false;
+  bool has_fade = false;
+
+  auto operator==(const AnimationEvaluation&) const -> bool = default;
+};
+
 // kept out of AnimatorComponent so the component stays small, serializable and reflection-friendly
 struct AnimationInstance {
-  UUID skeleton_uuid = {};
-  UUID clip_uuid = {};
-  UUID fade_from_clip_uuid = {};
+  AssetHandle<Skeleton> skeleton = {};
+  AssetHandle<AnimationClip> clip = {};
+  // the outgoing clip of a crossfade, held so it stays loaded until the fade ends
+  AssetHandle<AnimationClip> fade_from_clip = {};
 
   f32 current_time = 0.0f;
   f32 fade_from_time = 0.0f;
@@ -80,12 +141,15 @@ struct AnimationInstance {
   f32 influence_radius = 0.0f;
   // model-space and conservative: bone positions inflated by the widest bone influence
   GPU::MeshBounds bounds = {};
-  // advanced this frame, so anything skinned from it has to be re-uploaded and re-skinned
+  // advanced since the last prepare_render, so anything skinned from it has to be re-uploaded and
+  // re-skinned
   bool advanced = false;
   // something other than the clock changed the pose, so it has to be pushed once more even though
   // the clip is not running
   bool pose_dirty = true;
   bool was_advancing = false;
+  AnimationEvaluation evaluation = {};
+  bool is_evaluated = false;
 };
 
 // one per property track, resolved once so a per-frame write is a memcpy at a known offset rather
@@ -113,6 +177,9 @@ struct BoundCameraPose {
 // nothing here is reflectable
 struct CinematicInstance {
   UUID cinematic_uuid = {};
+  // what `cinematic_uuid` resolves to, refreshed from the player's handle every tick, so a handle the
+  // scene loader resolves late is picked up and nothing goes through the registry per frame
+  CinematicID cinematic_id = CinematicID::Invalid;
   f32 current_time = 0.0f;
   bool bound = false;
   bool was_playing = false;
@@ -133,6 +200,8 @@ public:
   struct GPUMeshSource {
     ModelID model_id = ModelID::Invalid;
     u32 mesh_node_index = 0;
+    // the length of the visibility range each of its instances reserved
+    u32 lod0_meshlet_count = 0;
   };
 
   std::string scene_name = "Untitled";
@@ -151,6 +220,7 @@ public:
   // value has to be re-uploaded the frame after a transform goes dirty. Without this a transform
   // that is created and never touched again keeps a zero `previous_world` on the GPU forever.
   std::vector<GPU::TransformID> previously_dirty_transforms = {};
+  std::vector<flecs::entity_t> pending_transform_entities = {};
   std::vector<MeshInstanceID> dirty_mesh_instances = {};
   // last world boxes of shadow casters removed since the previous render, their shadow pages have to
   // be invalidated since no instance buffer holds them anymore
@@ -170,14 +240,31 @@ public:
   SlotMap<AnimationInstance, AnimationInstanceID> animation_instances = {};
   ankerl::unordered_dense::map<flecs::entity, AnimationInstanceID> entity_to_animation_instance_map = {};
   std::vector<GPU::SkinningTransform> skinning_transforms = {};
+  // the instances whose pose changes this frame, kept to reuse its storage
+  std::vector<AnimationInstance*> animation_evaluation_queue = {};
   u32 skinned_vertex_total = 0;
 
-  // rebuilt only when `meshes_dirty`, though skinned entries are patched in place every frame
+  // rebuilt when `meshes_dirty`, otherwise static instances are appended and swap-removed in place.
+  // Skinned entries are patched in place every frame
   std::vector<GPU::Mesh> gpu_meshes = {};
   std::vector<GPUMeshSource> gpu_mesh_sources = {};
   // parallel to `gpu_meshes`, and unlike the rest of these it is refreshed every frame
   std::vector<u64> gpu_mesh_blas_addresses = {};
   std::vector<GPU::MeshInstance> gpu_mesh_instances = {};
+  // `mesh_instances` slot index to its entry in `gpu_mesh_instances`, ~0 for a free slot
+  std::vector<u32> gpu_mesh_instance_index_by_slot = {};
+  // the reverse, parallel to `gpu_mesh_instances`
+  std::vector<u32> gpu_mesh_instance_slot_by_index = {};
+  // kept between rebuilds so an added instance finds its mesh's entry
+  ankerl::unordered_dense::map<std::pair<UUID, usize>, u32> gpu_mesh_index_by_source = {};
+  // instance changes since the tables were last brought up to date
+  std::vector<u32> removed_mesh_instance_slots = {};
+  std::vector<MeshInstanceID> added_mesh_instances = {};
+  // entries changed in place that no submitted frame has uploaded yet
+  std::vector<u32> changed_mesh_instance_indices = {};
+  bool is_gpu_meshes_changed = false;
+  // visibility ranges of removed instances, a rebuild packs them away
+  u32 unused_meshlet_instance_count = 0;
   std::vector<SkinnedMeshInstance> skinned_mesh_instances = {};
 
   SlotMap<GPU::Light, GPU::LightID> lights = {};
@@ -191,7 +278,12 @@ public:
   std::unique_ptr<Terrain> terrain = nullptr;
   flecs::entity terrain_entity = {};
   bool terrain_dirty = false;
+  // what the terrain bakes its edits from. The TerrainComponent's handle holds the reference
   UUID terrain_edits_ref = {};
+  // runtime state a script sets, never saved with the scene
+  std::vector<TerrainWaypoint> terrain_track = {};
+  f32 terrain_track_smoothing = 0.0f;
+  std::vector<TerrainStampDesc> terrain_stamps = {};
 
   bool meshes_dirty = false;
   u32 gpu_mesh_instance_count = 0;
@@ -298,35 +390,46 @@ public:
   auto get_mesh_transform_id(this const Scene& self, flecs::entity entity) -> option<GPU::TransformID>;
   auto get_entity_transform(GPU::TransformID transform_id) const -> const GPU::Transforms*;
 
+  // only queues the entity, `resolve_transforms` computes the world matrices of it and its subtree
   auto set_dirty(this Scene& self, flecs::entity entity) -> void;
+  auto resolve_transforms(this Scene& self) -> void;
+  // the matrix `resolve_transforms` last computed, which `prepare_render` brings up to date
+  auto get_resolved_world_transform(this const Scene& self, flecs::entity entity) -> glm::mat4;
 
   auto safe_entity_name(this const Scene& self, std::string prefix, flecs::entity parent = {}) -> std::string;
 
-  auto get_lua_system(this const Scene& self, const UUID& lua_script) -> LuaSystem*;
-  auto get_lua_systems(this const Scene& self) -> const ankerl::unordered_dense::map<UUID, std::unique_ptr<LuaSystem>>&;
-  auto add_lua_system(this Scene& self, const UUID& lua_script) -> void;
-  auto remove_lua_system(this Scene& self, const UUID& lua_script) -> void;
+  auto define_component(this Scene& self, std::string_view name, std::span<const ComponentField> fields)
+    -> flecs::entity;
+  auto undefine_component(this Scene& self, flecs::entity component) -> void;
+
+  auto get_scripts(this const Scene& self)
+    -> const ankerl::unordered_dense::map<ScriptKey, std::unique_ptr<SceneScript>>&;
+  // a script the scene script host creates from its type name
+  auto add_script_type(this Scene& self, std::string_view type_name) -> std::expected<void, std::string>;
+  auto add_script(this Scene& self, ScriptKey key, std::unique_ptr<SceneScript> script) -> SceneScript*;
+  auto remove_script(this Scene& self, const ScriptKey& key) -> void;
+
+  // scenes created after this get the host's runtime, the ones already alive keep what they have
+  static auto set_script_host(SceneScriptHost* host) -> void;
+
+  // a C++ game's own components, `bind` is the function ecsgen writes for its OX_COMPONENT structs. Every scene created
+  // after this has them, the ones loaded as assets and copied too, and saves them as "::<name>::<Component>". Call it
+  // once per name at startup, before the first scene
+  static auto add_component_module(std::string name, void (*bind)(ComponentRegistry& registry)) -> void;
 
   // Physics
   auto get_physics_system(this const Scene& self) -> JPH::PhysicsSystem*;
   auto cast_ray(this const Scene& self, const RayCast& ray_cast)
     -> JPH::AllHitCollisionCollector<JPH::RayCastBodyCollector>;
-  auto on_contact_added(
-    const JPH::Body& body1,
-    const JPH::Body& body2,
-    const JPH::ContactManifold& manifold,
-    const JPH::ContactSettings& settings
-  ) -> void;
-  auto on_contact_persisted(
-    const JPH::Body& body1,
-    const JPH::Body& body2,
-    const JPH::ContactManifold& manifold,
-    const JPH::ContactSettings& settings
-  ) -> void;
+  auto on_contact_added(const JPH::Body& body1, const JPH::Body& body2, const JPH::ContactManifold& manifold) -> void;
+  auto on_contact_persisted(const JPH::Body& body1, const JPH::Body& body2, const JPH::ContactManifold& manifold)
+    -> void;
   auto on_contact_removed(const JPH::SubShapeIDPair& sub_shape_pair) -> void;
 
-  auto on_body_activated(const JPH::BodyID& body_id, JPH::uint64 body_user_data) -> void;
-  auto on_body_deactivated(const JPH::BodyID& body_id, JPH::uint64 body_user_data) -> void;
+  // jolt reports these from inside its own body locks, on any thread and from any BodyInterface call, so they are
+  // queued and handed to scripts after the next physics step
+  auto on_body_activated(this Scene& self, const JPH::BodyID& body_id, JPH::uint64 body_user_data) -> void;
+  auto on_body_deactivated(this Scene& self, const JPH::BodyID& body_id, JPH::uint64 body_user_data) -> void;
 
   // Both read the entity's world transform, so neither takes a TransformComponent: a body on a child
   // entity has to be placed in world space, not at its local offset.
@@ -336,25 +439,29 @@ public:
   auto create_terrain_collision(this Scene& self) -> void;
   auto destroy_terrain_collision(this Scene& self) -> void;
   auto sync_terrain_edits(this Scene& self) -> void;
-  auto set_terrain_edits_ref(this Scene& self, const UUID& uuid) -> void;
   auto clear_terrain_edits(this Scene& self) -> void;
+  // rebakes the terrain with the track pressed in, an empty track takes it back out
+  auto set_terrain_track(this Scene& self, std::span<const TerrainWaypoint> waypoints, f32 smoothing) -> void;
+  auto set_terrain_stamps(this Scene& self, std::span<const TerrainStampDesc> stamps) -> void;
 
   // Needs the chassis rigidbody to exist already, so it runs after create_rigidbody. Wheels are read
   // from child entities carrying VehicleWheelComponent, in hierarchy order.
   auto create_vehicle(this Scene& self, flecs::entity entity, VehicleComponent& component) -> void;
   auto destroy_vehicle(this Scene& self, VehicleComponent& component) -> void;
 
+  // renders into `target`, which the frame leaves at `vir::Access::FragmentSampled`
   auto render(
     this Scene& self,
-    vuk::Value<vuk::ImageAttachment>&& dst_attachment,
+    const vir::ImageAttachment& target,
     glm::ivec2 viewport_origin,
     glm::ivec2 viewport_size,
     glm::ivec2 surface_size,
     bool keyboard_focused = true
-  ) -> vuk::Value<vuk::ImageAttachment>;
+  ) -> std::expected<vir::SubmitTicket, VkResult>;
   auto get_renderer_instance() const -> RendererInstance* { return renderer_instance.get(); }
   auto get_rml_context(this const Scene& self) -> Rml::Context*;
   auto get_rml_context_name(this const Scene& self) -> std::string_view;
+  auto set_rml_accepts_mouse(this const Scene& self, bool accepts_mouse) -> void;
   auto set_rml_dpi_ratio(this const Scene& self, f32 ratio) -> void;
   auto clear_rml_dpi_ratio_override(this const Scene& self) -> void;
 
@@ -368,12 +475,20 @@ public:
   ) -> flecs::entity;
   // acquires what json_to_entity collected, which is the ref every asset uuid field owns
   auto load_requested_assets(this Scene& self, std::span<const UUID> requested_assets) -> void;
+  // one component's fields as a JSON object, read back by json_to_component
+  static auto component_to_json(flecs::entity e, flecs::entity component) -> std::string;
+  // adds `component` to `e` with the fields component_to_json wrote and acquires the assets they name
+  auto json_to_component(this Scene& self, flecs::entity e, flecs::entity component, std::string_view json) -> bool;
   auto duplicate_entity(this Scene& self, flecs::entity entity) -> flecs::entity;
 
   auto to_json(this const Scene& self) -> JsonWriter;
   auto from_json(this Scene& self, const std::string& json) -> bool;
   auto save_to_file(this const Scene& self, const std::filesystem::path& path) -> bool;
+  // the editor's `.oxscene` or a cooked `.oxpack`, the one place a cooked scene is read
   auto load_from_file(this Scene& self, const std::filesystem::path& path) -> bool;
+  // A scene the importer registered, which is all a shipped game has once its sources are cooked: the asset says where
+  // the scene's data is. Find the UUID with `AssetManager::find_asset`
+  auto load_from_asset(this Scene& self, const UUID& uuid) -> bool;
 
   auto get_uuid(this const Scene& self) -> const UUID& { return self.uuid; }
 
@@ -401,11 +516,35 @@ private:
 
   bool running = false;
   bool deserializing_entity = false;
+  // set by `from_json` for a scene saved before models shared one mesh among the nodes that use it, so
+  // `load_requested_assets` maps each MeshComponent's index through its model's `legacy_mesh_indices`
+  bool legacy_mesh_numbering = false;
+
+  std::vector<PendingAssetRef> pending_asset_refs = {};
+
+  // JsonValue is simdjson::ondemand::value
+  template <typename JsonValue>
+  static auto deserialize_component(
+    Scene& self, flecs::entity e, flecs::entity component, JsonValue json, std::vector<UUID>& requested_assets
+  ) -> void;
 
   std::vector<std::function<void(Scene* scene)>> deferred_functions_ = {};
 
-  // Lua. Owned per scene, not borrowed from the asset: a shared instance means two scenes share one environment.
-  ankerl::unordered_dense::map<UUID, std::unique_ptr<LuaSystem>> lua_systems = {};
+  // owned per scene, not borrowed from the asset: a shared instance means two scenes share one environment
+  ankerl::unordered_dense::map<ScriptKey, std::unique_ptr<SceneScript>> scripts = {};
+  // the script host's, neither serialized nor removable, so it is kept out of `scripts`
+  std::unique_ptr<SceneScript> script_runtime = nullptr;
+
+  template <typename F>
+  auto for_each_script(this Scene& self, F&& f) -> void {
+    if (self.script_runtime) {
+      f(*self.script_runtime);
+    }
+
+    for (auto& [_, script] : self.scripts) {
+      f(*script);
+    }
+  }
 
   // Renderer
   std::unique_ptr<RendererInstance> renderer_instance = nullptr;
@@ -413,11 +552,23 @@ private:
   glm::ivec2 rml_surface_size = {};
 
   // Physics
-  std::shared_mutex physics_mutex = {};
+  struct BodyActivation {
+    JPH::BodyID body_id = {};
+    u64 body_user_data = 0;
+    bool is_activated = false;
+  };
+
+  std::mutex body_activations_mutex = {};
+  std::vector<BodyActivation> pending_body_activations = {};
+  std::mutex contacts_mutex = {};
+  std::vector<PhysicsContact> pending_contacts = {};
   std::unique_ptr<JPH::PhysicsSystem> physics_system = nullptr;
   std::unique_ptr<Physics3DContactListener> contact_listener_3d = nullptr;
   std::unique_ptr<Physics3DBodyActivationListener> body_activation_listener_3d = nullptr;
   JPH::BodyID terrain_body_id = {};
+
+  auto dispatch_body_activations(this Scene& self) -> void;
+  auto dispatch_contacts(this Scene& self) -> void;
 
   auto add_transform(this Scene& self, flecs::entity entity) -> GPU::TransformID;
   auto remove_transform(this Scene& self, flecs::entity entity) -> void;
@@ -432,8 +583,8 @@ private:
     AABB aabb = {};
   };
 
-  auto spawn_model_hierarchy(this Scene& self, Model& model, PendingModelSpawn& spawn) -> flecs::entity;
-  auto resolve_mesh_spawn(this Scene& self, Model& model, const PendingModelSpawn::MeshEntity& mesh_entity)
+  auto spawn_model_hierarchy(this Scene& self, const Model& model, PendingModelSpawn& spawn) -> flecs::entity;
+  auto resolve_mesh_spawn(this Scene& self, const Model& model, const PendingModelSpawn::MeshEntity& mesh_entity)
     -> MeshSpawnInfo;
   auto spawn_model_mesh_entity(this Scene& self, const UUID& model_uuid, const MeshSpawnInfo& info) -> void;
   auto update_pending_model_spawns(this Scene& self) -> void;

@@ -1,24 +1,36 @@
 #pragma once
 
 #include <atomic>
+#include <string>
+#include <vector>
+#include <vir/Fwd.hpp>
 
 #include "Core/EventSystem.hpp"
 #include "Panels/EditorPanelRegistry.hpp"
 #include "Panels/MainViewportPanel.hpp"
 #include "Panels/SceneHierarchyPanel.hpp"
 #include "Project/Project.hpp"
+#include "UI/ImGuiRenderer.hpp"
 #include "Utils/Command.hpp"
 #include "Utils/EditorCVar.hpp"
 #include "Utils/EditorContext.hpp"
 #include "Utils/EditorTheme.hpp"
 #include "Utils/Notification.hpp"
+#include "Utils/RmlLiveReload.hpp"
 #include "Utils/SceneManager.hpp"
 #include "Utils/ThumbnailManager.hpp"
+
+#ifdef OX_DOTNET
+  #include "Scripting/CSharpScripts.hpp"
+#endif
 
 namespace ox {
 class Editor {
 public:
   constexpr static auto MODULE_NAME = "Editor";
+
+  Editor();
+  ~Editor();
 
   struct ViewportSceneLoadEvent {};
 
@@ -59,6 +71,11 @@ public:
   std::unique_ptr<UndoRedoSystem> undo_redo_system = nullptr;
 
   NotificationSystem notification_system = {};
+  RmlLiveReload rml_live_reload = {};
+
+#ifdef OX_DOTNET
+  CSharpScripts csharp_scripts;
+#endif
 
   HandlerId scene_play_handler = {};
   HandlerId scene_stop_handler = {};
@@ -67,7 +84,7 @@ public:
   auto deinit(this Editor& self) -> std::expected<void, std::string>;
 
   auto update(this Editor& self, const Timestep& timestep) -> void;
-  auto render(this Editor& self, const vuk::ImageAttachment& swapchain_attachment) -> void;
+  auto render(this Editor& self, const SwapchainInfo& swapchain_info) -> void;
 
   // Removes all viewports then adds one and resets the SceneManager
   auto reset(this Editor& self) -> void;
@@ -99,8 +116,16 @@ private:
   // Context
   EditorContext editor_context = {};
 
+  std::unique_ptr<vir::Program> frame_program = {};
+  ImGuiVariables imgui_variables = {};
+  u64 frame_program_generation = 0;
+
   // the optional test cook runs on a worker, one at a time
   std::atomic<bool> cooking_assets = false;
+
+  // names of jobs with a spinner up, and this frame's scratch to diff them against
+  std::vector<std::string> loading_job_names = {};
+  std::vector<std::string> active_job_names = {};
 
   auto save_project(const std::string& path) -> void;
 

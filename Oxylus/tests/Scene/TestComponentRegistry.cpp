@@ -1,47 +1,100 @@
-#include <array>
 #include <flecs.h>
 #include <gtest/gtest.h>
-#include <string_view>
+#include <string>
+#include <vector>
 
+#include "../../../Tools/ecsgen/tests/Fixture.hpp"
+// has to follow the header it was generated from
+#include "../../../Tools/ecsgen/tests/Fixture.expected.inl"
 #include "Asset/AssetFile.hpp"
-#include "Core/UUID.hpp"
-#include "Scene/ComponentRegistry.hpp"
+#include "Scene/Components.hpp"
 
 namespace ox {
-struct AssetHolder {
-  UUID model = {};
-  u32 index = 0;
-  UUID texture = {};
-};
+static auto member_names(flecs::entity component) -> std::vector<std::string> {
+  auto names = std::vector<std::string>{};
+  if (const auto* type = component.try_get<flecs::Struct>()) {
+    const auto* members = ecs_vec_first_t(&type->members, ecs_member_t);
+    for (auto i = 0; i < type->members.count; i++) {
+      names.emplace_back(members[i].name);
+    }
+  }
 
-static constexpr auto HOLDER_ASSET_FIELDS = std::array{
-  AssetField{"model", AssetType::Model},
-  AssetField{"texture", AssetType::Texture},
-};
-
-static auto bind_holder(flecs::world& world) -> flecs::entity {
-  auto component = world.component<AssetHolder>("AssetHolder");
-  component.member("model", &AssetHolder::model);
-  component.member("index", &AssetHolder::index);
-  component.member("texture", &AssetHolder::texture);
-  return ComponentBuilder{component}.asset_fields(HOLDER_ASSET_FIELDS);
+  return names;
 }
 
-// every Scene imports the component module into its own world, the editor makes one per thumbnail
-TEST(ComponentRegistry, AssetFieldsSurviveSeveralWorlds) {
-  for (auto i = 0; i < 3; i++) {
-    auto world = flecs::world{};
-    world.component<UUID>("ox::UUID");
-    world.component<AssetFields>("AssetFields");
+TEST(ComponentRegistry, BindsWhatEcsgenWrites) {
+  auto world = flecs::world{};
+  auto registry = ComponentRegistry{world};
+  // the fixture only cares about which members are bound, not about serializing these
+  world.component<std::string>("std::string");
+  bind_fixture_components(registry);
 
-    const auto component = bind_holder(world);
-    const auto* asset_fields = component.try_get<AssetFields>();
-    ASSERT_NE(asset_fields, nullptr);
-    ASSERT_EQ(asset_fields->fields.size(), 2u);
-    EXPECT_EQ(std::string_view(asset_fields->fields[0].member), "model");
-    EXPECT_EQ(asset_fields->fields[0].type, AssetType::Model);
-    EXPECT_EQ(std::string_view(asset_fields->fields[1].member), "texture");
-    EXPECT_EQ(asset_fields->fields[1].type, AssetType::Texture);
+  const auto fields = world.component<FixtureFieldsComponent>();
+  EXPECT_STREQ(fields.name().c_str(), "Renamed");
+  EXPECT_TRUE(fields.has<Networked>());
+  EXPECT_EQ(
+    member_names(fields),
+    (std::vector<std::string>{
+      "plain",
+      "braced",
+      "uninitialized",
+      "constant",
+      "qualified",
+      "sized",
+      "nested_arguments",
+      "aligned",
+      "attributed",
+      "text",
+      "brace",
+    })
+  );
+
+  const auto members = world.component<FixtureMembersComponent>();
+  EXPECT_FALSE(members.has<Networked>());
+  EXPECT_EQ(member_names(members), (std::vector<std::string>{"mode", "kind", "elaborated"}));
+
+  EXPECT_STREQ(world.component<fixture::inner::FixtureGameComponent>().name().c_str(), "FixtureGameComponent");
+}
+
+TEST(ComponentRegistry, NamesEnums) {
+  auto world = flecs::world{};
+  auto registry = ComponentRegistry{world};
+  world.component<std::string>("std::string");
+  bind_fixture_components(registry);
+
+  EXPECT_STREQ(world.component<FixtureMembersComponent::Mode>().name().c_str(), "FixtureMembersMode");
+  EXPECT_STREQ(world.component<FixtureMembersComponent::Kind>().name().c_str(), "FixtureKind");
+  EXPECT_FALSE(flecs::_::type<FixtureMembersComponent::Unused>::registered(world));
+}
+
+// C# mirrors and cinematic tracks name these
+TEST(CoreComponents, KeepsEnumNames) {
+  auto world = flecs::world{};
+  const auto core = world.import<CoreComponentsModule>();
+
+  for (const auto* name : {
+         "CameraProjection",
+         "LightType",
+         "RigidBodyType",
+         "VehicleDriveMode",
+         "VehicleCollisionMode",
+         "TonemapType",
+       }) {
+    const auto type = core.lookup(name);
+    ASSERT_TRUE(type) << name;
+    EXPECT_TRUE(type.has<flecs::Enum>()) << name;
   }
+}
+
+TEST(CoreComponents, HandleTypesKnowTheirAsset) {
+  auto world = flecs::world{};
+  world.import<CoreComponentsModule>();
+
+  const auto asset_type = [&world]<typename T>(std::type_identity<T>) {
+    return world.component<AssetHandle<T>>().template get<AssetRefTag>().type;
+  };
+  EXPECT_EQ(asset_type(std::type_identity<Material>{}), AssetType::Material);
+  EXPECT_EQ(asset_type(std::type_identity<AnimationClip>{}), AssetType::Animation);
+  EXPECT_EQ(asset_type(std::type_identity<TerrainEdits>{}), AssetType::Terrain);
 }
 } // namespace ox

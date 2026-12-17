@@ -11,6 +11,7 @@ import rmvsm;
 [[vk::binding(5)]] RWTexture2DArray<u32, ImageFormat::R32UI> pointspot_page_tables_mip3;
 [[vk::binding(6)]] RWTexture2DArray<u32, ImageFormat::R32UI> pointspot_page_tables_mip4;
 [[vk::binding(7)]] RWTexture2DArray<u32, ImageFormat::R32UI> pointspot_page_tables_mip5;
+[[vk::binding(8)]] RWStructuredBuffer<u32> page_owners;
 
 func load_pointspot_page(i32x3 address, i32 mip) -> u32 {
     switch (mip) {
@@ -31,6 +32,18 @@ func store_pointspot_page(i32x3 address, i32 mip, u32 data) -> void {
         case 3: pointspot_page_tables_mip3.Store(address, data); break;
         case 4: pointspot_page_tables_mip4.Store(address, data); break;
         default: pointspot_page_tables_mip5.Store(address, data); break;
+    }
+}
+
+func load_page(i32x3 address, i32 mip) -> u32 {
+    return mip < 0 ? page_tables.Load(address) : load_pointspot_page(address, mip);
+}
+
+func store_page(i32x3 address, i32 mip, u32 data) -> void {
+    if (mip < 0) {
+        page_tables.Store(address, data);
+    } else {
+        store_pointspot_page(address, mip, data);
     }
 }
 
@@ -55,27 +68,31 @@ func cs_main(u32 thread_id : SV_DispatchThreadID) -> void {
 
     let slot = wave_base + local_offset;
     let request = allocator[0].requests[thread_id];
-    let is_directional = request.mip < 0;
+    var page = VSMPageMetadata(load_page(request.page_table_address, request.mip));
 
-    let page_data = is_directional //
-                        ? page_tables.Load(request.page_table_address)
-                        : load_pointspot_page(request.page_table_address, request.mip);
-    var page = VSMPageMetadata(page_data);
+    let free_page_count = allocator[0].free_page_count;
+    let evictable_slot = slot - free_page_count;
+    let is_free_slot = slot < free_page_count;
+    let is_evictable_slot = !is_free_slot && evictable_slot < allocator[0].evictable_page_count;
+    if (is_free_slot || is_evictable_slot) {
+        let physical_page_index = is_free_slot ? allocator[0].free_page_list[slot]
+                                               : allocator[0].evictable_page_list[evictable_slot];
 
-    if (slot >= allocator[0].free_page_count) {
-        page.set_alloc_failed(true);
-    } else {
-        let physical_page_index = allocator[0].free_page_list[slot];
+        // requests only name visible unbacked entries and evictable owners are invisible, so this never
+        // clears an entry another request is writing
+        if (is_evictable_slot) {
+            let evicted = vsm_unpack_page_owner(page_owners[physical_page_index]);
+            store_page(evicted.address, evicted.mip, 0u);
+        }
 
+        page_owners[physical_page_index] = vsm_pack_page_owner(request);
         page.set_alloc_failed(false);
         page.set_physical_address(physical_page_index);
         page.set_dirty(true);
         page.set_backed(true);
+    } else {
+        page.set_alloc_failed(true);
     }
 
-    if (is_directional) {
-        page_tables.Store(request.page_table_address, page.data);
-    } else {
-        store_pointspot_page(request.page_table_address, request.mip, page.data);
-    }
+    store_page(request.page_table_address, request.mip, page.data);
 }

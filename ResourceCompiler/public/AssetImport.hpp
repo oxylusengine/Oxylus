@@ -2,6 +2,7 @@
 
 #include <filesystem>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "Asset/AssetFile.hpp"
@@ -19,7 +20,7 @@ namespace ox::rc {
 // Bumped whenever a compiled payload's meaning changes, so every cooked pack everywhere goes stale at once.
 // `AssetFileHeader::VERSION` covers layout; this covers everything else the compiler decides (sRGB choices, LOD
 // thresholds, meshlet limits).
-constexpr static auto ASSET_COMPILER_VERSION = 7_u32;
+constexpr static auto ASSET_COMPILER_VERSION = 12_u32;
 
 // Project file formats the importer knows how to turn into assets.
 enum class AssetFileType : u32 {
@@ -33,7 +34,6 @@ enum class AssetFileType : u32 {
   DDS,
   JSON,
   KTX2,
-  LUA,
   OXTERRAIN,
   OXPARTICLE,
   OXCINE,
@@ -41,6 +41,12 @@ enum class AssetFileType : u32 {
   MP3,
   FLAC,
   OGG,
+  OXSCENE,
+  RML,
+  RCSS,
+  TTF,
+  OTF,
+  CUBE,
 };
 
 OXRC_API auto to_asset_file_type(const std::filesystem::path& path) -> AssetFileType;
@@ -59,6 +65,7 @@ OXRC_API auto source_hash(const std::filesystem::path& path) -> u64;
 OXRC_API auto begin_asset_meta(JsonWriter& writer, const UUID& uuid, AssetType type) -> void;
 OXRC_API auto end_asset_meta(JsonWriter& writer, const std::filesystem::path& path) -> bool;
 OXRC_API auto write_material_asset_meta(JsonWriter& writer, const UUID& uuid, const Material& material) -> bool;
+OXRC_API auto parse_material_asset_meta(Session& session, std::string_view json_text, Material& material) -> bool;
 
 // One asset an import produced, for the caller to register: the editor into its `AssetManager`, `cook_assets` into
 // an `AssetManifest`. Paths are physical.
@@ -98,8 +105,12 @@ OXRC_API auto import_asset(
 
 // What a game build runs instead of the editor: imports everything under `assets_dir`, cooking into `output_dir`,
 // removes packs there that no asset uses anymore, and writes the `AssetManifest` the game registers its assets from.
-// `output_dir` is mounted as `VFS::COOKED_DIR` at runtime, so it must be dedicated to this.
+// `output_dir` is mounted as `VFS::COOKED_DIR` at runtime, so it must be dedicated to this. `is_forced` throws away
+// every pack already there first, so all of them are cooked again
 OXRC_API auto cook_assets(
-  Session& session, const std::filesystem::path& assets_dir, const std::filesystem::path& output_dir
+  Session& session,
+  const std::filesystem::path& assets_dir,
+  const std::filesystem::path& output_dir,
+  bool is_forced = false
 ) -> bool;
 } // namespace ox::rc

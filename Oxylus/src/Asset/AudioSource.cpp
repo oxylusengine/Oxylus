@@ -5,6 +5,7 @@
 
 #include "Audio/AudioEngine.hpp"
 #include "Core/App.hpp"
+#include "Core/Base.hpp"
 
 namespace ox {
 // Big enough that decoding a long file is not dominated by call overhead, small enough to stay off
@@ -120,5 +121,5 @@ auto AudioSource::unload(this AudioSource& self) -> void {
   self.sound = nullptr;
 }
 
-auto AudioSource::get_source(this AudioSource& self) -> ma_sound* { return self.sound; }
+auto AudioSource::get_source(this const AudioSource& self) -> ma_sound* { return self.sound; }
 } // namespace ox

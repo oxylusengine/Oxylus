@@ -83,53 +83,44 @@ public func test_frustum(in f32x4x4 mvp, in f32x3 aabb_center, in f32x3 aabb_ext
     return true;
 }
 
-public func sample_level_min_reduction_2x2(
-    in Image2D<f32> img,
-    in f32x2 uv,
-    in u32 mip_level
-) -> f32 {
-    var mip_w = 0u;
-    var mip_h = 0u;
-    var levels = 0u;
-    img.GetDimensions(mip_level, mip_w, mip_h, levels);
-    let mip_size = f32x2(f32(mip_w), f32(mip_h));
-    let max_c = i32x2(i32(mip_w) - 1, i32(mip_h) - 1);
-    let zero = i32x2(0, 0);
-
-    let base = i32x2(floor(uv * mip_size - 0.5));
-
-    let c00 = clamp(base,               zero, max_c);
-    let c10 = clamp(base + i32x2(1, 0), zero, max_c);
-    let c01 = clamp(base + i32x2(0, 1), zero, max_c);
-    let c11 = clamp(base + i32x2(1, 1), zero, max_c);
-
-    let p00 = img.Load(i32x3(c00, i32(mip_level))).r;
-    let p10 = img.Load(i32x3(c10, i32(mip_level))).r;
-    let p01 = img.Load(i32x3(c01, i32(mip_level))).r;
-    let p11 = img.Load(i32x3(c11, i32(mip_level))).r;
-
-    return min(min(p00, p10), min(p01, p11));
-}
-
 public func test_occlusion(
     in ScreenAabb screen_aabb,
-    in Image2D<f32> hiz_image
+    in Image2D<f32> hiz_image,
+    in Sampler hiz_sampler
 ) -> bool {
     var width = 0u;
     var height = 0u;
     var hiz_levels = 0u;
     hiz_image.GetDimensions(0, width, height, hiz_levels);
-    let hiz_size = f32x2(width, height);
+    let hiz_size = u32x2(width, height);
 
-    let min_texel = u32x2(max(screen_aabb.min.xy * hiz_size, 0.0));
-    let max_texel = u32x2(min(screen_aabb.max.xy * hiz_size, hiz_size - 1.0));
+    let max_coord = f32x2(hiz_size - 1u);
+    let min_texel = u32x2(clamp(screen_aabb.min.xy * f32x2(hiz_size), 0.0, max_coord));
+    let max_texel = u32x2(clamp(screen_aabb.max.xy * f32x2(hiz_size), 0.0, max_coord));
 
-    let size = max_texel - min_texel;
-    let max_size = max(size.x, size.y);
-    let mip = clamp(ceil(log2(f32(max_size))), 0.0, f32(hiz_levels - 1));
+    // read every texel the box touches on the finest mip where that is at most 4x4, a 2x2 read on the mip where the
+    // box fits in one texel tests up to 4x its width and spills past the occluder's silhouette
+    // the guessed mip spans at most 6 texels and the one above it at most 3
+    let span = f32(max(max_texel.x - min_texel.x, max_texel.y - min_texel.y));
+    var mip = u32(max(ceil(log2(span / 3.0)) - 1.0, 0.0));
+    let is_too_wide = any((max_texel >> mip) - (min_texel >> mip) > 3u);
+    mip = min(mip + select(is_too_wide, 1u, 0u), hiz_levels - 1u);
 
-    let uv = ((f32x2(min_texel) + f32x2(max_texel)) * 0.5f) / hiz_size;
-    let d = sample_level_min_reduction_2x2(hiz_image, uv, u32(mip));
+    let mip_size = max(hiz_size >> mip, 1u);
+    let lo = f32x2(min(min_texel >> mip, mip_size - 1u));
+    let hi = f32x2(min(max_texel >> mip, mip_size - 1u));
+    // the sampler is a min reduction over texels with nonzero weight, so a tap on a texel corner covers 2x2 and one on
+    // a center covers that texel alone, the taps sit on the corners after lo and lo + 2 and are pulled back to the
+    // last texel's center when the range is shorter
+    let tap_0 = min(lo + 1.0, hi + 0.5) / f32x2(mip_size);
+    let tap_1 = min(lo + 3.0, hi + 0.5) / f32x2(mip_size);
+    let level = f32(mip);
+    let d_00 = hiz_image.SampleLevel(hiz_sampler, tap_0, level);
+    let d_10 = hiz_image.SampleLevel(hiz_sampler, f32x2(tap_1.x, tap_0.y), level);
+    let d_01 = hiz_image.SampleLevel(hiz_sampler, f32x2(tap_0.x, tap_1.y), level);
+    let d_11 = hiz_image.SampleLevel(hiz_sampler, tap_1, level);
+    let d = min(min(d_00, d_10), min(d_01, d_11));
+
     constexpr static let EPSILON = 1e-7;
     return screen_aabb.max.z <= d - EPSILON;
 }

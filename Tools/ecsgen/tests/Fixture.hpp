@@ -1,69 +1,93 @@
 #pragma once
 
+// every kind of member ecsgen has to tell apart from a serialized field. TestComponentRegistry compiles this together
+// with Fixture.expected.inl, so the expected output is checked against the compiler too
+
+#include <array>
+#include <functional>
+#include <string>
+
+#include "Core/Types.hpp"
 #include "Scene/ComponentReflection.hpp"
 
-#define FIXTURE_MULTILINE_MACRO(x) \
-  struct x {                       \
-    int broken(;                   \
+#define FIXTURE_BROKEN_MACRO(x) \
+  struct x {                    \
+    int unbalanced(;            \
   };
 
+// clang-format off
 namespace ox {
 struct NotAComponent {
-  int ignored(;
+  int ignored = 0;
 };
 
 OX_COMPONENT(networked, name = "Renamed")
-struct PlainComponent {
-  f32 a = 1.0f, b = 2.0f;
-  glm::quat rotation = glm::quat::wxyz(1.0f, 0.0f, 0.0f, 0.0f);
-  std::array<f32, 4> weights = {};
-  glm::vec4 color{0.0f, 0.0f, 0.0f, 1.0f};
-  alignas(16) glm::vec4 aligned = {};
+struct FixtureFieldsComponent final {
+  f32 plain = 1'000.0e+0f;
+  f32 braced{2.0f};
+  f32 uninitialized;
+  const u32 constant = 3;
+  ::u32 qualified = (1 < 2) ? 4 : 5;
   std::array<f32, sizeof(u64)> sized = {};
-  std::function<void(u32)> callback = {};
+  std::array<std::array<f32, 2>, 2> nested_arguments = {{{1.0f, 2.0f}, {3.0f, 4.0f}}};
+  alignas(16) f32 aligned = 0.0f;
+  [[maybe_unused]] f32 attributed [[maybe_unused]] = 0.0f;
+  std::string text = R"raw(}; " // OX_TRANSIENT )" )raw";
+  c8 brace = '}'; /* OX_TRANSIENT } */
+
   OX_TRANSIENT void* runtime = nullptr;
-  OX_FIELD(transient) u32 counter = 0;
-
-  static constexpr u32 LIMIT = 4;
-  constexpr static u32 OTHER_LIMIT = 8;
-  inline static u32 instances = 0;
-  static thread_local u32 scratch;
-  using Alias = u32;
-
-  auto sum(this const PlainComponent& self) -> f32 { return self.a + self.b; }
-  auto defaulted() -> void = delete;
+  OX_TRANSIENT u32 history[4] = {};
+  OX_TRANSIENT u32 flags : 4 = 0;
+  OX_TRANSIENT void (*hook)(u32) = nullptr;
+  OX_TRANSIENT std::function<void(u32)> callback = {};
 };
 
 OX_COMPONENT()
-struct EnumComponent {
+struct FixtureMembersComponent {
   enum Mode : u32 {
-    First = 0b01, ///< first, with 'quotes'
-    Second = 0b10, /* block */
+    First = 0b01, ///< with 'quotes
+    Second = 0b10,
   };
   enum class Unused { A, B };
-  OX_ENUM() enum class Forced : u8 { X };
-  OX_ENUM("Kind") enum Kind { K0 };
-  enum Shape : u8 { Box };
-  enum Side { Left };
+  enum class Opaque : u8;
+  OX_ENUM("FixtureKind") enum class Kind : u8 { Small, Large };
+  struct Nested { i32 x = 0; };
+  struct Forward;
+  using Alias = u32;
+  static_assert(sizeof(Alias) == 4, "; }");
 
-  struct Nested {
-    int x = 0;
-  };
-
-  Mode mode = Mode::First;
-  EnumComponent::Kind kind = K0;
-  ::ox::EnumComponent::Shape shape = Box;
-  const Side side = Left;
+  Mode mode = First;
+  Kind kind = Kind::Large;
+  enum Mode elaborated = Second;
   OX_TRANSIENT Nested nested = {};
-  OX_FIELD(asset = Texture) UUID texture = {};
-  OX_FIELD(asset = Model) alignas(8) UUID model = {};
-  OX_FIELD(asset = Scene) const ::ox::UUID prefab = {};
 
-  template <typename Self>
-  auto pick(this Self& self, const u32 index) -> auto& {
-    switch (index) {
-      default: return self.mode;
-    }
+public:
+  static constexpr u32 LIMIT = 4;
+  constexpr static auto OTHER_LIMIT = std::array{1, 2};
+  inline static u32 instances = 0;
+
+  auto sum(this const FixtureMembersComponent& self) -> i32 { return self.nested.x; }
+  auto deleted(u32 count = 1) -> void = delete;
+  static auto create() -> FixtureMembersComponent { return {}; };
+  explicit operator bool() const { return mode == First; }
+  auto operator<(const FixtureMembersComponent& other) const -> bool { return mode < other.mode; }
+  FixtureMembersComponent& operator+=(u32) { return *this; }
+  friend auto same(const FixtureMembersComponent& a, const FixtureMembersComponent& b) -> bool { return a.mode == b.mode; }
+
+  template <typename Self, bool IsConst = (1 > 2)>
+  requires(sizeof(Self) > 1)
+  auto pick(this Self& self) -> auto& {
+#if 1
+    return self.mode;
+#endif
   }
 };
 } // namespace ox
+
+namespace fixture::inner {
+OX_COMPONENT()
+struct FixtureGameComponent {
+  bool active = true;
+};
+} // namespace fixture::inner
+// clang-format on

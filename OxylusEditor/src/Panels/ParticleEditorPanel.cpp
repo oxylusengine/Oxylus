@@ -9,7 +9,6 @@
 #include <imgui.h>
 #include <imgui_internal.h>
 #include <implot.h>
-#include <vuk/vsl/Core.hpp>
 
 #include "Asset/AssetImporter.hpp"
 #include "Asset/AssetManager.hpp"
@@ -18,6 +17,7 @@
 #include "Core/Input.hpp"
 #include "Core/VFS.hpp"
 #include "Memory/Stack.hpp"
+#include "Render/RenderContext.hpp"
 #include "Scene/Components.hpp"
 #include "UI/PayloadData.hpp"
 #include "UI/UI.hpp"
@@ -464,7 +464,6 @@ auto ParticleEditorPanel::ensure_preview_scene(this ParticleEditorPanel& self) -
     .set<SkyComponent>({
       .solid_color = self.preview_background,
       .ambient_color = glm::vec3(0.05f),
-      .texture = UUID(nullptr),
     });
 
   scene.create_entity("preview_camera", true)
@@ -488,22 +487,12 @@ auto ParticleEditorPanel::sync_preview_asset(this ParticleEditorPanel& self) -> 
     return;
   }
 
-  auto& asset_man = App::mod<AssetManager>();
-  const auto previous = self.preview_asset;
-  if (self.asset_uuid) {
-    asset_man.load_asset(self.asset_uuid);
-  }
-
+  // replacing the component gives the previous asset's reference back
   self.preview_asset = self.asset_uuid;
   self.preview_emitter.set<ParticleSystemComponent>({
-    .particle_system = self.asset_uuid,
+    .particle_system = AssetHandle<ParticleSystem>::acquire(self.asset_uuid),
     .play_on_awake = true,
   });
-
-  // the scene releases this again when the component goes away, so only the swap is ours to undo
-  if (previous) {
-    asset_man.unload_asset(previous);
-  }
 }
 
 auto ParticleEditorPanel::on_update(this ParticleEditorPanel& self) -> void {
@@ -1741,8 +1730,7 @@ auto ParticleEditorPanel::draw_shape_overlay(
   draw_list->PopClipRect();
 }
 
-auto ParticleEditorPanel::draw_preview(this ParticleEditorPanel& self, const vuk::ImageAttachment& swapchain_attachment)
-  -> void {
+auto ParticleEditorPanel::draw_preview(this ParticleEditorPanel& self, const SwapchainInfo& swapchain_info) -> void {
   ZoneScoped;
 
   self.ensure_preview_scene();
@@ -1754,22 +1742,9 @@ auto ParticleEditorPanel::draw_preview(this ParticleEditorPanel& self, const vuk
     std::max(available.y - UI::scale(64.0f), minimum_preview_size),
   };
 
-  auto attachment_info = swapchain_attachment;
-  attachment_info.extent = vuk::Extent3D{
-    static_cast<u32>(self.preview_size.x),
-    static_cast<u32>(self.preview_size.y),
-    1u,
-  };
-
-  auto attachment = vuk::declare_ia("particle preview", attachment_info);
-  attachment = vuk::clear_image(
-    std::move(attachment),
-    vuk::ClearColor(
-      self.preview_background.r,
-      self.preview_background.g,
-      self.preview_background.b,
-      self.preview_background.a
-    )
+  const auto& preview_image = self.preview_target_texture.ensure(
+    {static_cast<u32>(self.preview_size.x), static_cast<u32>(self.preview_size.y)},
+    swapchain_info.format
   );
 
   const auto orbit = glm::vec3(
@@ -1805,21 +1780,26 @@ auto ParticleEditorPanel::draw_preview(this ParticleEditorPanel& self, const vuk
 
   if (self.preview_grid_enabled) {
     if (auto* renderer_instance = self.preview_scene->get_renderer_instance(); renderer_instance != nullptr) {
-      add_editor_grid_stage(*renderer_instance, PARTICLE_PREVIEW_GRID_DISTANCE);
+      add_editor_grid_stage(*renderer_instance, [] { return PARTICLE_PREVIEW_GRID_DISTANCE; });
     }
   }
 
-  auto image = self.preview_scene->render(
-    std::move(attachment),
-    glm::ivec2(0),
-    glm::ivec2(static_cast<i32>(self.preview_size.x), static_cast<i32>(self.preview_size.y)),
-    glm::ivec2(static_cast<i32>(self.preview_size.x), static_cast<i32>(self.preview_size.y)),
-    false
-  );
+  if (
+    const auto rendered = self.preview_scene->render(
+      preview_image.attachment_info(),
+      glm::ivec2(0),
+      glm::ivec2(static_cast<i32>(self.preview_size.x), static_cast<i32>(self.preview_size.y)),
+      glm::ivec2(static_cast<i32>(self.preview_size.x), static_cast<i32>(self.preview_size.y)),
+      false
+    );
+    !rendered
+  ) {
+    OX_LOG_ERROR("failed to render the preview ({})", std::to_underlying(rendered.error()));
+  }
 
   const auto image_size = ImVec2(self.preview_size.x, self.preview_size.y);
   const auto image_cursor = ImGui::GetCursorPos();
-  UI::image(std::move(image), image_size);
+  UI::image(preview_image.view(), image_size);
 
   // An image is not an interactive item, so a drag over it would reach ImGui as a window move. The
   // invisible button claims the mouse for the orbit instead.
@@ -1880,8 +1860,7 @@ auto ParticleEditorPanel::draw_preview(this ParticleEditorPanel& self, const vuk
   ImGui::Text("Pool capacity: %u", alive_particles);
 }
 
-auto ParticleEditorPanel::on_render(this ParticleEditorPanel& self, const vuk::ImageAttachment swapchain_attachment)
-  -> void {
+auto ParticleEditorPanel::on_render(this ParticleEditorPanel& self, const SwapchainInfo& swapchain_info) -> void {
   ZoneScoped;
 
   self.sync_node_editor_scale();
@@ -1965,7 +1944,7 @@ auto ParticleEditorPanel::on_render(this ParticleEditorPanel& self, const vuk::I
     ImGuiChildFlags_Borders,
     ImGuiWindowFlags_NoScrollWithMouse
   );
-  self.draw_preview(swapchain_attachment);
+  self.draw_preview(swapchain_info);
   ImGui::EndChild();
 
   drag_splitter("##preview_splitter", self.inspector_width);

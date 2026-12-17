@@ -1,12 +1,26 @@
 local fmt_version = "12.1.0"
 local fmt_configs = { header_only = false, shared = false }
-local lua_version = "v5.4.7"
 local imgui_version = "v1.92.9b-docking"
 local simdjson_version = "v4.2.4"
+local vulkan_headers_version = "1.4.335+0"
+local vma_version = "v3.1.0"
+local unordered_dense_version = "v4.8.1"
+local svector_version = "v1.0.3"
+local tracy_version = "v0.15.0"
+local tracy_configs = {
+  tracy_enable = has_config("profile"),
+  shared = has_config("profile"),
+  on_demand = true,
+  callstack = true,
+  callstack_inlines = false,
+  code_transfer = true,
+  exit = true,
+  system_tracing = true,
+}
 
 packages = {
   ["miniaudio 0.11.25"] = {},
-  ["fastgltf-ox v0.8.0"] = { system = false, debug = is_mode("debug") },
+  ["fastgltf-ox v0.8.0+ox.1"] = { system = false, debug = is_mode("debug") },
   ["meshoptimizer v1.2"] = {},
   ["libsdl3 3.4.12"] = { configs = { x11 = true, wayland = false } },
   -- release even in debug builds, an unoptimized BC7 encoder makes every texture import crawl
@@ -35,11 +49,14 @@ packages = {
     system = false,
   },
   ["vk-bootstrap v1.4.354"] = { system = false, debug = is_mode("debug") },
-  ["vuk 2026.08.25"] = {
-    configs = {
-      debug_allocations = false,
-    },
+  ["vulkan-headers " .. vulkan_headers_version] = { system = false },
+  ["vir 2026.12.10.1"] = {
     debug = is_mode("debug"),
+    system = false,
+    -- vir's logging macros use __VA_OPT__, which MSVC's traditional preprocessor rejects
+    configs = {
+      cxflags = is_plat("windows") and (get_config("toolchain") or "msvc") == "msvc" and "/Zc:preprocessor" or nil,
+    },
   },
   ["toml++ v3.4.0"] = {
     configs = {
@@ -59,31 +76,19 @@ packages = {
       tzcnt = true,
     },
   },
-  ["tracy v0.13.1"] = {
-    configs = {
-      tracy_enable = has_config("profile"),
-      on_demand = true,
-      callstack = true,
-      callstack_inlines = false,
-      code_transfer = true,
-      exit = true,
-      system_tracing = true,
-    },
-  },
-  ["lua " .. lua_version] = {},
-  ["sol2 c1f95a773c6f8f4fde8ca3efe872e7286afe4444"] = { configs = { includes_lua = false } },
-  ["unordered_dense v4.8.1"] = {},
-  ["svector v1.0.3"] = {},
+  ["tracy " .. tracy_version] = { configs = tracy_configs },
+  ["unordered_dense " .. unordered_dense_version] = {},
+  ["svector " .. svector_version] = {},
   ["plf_colony v7.41"] = {},
   ["simdutf v8.2.0"] = {},
   ["rmlui f7b297e2c8fc44c5e85df498dbae91762c0769a5"] = {
     configs = {
       shared = false,
-      lua = true,
     },
     debug = is_mode("debug")
   },
   ["zpp_bits v4.7.1"] = {},
+  ["zstd v1.5.7"] = { system = false },
 }
 
 if has_config("tests") then
@@ -110,17 +115,6 @@ confs = {
   },
 
   {
-    package = "fmt",
-    override = "vuk.fmt",
-    configs = {
-      override = true,
-      version = fmt_version,
-      configs = fmt_configs,
-      system = false,
-    },
-  },
-
-  {
     package = "simdjson",
     override = "fastgltf-ox.simdjson",
     configs = {
@@ -131,14 +125,63 @@ confs = {
   },
 
   {
-    package = "lua",
-    override = "rmlui.lua",
+    package = "fmt",
+    override = "vir.fmt",
     configs = {
       override = true,
-      version = lua_version,
+      version = fmt_version,
+      configs = fmt_configs,
       system = false,
-    }
-  }
+    },
+  },
+
+  {
+    package = "tracy",
+    override = "vir.tracy",
+    configs = {
+      override = true,
+      version = tracy_version,
+      configs = tracy_configs,
+    },
+  },
+
+  {
+    package = "vulkan-headers",
+    override = "vir.vulkan-headers",
+    configs = {
+      override = true,
+      version = vulkan_headers_version,
+      system = false,
+    },
+  },
+
+  {
+    package = "vulkan-memory-allocator",
+    override = "vir.vulkan-memory-allocator",
+    configs = {
+      override = true,
+      version = vma_version,
+      system = false,
+    },
+  },
+
+  {
+    package = "unordered_dense",
+    override = "vir.unordered_dense",
+    configs = {
+      override = true,
+      version = unordered_dense_version,
+    },
+  },
+
+  {
+    package = "svector",
+    override = "vir.svector",
+    configs = {
+      override = true,
+      version = svector_version,
+    },
+  },
 }
 
 function require_packages()

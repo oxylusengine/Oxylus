@@ -2,6 +2,7 @@
 #include <Core/AppCommandLineArgs.hpp>
 #include <ResourceCompiler.hpp>
 #include <charconv>
+#include <cstdlib>
 #include <fmt/base.h>
 #include <fmt/std.h>
 #include <fstream>
@@ -29,9 +30,16 @@ auto print_help() -> void {
   print_command("silent", "Do not output anything to the console.");
   print_command("config \"path\"", "TOML config file with resources to compile.");
   print_command("cook-assets \"path\"", "Asset directory to cook for a game build, into `--output`.");
+  print_command("force", "With `--cook-assets`, cook every asset again instead of only the ones that changed.");
   print_command("output \"path\"", "Output path for compiled resources. Overrides config file output.");
+  print_command("debug-symbols", "Keep shader debug info in the SPIR-V, whatever the config says.");
   print_command("include-dir \"path\"", "Extra shader search path, appended to every session. Repeatable.");
   print_command("threads N", "Number of compile workers. Defaults to the hardware concurrency.");
+  print_command(
+    "memory-budget GB",
+    "Memory a model cook may spend on meshes in flight, in GB, fractions allowed (0.5 is fine). A mesh bigger than "
+    "this still cooks, alone. Defaults to half of the physical memory. The pack is the same whatever the budget."
+  );
   print_command("gpu-layout \"path\"", "Write layout static_asserts for a shared Slang module to `--output`.");
 }
 
@@ -103,11 +111,11 @@ static auto cook_assets(const AppCommandLineArgs& args, rc::Session& session, co
     output_arg = args.get(output_argi.value() + 1);
   }
   if (!assets_arg.has_value() || !output_arg.has_value()) {
-    log("Usage: `rcli --cook-assets <assets dir> --output <cooked dir>`");
+    log("Usage: `rcli --cook-assets <assets dir> --output <cooked dir> [--force]`");
     return 1;
   }
 
-  const auto succeeded = rc::cook_assets(session, assets_arg->arg_str, output_arg->arg_str);
+  const auto succeeded = rc::cook_assets(session, assets_arg->arg_str, output_arg->arg_str, args.contains("--force"));
 
   // errors print even when silent, a failed build step has to say why
   const auto diagnostics = session.take_diagnostics();
@@ -163,6 +171,28 @@ auto main(i32 argc, c8** argv) -> i32 {
     }
 
     session_info.thread_count = static_cast<u32>(thread_count);
+  }
+
+  auto budget_argi = args.get_index("--memory-budget");
+  if (budget_argi.has_value()) {
+    auto budget_arg = args.get(budget_argi.value() + 1);
+    if (!budget_arg.has_value()) {
+      log("Specify a size in GB after `--memory-budget`.");
+      return 1;
+    }
+
+    // strtod, since floating point `from_chars` isn't in every standard library the project builds with
+    const auto budget_text = std::string(budget_arg->arg_str);
+    auto* budget_end = static_cast<c8*>(nullptr);
+    const auto budget_gb = std::strtod(budget_text.c_str(), &budget_end);
+    const auto budget_bytes = budget_gb * static_cast<f64>(1_u64 << 30);
+    // 2^63 bytes, comfortably past any machine and still a u64 after the conversion
+    if (budget_end != budget_text.c_str() + budget_text.size() || !(budget_bytes >= 1.0) || budget_bytes >= 9.0e18) {
+      log(fmt::format("Error: `--memory-budget` expects a positive size in GB, got '{}'.", budget_arg->arg_str));
+      return 1;
+    }
+
+    session_info.memory_budget = static_cast<u64>(budget_bytes);
   }
 
   auto session = rc::Session::create(session_info);
@@ -234,6 +264,8 @@ auto main(i32 argc, c8** argv) -> i32 {
   }
 
   auto config_dir = std::filesystem::absolute(config_path).parent_path();
+  // on top of the config's `debug_symbols`, so a debug build keeps them without editing the toml
+  const auto debug_symbols = args.contains("--debug-symbols");
 
   for (const auto& shader_session : config->shader_sessions) {
     auto root = (config_dir / shader_session.root_directory).lexically_normal();
@@ -252,6 +284,7 @@ auto main(i32 argc, c8** argv) -> i32 {
         .root_directory = root,
         .include_directories = std::move(include_dirs),
         .optimization_level = shader_session.optimization_level,
+        .debug_symbols = shader_session.debug_symbols || debug_symbols,
         .definitions = shader_session.definitions,
       },
     };

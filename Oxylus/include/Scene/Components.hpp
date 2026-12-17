@@ -1,14 +1,26 @@
 #pragma once
 
 #include <flecs.h>
+#include <string>
 
+#include "Asset/AssetHandle.hpp"
 #include "Audio/AudioEngine.hpp"
 #include "Core/UUID.hpp"
-#include "Render/GPU/Shared.hpp"
 #include "Scene/ComponentReflection.hpp"
+#include "Scene/SceneGPU.hpp"
 #include "Utils/OxMath.hpp"
 
 namespace ox {
+class AudioSource;
+class Texture;
+struct Skeleton;
+struct AnimationClip;
+struct Model;
+struct Material;
+struct ParticleSystem;
+struct Cinematic;
+struct TerrainEdits;
+
 OX_COMPONENT(networked)
 struct TransformComponent {
   glm::vec3 position = {};
@@ -20,6 +32,7 @@ struct TransformComponent {
   }
 };
 
+// a bitmask, bit 0 is the default layer
 OX_COMPONENT()
 struct LayerComponent {
   u16 layer = 1;
@@ -28,9 +41,9 @@ struct LayerComponent {
 // Rendering
 OX_COMPONENT()
 struct MeshComponent {
-  OX_FIELD(asset = Model) UUID model_uuid = {};
+  AssetHandle<Model> model_uuid = {};
   u32 mesh_index = {};
-  OX_FIELD(asset = Material) UUID material_uuid = {};
+  AssetHandle<Material> material_uuid = {};
   bool cast_shadows = true;
 
   OX_TRANSIENT AABB baked_aabb = {};
@@ -40,13 +53,13 @@ struct MeshComponent {
 // the pose comes from the nearest ancestor carrying an AnimatorComponent
 OX_COMPONENT()
 struct SkinnedMeshComponent {
-  OX_FIELD(asset = Skeleton) UUID skeleton_uuid = {};
+  AssetHandle<Skeleton> skeleton_uuid = {};
 };
 
 // assigning a different `clip_uuid` crossfades from whatever is playing
 OX_COMPONENT()
 struct AnimatorComponent {
-  OX_FIELD(asset = Animation) UUID clip_uuid = {};
+  AssetHandle<AnimationClip> clip_uuid = {};
   f32 speed = 1.0f;
   f32 blend_time = 0.2f;
   bool loop = true;
@@ -56,7 +69,7 @@ struct AnimatorComponent {
 // drives a Cinematic asset's camera and property tracks against this scene
 OX_COMPONENT()
 struct CinematicPlayerComponent {
-  OX_FIELD(asset = Cinematic) UUID cinematic_uuid = {};
+  AssetHandle<Cinematic> cinematic_uuid = {};
   f32 speed = 1.0f;
   bool loop = false;
   bool play_on_awake = false;
@@ -70,7 +83,7 @@ struct SpriteComponent {
   u32 layer = 0;
   bool sort_y = true;
   bool flip_x = false;
-  OX_FIELD(asset = Material) UUID material = {};
+  AssetHandle<Material> material = {};
 
   OX_TRANSIENT AABB rect = {};
 };
@@ -85,6 +98,10 @@ struct SpriteAnimationComponent {
   glm::vec2 frame_size = {};
 
   OX_TRANSIENT float current_time = 0.f;
+  // the current frame's rect in the albedo texture, as a share of its uv. Written by
+  // sprite_animation_update and never saved, so the shared material stays untouched
+  OX_TRANSIENT glm::vec2 frame_uv_size = {1.0f, 1.0f};
+  OX_TRANSIENT glm::vec2 frame_uv_offset = {0.0f, 0.0f};
 
   void reset() { current_time = 0.f; }
 
@@ -166,7 +183,7 @@ struct CameraComponent {
 
 OX_COMPONENT()
 struct ParticleSystemComponent {
-  OX_FIELD(asset = ParticleSystem) UUID particle_system = {};
+  AssetHandle<ParticleSystem> particle_system = {};
   bool play_on_awake = true;
   f32 simulation_speed = 1.0f;
   u32 seed = 0;
@@ -209,6 +226,12 @@ struct LightComponent {
   f32 clipmap_selection_bias = -0.5f;
 };
 
+// enables screen-space contact shadows for the light on this entity
+OX_COMPONENT(name = "ContactShadows")
+struct ContactShadowsComponent {
+  f32 strength = 1.0f;
+};
+
 OX_COMPONENT()
 struct ProbeVolumeComponent {
   glm::uvec3 probe_counts = {32, 32, 32};
@@ -218,11 +241,76 @@ struct ProbeVolumeComponent {
   bool follow_camera = true;
 };
 
+// projects `material` along the entity's -Z through a unit box scaled by its transform
+OX_COMPONENT()
+struct DecalComponent {
+  AssetHandle<Material> material = {};
+  f32 opacity = 1.0f;
+  // higher draws over lower
+  i32 sort_order = 0;
+  // degrees between the surface normal and the decal's +Z
+  f32 angle_fade_start = 60.0f;
+  f32 angle_fade_end = 80.0f;
+  // fraction of the box depth faded out at its front and back
+  f32 depth_fade = 0.1f;
+  // only lands on entities whose LayerComponent shares a bit with this
+  u16 layer_mask = ~0_u16;
+  bool affect_albedo = true;
+  bool affect_normal = true;
+  bool affect_metallic_roughness = true;
+  bool affect_emissive = false;
+};
+
+// the first enabled one in the scene applies, its densest point is the entity's world height
+OX_COMPONENT()
+struct HeightFogComponent {
+  // extinction per meter at the base height
+  f32 density = 0.02f;
+  // per meter above the base, the fog thins by 1/e every 1 / falloff meters
+  f32 height_falloff = 0.2f;
+  // tints everything the fog scatters
+  glm::vec3 albedo = {0.8f, 0.85f, 0.9f};
+  // radiance the fog scatters toward the eye from the sky, before albedo
+  f32 ambient_intensity = 1.0f;
+  f32 sun_scattering = 1.0f;
+  // Henyey-Greenstein g, positive glows toward the sun
+  f32 anisotropy = 0.6f;
+  f32 start_distance = 0.0f;
+  f32 max_opacity = 1.0f;
+  // the sky is fogged as if it were this far away, 0 leaves it clear
+  f32 sky_distance = 5000.0f;
+  // froxel fog out to volumetric_distance, with shadowed sunlight, point and spot lights and FogVolumeComponents.
+  // the analytic fog takes over past it
+  bool volumetric = false;
+  f32 volumetric_distance = 96.0f;
+  // share of the previous frame kept, higher is smoother and slower to follow changes
+  f32 volumetric_history_weight = 0.9f;
+  f32 local_light_scattering = 1.0f;
+};
+
+// more fog inside the entity's unit box scaled by its transform, drawn only by volumetric HeightFogComponent fog
+OX_COMPONENT()
+struct FogVolumeComponent {
+  // extinction per meter
+  f32 density = 0.1f;
+  glm::vec3 albedo = {1.0f, 1.0f, 1.0f};
+  // light the fog gives off per meter, for glowing smoke or mist
+  glm::vec3 emissive = {0.0f, 0.0f, 0.0f};
+  // fraction of the box faded in from each face
+  f32 edge_fade = 0.2f;
+  // world size of the noise's features, 0 keeps the box uniform
+  f32 noise_scale = 4.0f;
+  // 0 leaves the density whole, 1 carves the box into separate wisps
+  f32 noise_strength = 0.6f;
+  // meters per second the noise drifts through the box
+  glm::vec3 wind = {0.5f, 0.0f, 0.2f};
+};
+
 OX_COMPONENT()
 struct SkyComponent {
   glm::vec4 solid_color = glm::vec4{0.f, 0.f, 0.f, 1.0f};
   glm::vec3 ambient_color = glm::vec3{0.03f};
-  OX_FIELD(asset = Texture) UUID texture = {};
+  AssetHandle<Texture> texture = {};
 };
 
 OX_COMPONENT()
@@ -257,12 +345,12 @@ struct TerrainComponent {
   f32 altitude_snow_begin = 0.7f;
   f32 altitude_snow_end = 0.85f;
 
-  OX_FIELD(asset = Terrain) UUID terrain_edits = {};
+  AssetHandle<TerrainEdits> terrain_edits = {};
 
-  OX_FIELD(asset = Texture) UUID layer_grass = {};
-  OX_FIELD(asset = Texture) UUID layer_rock = {};
-  OX_FIELD(asset = Texture) UUID layer_drainage = {};
-  OX_FIELD(asset = Texture) UUID layer_snow = {};
+  AssetHandle<Material> layer_grass = {};
+  AssetHandle<Material> layer_rock = {};
+  AssetHandle<Material> layer_drainage = {};
+  AssetHandle<Material> layer_snow = {};
   // World-space size, in metres, of one tile of each layer texture.
   f32 layer_tiling = 8.0f;
   // Slope above which triplanar projection takes over, so cliffs do not stretch.
@@ -274,21 +362,30 @@ struct TerrainComponent {
   f32 collision_restitution = 0.0f;
 };
 
+struct DensityProfileLayer {
+  f32 width = 0.0f;
+  f32 exp_term = 0.0f;
+  f32 exp_scale = 0.0f;
+  f32 linear_term = 0.0f;
+  f32 constant_term = 0.0f;
+};
+
 OX_COMPONENT()
 struct AtmosphereComponent {
-  glm::vec3 rayleigh_scattering = {5.802f, 13.558f, 33.100f};
-  f32 rayleigh_density = 8.0;
+  glm::vec3 rayleigh_scattering = {6.604931f, 12.344918f, 39.412623f};
   glm::vec3 mie_scattering = {3.996f, 3.996f, 3.996f};
-  f32 mie_density = 1.2f;
   f32 mie_extinction = 4.44f;
   f32 mie_asymmetry = 3.6f;
-  f32 mie_haze_amount = 0.7f;
-  f32 mie_haze_scale_height = 11.0f;
-  glm::vec3 ozone_absorption = {0.650f, 1.881f, 0.085f};
-  f32 ozone_height = 25.0f;
-  f32 ozone_thickness = 15.0f;
+  glm::vec3 ozone_absorption = {1.29072f, 2.54036f, 0.0f};
+  f32 base_altitude_km = 6.0f;
   f32 aerial_perspective_start_km = 8.0f;
   f32 aerial_perspective_exposure = 1.0f;
+  DensityProfileLayer rayleigh_layer_0 = {23.1f, 2.0f, -0.325f, 0.0f, 0.166f};
+  DensityProfileLayer rayleigh_layer_1 = {100.0f, 0.0f, -0.085f, 0.0f, 0.021f};
+  DensityProfileLayer mie_layer_0 = {11.0f, 1.19f, -0.530f, 0.0f, 0.266f};
+  DensityProfileLayer mie_layer_1 = {74.7f, 0.730f, -0.090f, 0.0f, 0.0f};
+  DensityProfileLayer ozone_layer_0 = {52.9f, 0.00182376393f, 0.122f, 0.0f, 0.0f};
+  DensityProfileLayer ozone_layer_1 = {52.2f, 20.6245170027f, -0.06666666666f, 0.0f, 0.0f};
 };
 
 OX_COMPONENT()
@@ -333,6 +430,26 @@ struct ScreenFadeComponent {
 OX_COMPONENT()
 struct TonemappingComponent {
   GPU::TonemapType tonemap_type = GPU::TonemapType::AgX;
+  f32 max_brightness = 1.0f;
+  f32 contrast = 1.0f;
+  f32 linear_start = 0.22f;
+  f32 linear_length = 0.4f;
+  f32 black_tightness = 1.33f;
+  f32 pedestal = 0.0f;
+  f32 hue_preservation = 0.0f;
+};
+
+OX_COMPONENT()
+struct ColorGradingComponent {
+  f32 temperature = 6500.0f;
+  f32 tint = 0.0f;
+  f32 saturation = 1.0f;
+  f32 contrast = 1.0f;
+  glm::vec3 lift = {0.0f, 0.0f, 0.0f};
+  glm::vec3 gamma = {1.0f, 1.0f, 1.0f};
+  glm::vec3 gain = {1.0f, 1.0f, 1.0f};
+  AssetHandle<Texture> lut = {};
+  f32 lut_contribution = 1.0f;
 };
 
 // Physics
@@ -425,7 +542,8 @@ struct CylinderColliderComponent {
   f32 restitution = 0.0f;
 };
 
-// Collides against the triangles of the entity's MeshComponent. Jolt's triangle mesh shape has no
+// Collides against the triangles of the entity's MeshComponent, or on an entity without one (a spawned
+// model's root), of the MeshComponents of its children. Jolt's triangle mesh shape has no
 // inertia, so it only works on a Static or Kinematic body: set `convex` for a Dynamic one and the
 // mesh is replaced by its convex hull.
 OX_COMPONENT()
@@ -484,6 +602,8 @@ struct VehicleWheelComponent {
 
   f32 radius = 0.5f;
   f32 width = 0.3f;
+  // scales the tyre's friction, read every physics step so it can change mid drive
+  f32 grip = 1.0f;
 
   f32 suspension_min_length = 0.3f;
   f32 suspension_max_length = 0.5f;
@@ -544,7 +664,8 @@ struct CharacterControllerComponent {
 // Audio
 OX_COMPONENT()
 struct AudioSourceComponent {
-  OX_FIELD(asset = Audio) UUID audio_source = {};
+  // read only from C#, `Audio.SetSound` is what swaps it
+  AssetHandle<AudioSource> audio_source = {};
 
   u32 attenuation_model = AudioEngine::AttenuationModelType::Inverse;
   f32 volume = 1.0f;
@@ -573,6 +694,12 @@ struct AudioListenerComponent {
   f32 cone_inner_angle = glm::radians(360.0f);
   f32 cone_outer_angle = glm::radians(360.0f);
   f32 cone_outer_gain = 0.0f;
+};
+
+// a C# behaviour, `type_name` is the class's full name, like "Game.Spinner"
+OX_COMPONENT()
+struct ScriptComponent {
+  std::string type_name = {};
 };
 
 struct Hidden {};

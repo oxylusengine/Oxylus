@@ -2,7 +2,6 @@
 
 #include <imgui_internal.h>
 
-#include "AssetManagerPanel.hpp"
 #include "EditorPanelState.hpp"
 #include "Scene/Scene.hpp"
 #include "Utils/SceneManager.hpp"
@@ -21,7 +20,6 @@ public:
   };
 
   SelectedEntity selected_entity_ = {};
-  const UUID* selected_script_ = nullptr;
 
   bool table_hovered_ = false;
   bool table_hovered_scripts = false;
@@ -35,24 +33,30 @@ public:
   SceneHierarchyPanel();
 
   auto on_update(this SceneHierarchyPanel& self) -> void;
-  auto on_render(this SceneHierarchyPanel& self, vuk::ImageAttachment swapchain_attachment) -> void;
+  auto on_render(this SceneHierarchyPanel& self, const SwapchainInfo& swapchain_info) -> void;
 
   auto set_scene(this SceneHierarchyPanel& self, EditorScene* scene) -> void;
   auto get_scene(this const SceneHierarchyPanel& self) -> EditorScene*;
+  auto find_component(this SceneHierarchyPanel& self, flecs::entity component) -> void;
 
 private:
+  enum class EntityView : u8 { Hierarchy, SearchResult };
+
   EditorScene* current_scene = nullptr;
   Scene* scene_ = nullptr;
 
   ImGuiTextFilter scripts_filter_;
   ImGuiTextFilter entities_filter_;
+  flecs::entity search_root_ = {};
+  usize selected_suggestion_ = 0;
+  bool focus_search_ = false;
 
-  AssetBrowser script_picker_ = {};
-  bool script_picker_open_ = false;
+  auto draw_entity_search(this SceneHierarchyPanel& self) -> void;
 
   auto draw_entity_node(
     this SceneHierarchyPanel& self,
     flecs::entity entity,
+    EntityView view = EntityView::Hierarchy,
     u32 depth = 0,
     bool force_expand_tree = false,
     bool is_part_of_prefab = false
@@ -60,6 +64,5 @@ private:
 
   auto draw_entities_context_menu(this SceneHierarchyPanel& self) -> void;
   auto draw_scripts_context_menu(this SceneHierarchyPanel& self) -> void;
-  auto draw_script_picker(this SceneHierarchyPanel& self) -> void;
 };
 } // namespace ox

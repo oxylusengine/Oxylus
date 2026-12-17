@@ -2,19 +2,34 @@
 
 #include <algorithm>
 #include <ankerl/svector.h>
-#include <vuk/runtime/CommandBuffer.hpp>
+#include <bit>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <numeric>
+#include <ranges>
+#include <vir/RenderGraph.hpp>
+#include <vir/Types.hpp>
 
 #include "Asset/AssetManager.hpp"
-#include "Asset/Model.hpp"
 #include "Asset/Texture.hpp"
 #include "Core/App.hpp"
+#include "Core/Base.hpp"
 #include "Core/Enum.hpp"
+#include "Memory/SlotMap.hpp"
 #include "Memory/Stack.hpp"
+#include "Render/BoundingVolume.hpp"
+#include "Render/Camera.hpp"
 #include "Render/DebugRenderer.hpp"
 #include "Render/RenderContext.hpp"
-#include "Render/Utils/VukCommon.hpp"
+#include "Render/Utils/PushConstants.hpp"
+#include "Render/Utils/Samplers.hpp"
+#include "RendererInstanceQueries.hpp"
+#include "Scene/Components.hpp"
+#include "Scene/Scene.hpp"
 #include "Scene/SceneGPU.hpp"
 #include "Utils/Log.hpp"
+#include "Utils/Timer.hpp"
 
 namespace ox {
 struct PendingLight {
@@ -37,25 +52,141 @@ struct ShadowSlotStats {
 // prevent slot churn near frustum and priority boundaries
 constexpr static f32 SHADOW_SLOT_HYSTERESIS = 1.25f;
 
-static auto to_lut_size(const vuk::Extent3D& extent) -> glm::ivec3 {
+static auto is_sssr_debug_view(GPU::DebugView debug_view) -> bool {
+  switch (debug_view) {
+    case GPU::DebugView::SSSRReflection :
+    case GPU::DebugView::SSSRConfidence :
+    case GPU::DebugView::SSSRVariance   :
+    case GPU::DebugView::SSSRSampleCount: return true;
+    default                             : return false;
+  }
+}
+
+static auto to_lut_size(const vir::Extent3D& extent) -> glm::ivec3 {
   return {static_cast<i32>(extent.width), static_cast<i32>(extent.height), static_cast<i32>(extent.depth)};
 }
 
+static auto density_profile_layers_equal(const GPU::DensityProfileLayer& a, const GPU::DensityProfileLayer& b) -> bool {
+  return a.width == b.width && a.exp_term == b.exp_term && a.exp_scale == b.exp_scale &&
+         a.linear_term == b.linear_term && a.constant_term == b.constant_term;
+}
+
 static auto atmosphere_lut_inputs_equal(const GPU::Atmosphere& a, const GPU::Atmosphere& b) -> bool {
-  return a.rayleigh_scatter == b.rayleigh_scatter &&           //
-         a.rayleigh_density == b.rayleigh_density &&           //
-         a.mie_scatter == b.mie_scatter &&                     //
-         a.mie_density == b.mie_density &&                     //
-         a.mie_extinction == b.mie_extinction &&               //
-         a.mie_asymmetry == b.mie_asymmetry &&                 //
-         a.mie_haze_amount == b.mie_haze_amount &&             //
-         a.mie_haze_scale_height == b.mie_haze_scale_height && //
-         a.ozone_absorption == b.ozone_absorption &&           //
-         a.ozone_height == b.ozone_height &&                   //
-         a.ozone_thickness == b.ozone_thickness &&             //
-         a.terrain_albedo == b.terrain_albedo &&               //
-         a.planet_radius == b.planet_radius &&                 //
-         a.atmos_radius == b.atmos_radius;
+  return a.rayleigh_scatter == b.rayleigh_scatter &&                             //
+         a.mie_scatter == b.mie_scatter &&                                       //
+         a.mie_extinction == b.mie_extinction &&                                 //
+         a.mie_asymmetry == b.mie_asymmetry &&                                   //
+         a.ozone_absorption == b.ozone_absorption &&                             //
+         a.terrain_albedo == b.terrain_albedo &&                                 //
+         a.planet_radius == b.planet_radius &&                                   //
+         a.atmos_radius == b.atmos_radius &&                                     //
+         density_profile_layers_equal(a.rayleigh_layer_0, b.rayleigh_layer_0) && //
+         density_profile_layers_equal(a.rayleigh_layer_1, b.rayleigh_layer_1) && //
+         density_profile_layers_equal(a.mie_layer_0, b.mie_layer_0) &&           //
+         density_profile_layers_equal(a.mie_layer_1, b.mie_layer_1) &&           //
+         density_profile_layers_equal(a.ozone_layer_0, b.ozone_layer_0) &&       //
+         density_profile_layers_equal(a.ozone_layer_1, b.ozone_layer_1);
+}
+
+static auto to_gpu_layer(const DensityProfileLayer& layer) -> GPU::DensityProfileLayer {
+  return {
+    .width = layer.width,
+    .exp_term = layer.exp_term,
+    .exp_scale = layer.exp_scale,
+    .linear_term = layer.linear_term,
+    .constant_term = layer.constant_term,
+  };
+}
+
+static auto sample_density_profile(
+  const GPU::DensityProfileLayer& layer_0, const GPU::DensityProfileLayer& layer_1, f32 height
+) -> f32 {
+  const auto& layer = height < layer_0.width ? layer_0 : layer_1;
+  const auto density = layer.exp_term * std::exp(layer.exp_scale * height) + layer.linear_term * height +
+                       layer.constant_term;
+  const auto is_inside = height < layer_0.width + layer_1.width;
+  return is_inside ? std::max(density, 0.0f) : 0.0f;
+}
+
+static auto integrate_density_layer(const GPU::DensityProfileLayer& layer, f32 start, f32 end) -> f32 {
+  const auto is_exponential = std::abs(layer.exp_scale) > 1e-6f;
+  const auto exp_integral = is_exponential
+                              ? layer.exp_term * (std::exp(layer.exp_scale * end) - std::exp(layer.exp_scale * start)) /
+                                  layer.exp_scale
+                              : layer.exp_term * (end - start);
+  return exp_integral + 0.5f * layer.linear_term * (end * end - start * start) + layer.constant_term * (end - start);
+}
+
+// same as average_density_profile in sky.slang
+static auto average_density_profile(
+  const GPU::DensityProfileLayer& layer_0, const GPU::DensityProfileLayer& layer_1, f32 altitude_a, f32 altitude_b
+) -> f32 {
+  const auto low = std::min(altitude_a, altitude_b);
+  const auto high = std::max(altitude_a, altitude_b);
+  const auto span = high - low;
+  if (span <= 1e-4f) {
+    return sample_density_profile(layer_0, layer_1, 0.5f * (low + high));
+  }
+
+  const auto layer_0_end = layer_0.width;
+  const auto layer_1_end = layer_0.width + layer_1.width;
+  const auto integral = integrate_density_layer(layer_0, std::min(low, layer_0_end), std::min(high, layer_0_end)) +
+                        integrate_density_layer(
+                          layer_1,
+                          std::clamp(low, layer_0_end, layer_1_end),
+                          std::clamp(high, layer_0_end, layer_1_end)
+                        );
+  return std::max(integral / span, 0.0f);
+}
+
+// the same integral the sky_transmittance pass bakes, over MediumScattering in sky.slang, so the fog's sun
+// matches what surfaces get from the LUT. One ray a frame, so it runs on the host where every shader can share it
+static auto sun_transmittance(const GPU::Atmosphere& atmosphere, f32 eye_radius, f32 sun_cos_theta) -> glm::vec3 {
+  constexpr auto STEP_COUNT = 64;
+
+  const auto origin = glm::vec3(0.0f, eye_radius, 0.0f);
+  const auto direction = glm::vec3(
+    std::sqrt(std::max(1.0f - sun_cos_theta * sun_cos_theta, 0.0f)),
+    sun_cos_theta,
+    0.0f
+  );
+  // the ray starts inside the atmosphere, so the far root is where it leaves
+  const auto b = glm::dot(origin, direction);
+  const auto c = glm::dot(origin, origin) - atmosphere.atmos_radius * atmosphere.atmos_radius;
+  const auto step = (-b + std::sqrt(std::max(b * b - c, 0.0f))) / static_cast<f32>(STEP_COUNT);
+
+  auto optical_depth = glm::vec3(0.0f);
+  auto start_height = std::max(eye_radius - atmosphere.planet_radius, 0.0f);
+  for (auto i = 0; i < STEP_COUNT; i++) {
+    const auto position = origin + direction * (static_cast<f32>(i + 1) * step);
+    const auto end_height = std::max(glm::length(position) - atmosphere.planet_radius, 0.0f);
+    const auto rayleigh = average_density_profile(
+      atmosphere.rayleigh_layer_0,
+      atmosphere.rayleigh_layer_1,
+      start_height,
+      end_height
+    );
+    const auto mie = average_density_profile(atmosphere.mie_layer_0, atmosphere.mie_layer_1, start_height, end_height);
+    const auto
+      ozone = average_density_profile(atmosphere.ozone_layer_0, atmosphere.ozone_layer_1, start_height, end_height);
+    start_height = end_height;
+    optical_depth += (atmosphere.rayleigh_scatter * rayleigh + glm::vec3(atmosphere.mie_extinction * mie) +
+                      atmosphere.ozone_absorption * ozone) *
+                     step;
+  }
+
+  return glm::exp(-optical_depth);
+}
+
+static auto radical_inverse(u32 index, u32 base) -> f32 {
+  auto result = 0.0f;
+  auto fraction = 1.0f / static_cast<f32>(base);
+  for (; index > 0; index /= base) {
+    result += static_cast<f32>(index % base) * fraction;
+    fraction /= static_cast<f32>(base);
+  }
+
+  return result;
 }
 
 static auto shadow_light_priority(const GPU::Light& light) -> f32 {
@@ -179,145 +310,357 @@ static auto assign_shadow_slots(
   return stats;
 }
 
-auto bind_vsm_pointspot_spec_constants(vuk::CommandBuffer& cmd) -> vuk::CommandBuffer& {
-  return cmd.specialize_constants(50, RMVSMContext::POINT_SPOT_IMAGE_RESOLUTION)
-    .specialize_constants(51, RMVSMContext::POINT_SPOT_PAGE_TABLE_SIZE)
-    .specialize_constants(52, RMVSMContext::POINT_SPOT_MIP_COUNT)
-    .specialize_constants(53, RMVSMContext::PAGE_SIZE)
-    .specialize_constants(54, RMVSMContext::PHYSICAL_PAGE_TABLE_SIZE);
+auto bind_vsm_pointspot_spec_constants(vir::Module& module) -> vir::Module& {
+  return module.specialize_constant(50, RMVSMContext::POINT_SPOT_IMAGE_RESOLUTION)
+    .specialize_constant(51, RMVSMContext::POINT_SPOT_PAGE_TABLE_SIZE)
+    .specialize_constant(52, RMVSMContext::POINT_SPOT_MIP_COUNT)
+    .specialize_constant(53, RMVSMContext::PAGE_SIZE)
+    .specialize_constant(54, RMVSMContext::PHYSICAL_PAGE_TABLE_SIZE)
+    .specialize_constant(55, RMVSMContext::DIRECTIONAL_PAGE_TABLE_SIZE);
 }
 
-template <typename T>
-auto update_projected_transform_buffer(
-  auto& render_context,
-  std::span<GPU::Transforms> gpu_transforms,
-  std::span<GPU::TransformID> dirty_transform_ids,
-  vuk::Unique<vuk::Buffer>& buffer,
-  vuk::Value<vuk::Buffer>& prepared_buffer,
-  auto projection,
-  std::string_view buffer_name,
-  std::string_view pass_name
+// between frames, scene buffers are only read, state the GPU carries over is read and written, and
+// structures are traversed. A frame imports each at its rest and exports it back there
+constexpr static auto SCENE_BUFFER_REST = vir::Access::MemoryRead;
+constexpr static auto GPU_STATE_REST = vir::Access::MemoryRW;
+constexpr static auto STRUCTURE_REST = vir::Access::AccelerationStructureBuildRW | vir::Access::RayTracingRead |
+                                       vir::Access::ComputeAccelerationStructureRead;
+constexpr static auto TEXTURE_REST = vir::Access::FragmentSampled;
+constexpr static auto TERRAIN_HEIGHT_REST = vir::Access::ComputeSampled;
+constexpr static auto TERRAIN_EDIT_REST = vir::Access::ComputeRW;
+constexpr static auto TRANSIENT_BUFFER_USAGE = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                                               VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+                                               VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+// programs kept per instance, enough to flip between a few shapes without recompiling
+constexpr static usize MAX_FRAME_PROGRAMS = 4;
+constexpr static usize EVICTED_SHAPE_HISTORY = 8;
+
+// true when the buffer was (re)allocated, which leaves it undefined
+static auto ensure_buffer(RenderContext& render_context, BufferID& id, u64 size, std::string_view name) -> bool {
+  const auto resized = render_context.resize_buffer(id, std::max<u64>(size, 16), name);
+  if (!resized) {
+    OX_LOG_ERROR("failed to allocate {}", name);
+    return false;
+  }
+
+  return *resized;
+}
+
+static auto reset_frame_data(FrameData& data) -> void {
+  auto transforms_world = std::move(data.transforms_world);
+  auto transforms_previous = std::move(data.transforms_previous);
+  auto transform_runs = std::move(data.transform_runs);
+  auto mesh_instance_runs = std::move(data.mesh_instance_runs);
+  auto meshes = std::move(data.meshes);
+  auto mesh_instances = std::move(data.mesh_instances);
+  auto blas_addresses = std::move(data.blas_addresses);
+  auto skinned_blas_addresses = std::move(data.skinned_blas_addresses);
+  auto skinning_transforms = std::move(data.skinning_transforms);
+  auto skinning_transform_runs = std::move(data.skinning_transform_runs);
+  auto lights = std::move(data.lights);
+  auto dirty_mesh_instances = std::move(data.dirty_mesh_instances);
+  auto removed_mesh_bounds = std::move(data.removed_mesh_bounds);
+  auto skin_jobs = std::move(data.skin_jobs);
+  auto particle_instructions = std::move(data.particle_instructions);
+  auto particle_constants = std::move(data.particle_constants);
+
+  data = {};
+
+  const auto restore = [](auto& dst, auto& src) -> void {
+    src.clear();
+    dst = std::move(src);
+  };
+  restore(data.transforms_world, transforms_world);
+  restore(data.transforms_previous, transforms_previous);
+  restore(data.transform_runs, transform_runs);
+  restore(data.mesh_instance_runs, mesh_instance_runs);
+  restore(data.meshes, meshes);
+  restore(data.mesh_instances, mesh_instances);
+  restore(data.blas_addresses, blas_addresses);
+  restore(data.skinned_blas_addresses, skinned_blas_addresses);
+  restore(data.skinning_transforms, skinning_transforms);
+  restore(data.skinning_transform_runs, skinning_transform_runs);
+  restore(data.lights, lights);
+  restore(data.dirty_mesh_instances, dirty_mesh_instances);
+  restore(data.removed_mesh_bounds, removed_mesh_bounds);
+  restore(data.skin_jobs, skin_jobs);
+  restore(data.particle_instructions, particle_instructions);
+  restore(data.particle_constants, particle_constants);
+}
+
+template <typename T, typename Projection>
+static auto project_transforms(
+  std::span<const GPU::Transforms> transforms,
+  std::span<const u32> indices,
+  bool is_full,
+  std::vector<T>& dst,
+  Projection&& projection
 ) -> void {
-  memory::ScopedStack stack;
-
-  constexpr auto full_rebuild_dirty_threshold = 0.4;
-
-  const auto element_count = gpu_transforms.size();
-  constexpr auto element_size = sizeof(T);
-  const auto rebuild_needed = !buffer || buffer->size < gpu_transforms.size_bytes();
-
-  buffer = render_context.resize_buffer(std::move(buffer), vuk::MemoryUsage::eGPUonly, gpu_transforms.size_bytes());
-  if (dirty_transform_ids.empty()) {
-    if (buffer) {
-      prepared_buffer = vuk::acquire_buf(buffer_name, *buffer, vuk::Access::eMemoryRead);
+  if (is_full) {
+    dst.reserve(transforms.size());
+    for (const auto& transform : transforms) {
+      dst.push_back(projection(transform));
     }
 
     return;
   }
 
-  auto unique_indices = stack.alloc<u32>(dirty_transform_ids.size());
-  for (const auto& [unique_index, dirty_id] : std::views::zip(unique_indices, dirty_transform_ids)) {
+  dst.reserve(indices.size());
+  for (const auto index : indices) {
+    dst.push_back(projection(transforms[index]));
+  }
+}
+
+static auto prepare_transforms(
+  RenderContext& render_context,
+  std::span<const GPU::Transforms> transforms,
+  std::span<const GPU::TransformID> dirty_ids,
+  BufferID& world_buffer,
+  BufferID& previous_buffer,
+  FrameData& data
+) -> void {
+  ZoneScoped;
+  memory::ScopedStack stack;
+
+  constexpr auto full_rebuild_dirty_threshold = 0.4;
+  const auto element_count = transforms.size();
+  const auto is_world_reallocated = ensure_buffer(
+    render_context,
+    world_buffer,
+    element_count * sizeof(GPU::TransformWorld),
+    "transforms world"
+  );
+  const auto is_previous_reallocated = ensure_buffer(
+    render_context,
+    previous_buffer,
+    element_count * sizeof(GPU::TransformPrevious),
+    "transforms previous"
+  );
+  const auto is_reallocated = is_world_reallocated || is_previous_reallocated;
+  if (element_count == 0 || (dirty_ids.empty() && !is_reallocated)) {
+    return;
+  }
+
+  auto unique_indices = stack.alloc<u32>(dirty_ids.size());
+  for (const auto& [unique_index, dirty_id] : std::views::zip(unique_indices, dirty_ids)) {
     unique_index = SlotMap_decode_id(dirty_id).index;
   }
   std::sort(unique_indices.begin(), unique_indices.end());
   const auto unique_end = std::unique(unique_indices.begin(), unique_indices.end());
   unique_indices = unique_indices.first(static_cast<usize>(unique_end - unique_indices.begin()));
 
-  if (rebuild_needed || static_cast<f64>(unique_indices.size()) >= element_count * full_rebuild_dirty_threshold) {
-    memory::ScopedStack staging_stack;
+  const auto is_full = is_reallocated || static_cast<f64>(unique_indices.size()) >=
+                                           static_cast<f64>(element_count) * full_rebuild_dirty_threshold;
+  project_transforms(transforms, unique_indices, is_full, data.transforms_world, [](const GPU::Transforms& t) {
+    return GPU::TransformWorld{.world = t.world};
+  });
+  project_transforms(transforms, unique_indices, is_full, data.transforms_previous, [](const GPU::Transforms& t) {
+    return GPU::TransformPrevious{.previous_world = t.previous_world};
+  });
 
-    auto staging = staging_stack.alloc<T>(element_count);
-    for (auto i = 0_sz; i < element_count; ++i) {
-      staging[i] = projection(gpu_transforms[i]);
-    }
-    prepared_buffer = render_context.upload_staging(staging, *buffer);
-
+  if (is_full) {
+    data.transform_runs.push_back({.src = 0, .dst = 0, .count = static_cast<u32>(element_count)});
     return;
   }
 
   const auto dirty_count = unique_indices.size();
-  const auto dirty_size_bytes = dirty_count * element_size;
-
-  auto upload_buffer = render_context.alloc_transient_buffer(vuk::MemoryUsage::eCPUtoGPU, dirty_size_bytes);
-  auto* dst_ptr = reinterpret_cast<T*>(upload_buffer->mapped_ptr);
-  for (usize i = 0; i < dirty_count; ++i) {
-    dst_ptr[i] = projection(gpu_transforms[unique_indices[i]]);
-  }
-
-  struct CopyRange {
-    usize src_offset = 0;
-    usize dst_offset = 0;
-    usize size_bytes = 0;
-  };
-
-  auto ranges = std::vector<CopyRange>{};
-  ranges.reserve(dirty_count);
   for (auto i = 0_sz; i < dirty_count;) {
     const auto start_index = unique_indices[i];
     auto run_length = 1_sz;
     while (i + run_length < dirty_count && unique_indices[i + run_length] == start_index + run_length) {
       ++run_length;
     }
-    ranges.push_back({i * element_size, start_index * element_size, run_length * element_size});
+
+    data.transform_runs.push_back(
+      {.src = static_cast<u32>(i), .dst = start_index, .count = static_cast<u32>(run_length)}
+    );
     i += run_length;
   }
+}
 
-  auto update_pass = vuk::make_pass(
-    pass_name,
-    [copy_ranges = std::move(ranges)](
-      vuk::CommandBuffer& cmd_list,
-      VUK_BA(vuk::Access::eTransferRead) src_buffer,
-      VUK_BA(vuk::Access::eTransferWrite) dst_buffer
-    ) {
-      for (const auto& r : copy_ranges) {
-        const auto src_subrange = src_buffer->subrange(r.src_offset, r.size_bytes);
-        const auto dst_subrange = dst_buffer->subrange(r.dst_offset, r.size_bytes);
-        cmd_list.copy_buffer(src_subrange, dst_subrange);
-      }
-      return dst_buffer;
+struct RecordedFrame {
+  vir::Program program = {};
+  PreparedFrame prepared = {};
+};
+
+// the bytes of a contiguous container, or of one plain value
+template <typename T>
+static auto host_bytes(const T& value) -> std::span<const u8> {
+  if constexpr (requires {
+                  value.data();
+                  value.size();
+                }) {
+    return {reinterpret_cast<const u8*>(value.data()), value.size() * sizeof(*value.data())};
+  } else {
+    static_assert(std::is_trivially_copyable_v<T>);
+    return {reinterpret_cast<const u8*>(&value), sizeof(T)};
+  }
+}
+
+// `update` packs dirty elements into runs, which change length every frame, so the copies are
+// recorded when the program runs
+template <typename T>
+static auto record_run_upload(
+  vir::Module& module, const std::vector<UploadRun>& runs, std::string_view name, vir::ValueID dst
+) -> std::pair<vir::ValueID, vir::ValueID> {
+  const auto staging = module.declare_buffer_var(name, vir::Access::HostWrite);
+  const auto body = module.declare_callback_var(name, [&runs, src = staging, dst](vir::Recorder& recorder) -> void {
+    if (runs.empty()) {
+      return;
     }
-  );
 
-  auto buffer_handle = vuk::acquire_buf(buffer_name, *buffer, vuk::Access::eMemoryRead);
-  prepared_buffer = update_pass(std::move(upload_buffer), std::move(buffer_handle));
+    const auto target = recorder.buffer(dst);
+    const auto source = recorder.buffer(src);
+    for (const auto& run : runs) {
+      recorder.copy_buffer(
+        source,
+        target,
+        {
+          .src_offset = static_cast<u64>(run.src) * sizeof(T),
+          .dst_offset = static_cast<u64>(run.dst) * sizeof(T),
+          .size = static_cast<u64>(run.count) * sizeof(T),
+        }
+      );
+    }
+  });
+  const auto result =                      //
+    module
+      .begin_compute(
+        {{staging, vir::Access::CopyRead}, //
+         {dst, vir::Access::CopyWrite}}
+      )
+      .with_name(name)
+      .record_from(body)
+      .end_compute();
+  return {result[1], staging};
+}
+
+auto RendererInstance::record_upload(
+  vir::Module& module, std::string_view name, vir::ValueID dst, UploadVariables& upload
+) -> vir::ValueID {
+  upload.staging = module.declare_buffer_var(name, vir::Access::HostWrite);
+  upload.is_uploading = module.declare_bool_var(name, false);
+  return module.set_condition(
+    upload.is_uploading,
+    [&](vir::Module& arm) { return arm.copy_buffer(upload.staging, dst); },
+    [&](vir::Module&) { return dst; }
+  );
+}
+
+auto RendererInstance::record_fill(vir::Module& module, std::string_view name, vir::ValueID dst, u32 value)
+  -> std::pair<vir::ValueID, vir::ValueID> {
+  const auto is_filling = module.declare_bool_var(name, false);
+  const auto filled = module.set_condition(
+    is_filling,
+    [&](vir::Module& arm) { return arm.fill_buffer(dst, value); },
+    [&](vir::Module&) { return dst; }
+  );
+  return {filled, is_filling};
+}
+
+auto RendererInstance::bind_upload(
+  this const RendererInstance& self,
+  vir::Program& program,
+  const UploadVariables& upload,
+  std::span<const u8> data,
+  std::string_view name
+) -> void {
+  if (program.has_variable(upload.staging)) {
+    auto staging = self.renderer.render_context->upload_frame_buffer(data, name);
+    if (!staging) {
+      OX_LOG_ERROR("failed to stage {}", name);
+    }
+    program.set(upload.staging, staging.value_or(vir::Buffer{}));
+  }
+
+  program.set(upload.is_uploading, !data.empty());
+}
+
+auto FrameShapeHash::operator()(const FrameShape& shape) const noexcept -> u64 {
+  auto hash = 0_u64;
+  const auto mix = [&hash](u64 value) {
+    hash = ankerl::unordered_dense::detail::wyhash::hash(hash ^ (value + 0x9e3779b97f4a7c15_u64 + (hash << 6)));
+  };
+
+  mix(shape.display_size.x);
+  mix(shape.display_size.y);
+  mix(shape.render_size.x);
+  mix(shape.render_size.y);
+  mix(std::to_underlying(shape.upscaler));
+  mix(std::to_underlying(shape.debug_view));
+  mix(std::to_underlying(shape.target_format));
+  mix(std::to_underlying(shape.scene_flags));
+  mix(std::to_underlying(shape.tonemap));
+  mix(reinterpret_cast<u64>(shape.tlas));
+  const auto flags = std::array{
+    shape.is_debugging,
+    shape.has_meshes,
+    shape.has_blend_meshes,
+    shape.has_refractors,
+    shape.has_terrain,
+    shape.has_decals,
+    shape.has_height_fog,
+    shape.has_volumetric_fog,
+    shape.has_sprites,
+    shape.has_particles,
+    shape.has_atmosphere,
+    shape.has_directional_light,
+    shape.has_directional_shadows,
+    shape.has_pointspot_shadows,
+    shape.has_bloom,
+    shape.has_fxaa,
+    shape.has_gtao,
+    shape.has_rtao,
+    shape.has_contact_shadows,
+    shape.has_eye_adaptation,
+    shape.has_ddgi,
+    shape.has_sssr,
+    shape.has_tlas,
+    shape.has_debug_renderer,
+    shape.use_mesh_shaders,
+    shape.is_transparent,
+    shape.is_particle_sort,
+  };
+  auto bits = 0_u64;
+  for (usize i = 0; i < flags.size(); i++) {
+    bits |= static_cast<u64>(flags[i]) << i;
+  }
+
+  mix(bits);
+  mix(shape.particle_sorted_count);
+  mix(shape.probe_volume_count);
+  mix(shape.ddgi_probe_count);
+  mix(shape.ddgi_rays_per_probe);
+  for (const auto& stage : shape.stages) {
+    mix(ankerl::unordered_dense::hash<std::string>{}(stage));
+  }
+
+  return hash;
 }
 
 RendererInstance::RendererInstance(Scene& owner_scene, Renderer& parent_renderer)
     : scene(owner_scene),
       renderer(parent_renderer) {
-
   auto& render_context = App::get_rendercontext();
-  auto& allocator = render_context.superframe_allocator;
   render_queue_2d.init();
-
-  lights_buffer = render_context.allocate_buffer_super(
-    vuk::MemoryUsage::eGPUonly,
-    GPU::MAX_LIGHTS * sizeof(GPU::Light)
-  );
-  transforms_world_buffer = render_context.allocate_buffer_super(
-    vuk::MemoryUsage::eGPUonly,
-    sizeof(GPU::TransformWorld)
-  );
-  transforms_previous_buffer = render_context.allocate_buffer_super(
-    vuk::MemoryUsage::eGPUonly,
-    sizeof(GPU::TransformPrevious)
-  );
 
   constexpr usize stage_count = static_cast<usize>(RenderStage::Count);
   before_callbacks.resize(stage_count);
   after_callbacks.resize(stage_count);
 
   sky_transmittance_lut = Texture::create({
-    .format = vuk::Format::eR16G16B16A16Sfloat,
-    .extent = vuk::Extent3D{.width = 256u, .height = 64u, .depth = 1u},
-    .usage = vuk::ImageUsageFlagBits::eSampled | vuk::ImageUsageFlagBits::eStorage,
+    .format = vir::Format::RGBA16Sfloat,
+    .extent = {.width = 256, .height = 64, .depth = 1},
+    .usage = vir::ImageUsageFlags::Sampled | vir::ImageUsageFlags::Storage,
+    .is_concurrent = true,
   });
   OX_ASSERT(sky_transmittance_lut);
 
   sky_multiscatter_lut = Texture::create({
-    .format = vuk::Format::eR16G16B16A16Sfloat,
-    .extent = vuk::Extent3D{.width = 32u, .height = 32u, .depth = 1u},
-    .usage = vuk::ImageUsageFlagBits::eSampled | vuk::ImageUsageFlagBits::eStorage,
+    .format = vir::Format::RGBA16Sfloat,
+    .extent = {.width = 32, .height = 32, .depth = 1},
+    .usage = vir::ImageUsageFlags::Sampled | vir::ImageUsageFlags::Storage,
+    .is_concurrent = true,
   });
   OX_ASSERT(sky_multiscatter_lut);
 
@@ -351,44 +694,39 @@ RendererInstance::RendererInstance(Scene& owner_scene, Renderer& parent_renderer
   }
 
   hilbert_noise_lut = Texture::create({
-    .format = vuk::Format::eR16Uint,
-    .extent = vuk::Extent3D{.width = HILBERT_NOISE_LUT_WIDTH, .height = HILBERT_NOISE_LUT_WIDTH, .depth = 1u},
-    .usage = vuk::ImageUsageFlagBits::eSampled,
+    .format = vir::Format::R16Uint,
+    .extent = {.width = HILBERT_NOISE_LUT_WIDTH, .height = HILBERT_NOISE_LUT_WIDTH, .depth = 1},
+    .usage = vir::ImageUsageFlags::Sampled,
   });
   OX_ASSERT(hilbert_noise_lut);
-  hilbert_noise_lut.upload({reinterpret_cast<u8*>(hilbert_noise), sizeof(hilbert_noise)}, vuk::eFragmentSampled);
+  hilbert_noise_lut.upload({reinterpret_cast<u8*>(hilbert_noise), sizeof(hilbert_noise)}, TEXTURE_REST);
 
   sky_cubemap = Texture::create({
-    .format = vuk::Format::eR16G16B16A16Sfloat,
-    .extent = vuk::Extent3D{.width = 32u, .height = 32u, .depth = 1u},
-    .layer_count = 6u,
-    .image_flags = vuk::ImageCreateFlagBits::eCubeCompatible,
-    .usage = vuk::ImageUsageFlagBits::eSampled | vuk::ImageUsageFlagBits::eStorage,
-    .view_type = vuk::ImageViewType::eCube,
+    .format = vir::Format::RGBA16Sfloat,
+    .extent = {.width = 32, .height = 32, .depth = 1},
+    .layer_count = 6,
+    .image_flags = vir::ImageCreateFlags::CubeCompatible,
+    .usage = vir::ImageUsageFlags::Sampled | vir::ImageUsageFlags::Storage,
+    .is_concurrent = true,
+    .view_type = vir::ImageViewType::Cube,
   });
   OX_ASSERT(sky_cubemap);
 
-  auto sky_cubemap_init = sky_cubemap.discard("sky_cubemap_init");
-
-  sky_cubemap_init = vuk::clear_image(std::move(sky_cubemap_init), vuk::Black<float>);
-  sky_cubemap_init = sky_cubemap_init.as_released(vuk::eFragmentSampled);
-  render_context.wait_on(std::move(sky_cubemap_init));
-
-  auto transmittance_lut_attachment = vuk::clear_image(
-    sky_transmittance_lut.discard("sky_transmittance_lut_init"),
-    vuk::Black<f32>
-  );
-  auto multiscatter_lut_attachment = vuk::clear_image(
-    sky_multiscatter_lut.discard("sky_multiscatter_lut_init"),
-    vuk::Black<f32>
-  );
-  transmittance_lut_attachment = std::move(transmittance_lut_attachment).as_released(vuk::eFragmentSampled);
-  multiscatter_lut_attachment = std::move(multiscatter_lut_attachment).as_released(vuk::eFragmentSampled);
-  render_context.wait_on(std::move(transmittance_lut_attachment));
-  render_context.wait_on(std::move(multiscatter_lut_attachment));
+  color_grading_lut = Texture::create({
+    .format = vir::Format::RGBA16Sfloat,
+    .extent =
+      {.width = GPU::COLOR_GRADING_LUT_SIZE,
+       .height = GPU::COLOR_GRADING_LUT_SIZE,
+       .depth = GPU::COLOR_GRADING_LUT_SIZE},
+    .image_type = vir::ImageType::e3D,
+    .usage = vir::ImageUsageFlags::Sampled | vir::ImageUsageFlags::Storage,
+    .view_type = vir::ImageViewType::e3D,
+    .sampler_info = LinearSamplerClamped,
+  });
+  OX_ASSERT(color_grading_lut);
 
   vsm_virtual_page_table = Texture::create({
-    .format = vuk::Format::eR32Uint,
+    .format = vir::Format::R32Uint,
     .extent =
       {
         .width = RMVSMContext::DIRECTIONAL_PAGE_TABLE_SIZE,
@@ -397,18 +735,12 @@ RendererInstance::RendererInstance(Scene& owner_scene, Renderer& parent_renderer
       },
     .layer_count = RMVSMContext::MAX_DIRECTIONAL_CLIPMAP_COUNT,
     .level_count = 1,
-    .usage = vuk::ImageUsageFlagBits::eStorage | vuk::ImageUsageFlagBits::eSampled,
-    .view_type = vuk::ImageViewType::e2DArray,
-
+    .usage = vir::ImageUsageFlags::Storage | vir::ImageUsageFlags::Sampled,
+    .view_type = vir::ImageViewType::e2DArray,
   });
 
-  auto virtual_page_table_attachment = vsm_virtual_page_table.discard("vsm virtual page table");
-  virtual_page_table_attachment = vuk::clear_image(std::move(virtual_page_table_attachment), vuk::Black<u32>);
-  virtual_page_table_attachment = std::move(virtual_page_table_attachment).as_released(vuk::eFragmentSampled);
-  render_context.wait_on(std::move(virtual_page_table_attachment));
-
   vsm_pointspot_virtual_page_table = Texture::create({
-    .format = vuk::Format::eR32Uint,
+    .format = vir::Format::R32Uint,
     .extent =
       {
         .width = RMVSMContext::POINT_SPOT_PAGE_TABLE_SIZE,
@@ -417,45 +749,81 @@ RendererInstance::RendererInstance(Scene& owner_scene, Renderer& parent_renderer
       },
     .layer_count = RMVSMContext::POINT_SPOT_LAYER_COUNT,
     .level_count = RMVSMContext::POINT_SPOT_MIP_COUNT,
-    .usage = vuk::ImageUsageFlagBits::eStorage | vuk::ImageUsageFlagBits::eSampled,
-    .view_type = vuk::ImageViewType::e2DArray,
+    .usage = vir::ImageUsageFlags::Storage | vir::ImageUsageFlags::Sampled,
+    .view_type = vir::ImageViewType::e2DArray,
   });
 
-  auto pointspot_page_table_attachment = vsm_pointspot_virtual_page_table.discard("vsm pointspot page table");
-  pointspot_page_table_attachment = vuk::clear_image(std::move(pointspot_page_table_attachment), vuk::Black<u32>);
-  pointspot_page_table_attachment = std::move(pointspot_page_table_attachment).as_released(vuk::eFragmentSampled);
-  render_context.wait_on(std::move(pointspot_page_table_attachment));
-
-  vsm_physical_page_table_attachment = vuk::ImageAttachment{
-    .image_flags = vuk::ImageCreateFlagBits::eMutableFormat,
-    .usage = vuk::ImageUsageFlagBits::eStorage | vuk::ImageUsageFlagBits::eSampled |
-             vuk::ImageUsageFlagBits::eTransferDst,
+  // the shadow draws write it as uint and lighting samples it as float, through views made per binding
+  vsm_physical_page_table = Texture::create({
+    .format = vir::Format::R32Sfloat,
     .extent =
       {.width = RMVSMContext::PHYSICAL_PAGE_TABLE_SIZE, .height = RMVSMContext::PHYSICAL_PAGE_TABLE_SIZE, .depth = 1},
-    .format = vuk::Format::eR32Sfloat,
-    .sample_count = vuk::Samples::e1,
-    .view_type = vuk::ImageViewType::e2D,
-    .base_level = 0,
-    .level_count = 1,
-    .base_layer = 0,
-    .layer_count = 1,
-  };
-  vsm_physical_page_table = *vuk::allocate_image(*allocator, vsm_physical_page_table_attachment);
-  vsm_physical_page_table_attachment.image = *vsm_physical_page_table;
-  vsm_physical_page_table_f32_view = *vuk::allocate_image_view(*allocator, vsm_physical_page_table_attachment);
-  vsm_physical_page_table_attachment.image_view = *vsm_physical_page_table_f32_view;
-  auto vsm_physical_page_table_u32_attachment = vsm_physical_page_table_attachment;
-  vsm_physical_page_table_u32_attachment.format = vuk::Format::eR32Uint;
-  vsm_physical_page_table_u32_view = *vuk::allocate_image_view(*allocator, vsm_physical_page_table_u32_attachment);
-  render_context.wait_on(
-    vuk::clear_image(vuk::discard_ia("vsm physical page table", vsm_physical_page_table_attachment), vuk::Black<f32>)
-      .as_released(vuk::eFragmentSampled)
-  );
+    .image_flags = vir::ImageCreateFlags::MutableFormat,
+    .usage = vir::ImageUsageFlags::Storage | vir::ImageUsageFlags::Sampled | vir::ImageUsageFlags::TransferDst,
+  });
+
+  {
+    // everything above starts out cleared and sampled, which is where the frame first reads it
+    const auto black = vir::ClearValue::rgba_f32(0.0f, 0.0f, 0.0f, 1.0f);
+    const auto black_u32 = vir::ClearValue::rgba_u32(0, 0, 0, 1);
+    auto module = vir::Module{};
+    for (const auto* texture :
+         {&sky_cubemap, &sky_transmittance_lut, &sky_multiscatter_lut, &color_grading_lut, &vsm_physical_page_table}) {
+      const auto cleared = module.clear(texture->import_discarded(module, TEXTURE_REST), black);
+      module.export_to(cleared, TEXTURE_REST);
+    }
+
+    for (const auto* texture : {&vsm_virtual_page_table, &vsm_pointspot_virtual_page_table}) {
+      const auto cleared = module.clear(texture->import_discarded(module, TEXTURE_REST), black_u32);
+      module.export_to(cleared, TEXTURE_REST);
+    }
+
+    if (const auto cleared = render_context.execute_blocking(std::move(module)); !cleared) {
+      OX_LOG_FATAL("failed to clear the renderer's persistent textures ({})", std::to_underlying(cleared.error()));
+    }
+  }
 
   rebuild_execution_order();
 }
 
-RendererInstance::~RendererInstance() {}
+auto RendererInstance::release_queries(this RendererInstance& self) -> void { self.queries.reset(); }
+
+RendererInstance::~RendererInstance() {
+  auto& render_context = *renderer.render_context;
+  skinned_blas_pool.reset(render_context);
+  scene_tlas.destroy(render_context);
+
+  for (auto* buffer : {
+         &transforms_world_buffer,
+         &transforms_previous_buffer,
+         &mesh_instances_buffer,
+         &skinning_transforms_buffer,
+         &skinned_vertices_buffer,
+         &meshes_buffer,
+         &blas_addresses_buffer,
+         &skinned_blas_addresses_buffer,
+         &lights_buffer,
+         &meshlet_instance_visibility_mask_buffer,
+         &terrain_patch_visibility_mask_buffer,
+         &exposure_buffer,
+         &placeholder_buffer,
+         &particle_buffer,
+         &particle_alive_list_a,
+         &particle_alive_list_b,
+         &particle_dead_list,
+         &particle_dead_counts,
+         &particle_counters,
+         &particle_sort_keys,
+         &ddgi_probe_states,
+         &ddgi_probe_update_list,
+         &vsm_page_owners_buffer,
+       }) {
+    if (*buffer != BufferID::Invalid) {
+      render_context.destroy_buffer(*buffer);
+      *buffer = BufferID::Invalid;
+    }
+  }
+}
 
 auto RendererInstance::add_stage_callback(this RendererInstance& self, RenderStageCallback callback) -> void {
   ZoneScoped;
@@ -516,7 +884,11 @@ auto RendererInstance::rebuild_execution_order(this RendererInstance& self) -> v
 }
 
 auto RendererInstance::execute_stages_before(
-  this const RendererInstance& self, RenderStage stage, RenderStageContext& ctx
+  this RendererInstance& self,
+  RenderStage stage,
+  vir::Module& module,
+  SharedResources& resources,
+  PreparedFrame& prepared
 ) -> void {
   ZoneScoped;
 
@@ -541,13 +913,29 @@ auto RendererInstance::execute_stages_before(
     const auto& callback = self.stage_callbacks[callback_idx];
 
     if (callback.callback) [[likely]] {
+      auto ctx = RenderStageContext{
+        .renderer_instance = self,
+        .module = module,
+        .shared_resources = self.shared_resources,
+        .current_stage = stage,
+        .render_context = *self.renderer.render_context,
+        .viewport_size = self.viewport_size_,
+        .display_size = self.frame_params.display_size,
+        .variables = prepared.stage_variables[callback.name],
+        .buffer_resources = resources.buffer_resources,
+        .image_resources = resources.image_resources,
+      };
       callback.callback(ctx);
     }
   }
 }
 
 auto RendererInstance::execute_stages_after(
-  this const RendererInstance& self, RenderStage stage, RenderStageContext& ctx
+  this RendererInstance& self,
+  RenderStage stage,
+  vir::Module& module,
+  SharedResources& resources,
+  PreparedFrame& prepared
 ) -> void {
   ZoneScoped;
 
@@ -572,19 +960,35 @@ auto RendererInstance::execute_stages_after(
     const auto& callback = self.stage_callbacks[callback_idx];
 
     if (callback.callback) [[likely]] {
+      auto ctx = RenderStageContext{
+        .renderer_instance = self,
+        .module = module,
+        .shared_resources = self.shared_resources,
+        .current_stage = stage,
+        .render_context = *self.renderer.render_context,
+        .viewport_size = self.viewport_size_,
+        .display_size = self.frame_params.display_size,
+        .variables = prepared.stage_variables[callback.name],
+        .buffer_resources = resources.buffer_resources,
+        .image_resources = resources.image_resources,
+      };
       callback.callback(ctx);
     }
   }
 }
+
 auto RendererInstance::add_stage_before(
   this RendererInstance& self,
   RenderStage stage,
   const std::string& name,
   std::function<void(RenderStageContext&)> callback,
+  std::function<void(vir::Program&, const StageVariables&)> bind,
   int order
 ) -> void {
   StageDependency dep{.target_stage = stage, .position = StagePosition::Before, .order = order};
-  self.add_stage_callback(RenderStageCallback{.callback = std::move(callback), .dependency = dep, .name = name});
+  self.add_stage_callback(
+    RenderStageCallback{.callback = std::move(callback), .bind = std::move(bind), .dependency = dep, .name = name}
+  );
 }
 
 auto RendererInstance::add_stage_after(
@@ -592,41 +996,39 @@ auto RendererInstance::add_stage_after(
   RenderStage stage,
   const std::string& name,
   std::function<void(RenderStageContext&)> callback,
+  std::function<void(vir::Program&, const StageVariables&)> bind,
   int order
 ) -> void {
   StageDependency dep{.target_stage = stage, .position = StagePosition::After, .order = order};
-  self.add_stage_callback(RenderStageCallback{.callback = std::move(callback), .dependency = dep, .name = name});
+  self.add_stage_callback(
+    RenderStageCallback{.callback = std::move(callback), .bind = std::move(bind), .dependency = dep, .name = name}
+  );
 }
 
 auto RendererInstance::render(
   this RendererInstance& self,
-  vuk::Value<vuk::ImageAttachment>&& dst_attachment,
+  const vir::ImageAttachment& target,
   glm::ivec2 viewport_origin,
   glm::ivec2 viewport_size,
   glm::ivec2 surface_size,
   const RendererCVar& cvar
-) -> vuk::Value<vuk::ImageAttachment> {
+) -> std::expected<vir::SubmitTicket, VkResult> {
   ZoneScoped;
 
+  auto& render_context = *self.renderer.render_context;
   self.viewport_origin_ = viewport_origin;
   self.viewport_size_ = viewport_size;
   self.surface_size_ = surface_size;
 
-  OX_ASSERT(self.update_ran_this_frame);
-  self.update_ran_this_frame = false;
-
+  // stages are registered again every frame, the program keeps what it recorded
   OX_DEFER(&) {
     self.clear_stages();
     self.shared_resources.clear();
-    self.prepared_frame = {};
+    self.render_target = nullptr;
   };
 
-  const auto dst_extent = dst_attachment->extent;
-
-  OX_CHECK_GT(dst_extent.width, 0u);
-  OX_CHECK_GT(dst_extent.height, 0u);
-
-  auto& bindless_set = self.renderer.render_context->get_descriptor_set();
+  OX_CHECK_GT(target.extent.width, 0u);
+  OX_CHECK_GT(target.extent.height, 0u);
 
   const auto upscaler = UpscalerSettings{
     .backend = static_cast<UpscalerBackend>(
@@ -637,22 +1039,20 @@ auto RendererInstance::render(
     ),
     .sharpness = cvar.cvar_upscaler_sharpness.get(),
   };
-  const auto upscaling = upscaler.backend != UpscalerBackend::None;
+  const auto is_upscaling = upscaler.backend != UpscalerBackend::None;
 
   // everything from the visbuffer through lighting runs at render resolution; only the upscale
   // output and the post chain behind it are display resolution
-  const auto display_size = glm::uvec2(dst_extent.width, dst_extent.height);
-  const auto render_size = upscaling ? upscaler_render_extent(display_size, upscaler.quality) : display_size;
-  const auto render_extent = vuk::Extent3D{render_size.x, render_size.y, 1};
-
+  const auto display_size = glm::uvec2(target.extent.width, target.extent.height);
+  const auto render_size = is_upscaling ? upscaler_render_extent(display_size, upscaler.quality) : display_size;
   self.render_size_ = render_size;
 
-  if (upscaling && !cvar.cvar_upscaler_disable_jitter.as_bool()) {
+  if (is_upscaling && !cvar.cvar_upscaler_disable_jitter.as_bool()) {
     const auto phase_count = upscaler_jitter_phase_count(render_size.x, display_size.x);
     self.previous_jitter = self.current_jitter;
     self.current_jitter = upscaler_jitter_offset(self.jitter_frame_index, phase_count);
     self.jitter_frame_index += 1;
-  } else if (upscaling) {
+  } else if (is_upscaling) {
     // jitter held at zero; the accumulator still runs, which isolates jitter related artifacts
     self.previous_jitter = {};
     self.current_jitter = {};
@@ -663,1388 +1063,697 @@ auto RendererInstance::render(
     self.jitter_frame_index = 0;
   }
 
-  self.camera_data.resolution = {render_extent.width, render_extent.height};
+  self.camera_data.resolution = render_size;
   self.camera_data.temporalaa_jitter = self.current_jitter;
   self.camera_data.temporalaa_jitter_prev = self.previous_jitter;
-  self.camera_data.texture_mip_bias = upscaling ? upscaler_mip_bias(render_size, display_size) : -1.0f;
-  self.prepared_frame.camera_buffer = self.renderer.render_context->scratch_buffer(self.camera_data);
+  self.camera_data.texture_mip_bias = is_upscaling ? upscaler_mip_bias(render_size, display_size) : -1.0f;
 
   self.render_queue_2d.update();
   self.render_queue_2d.sort();
-  auto vertex_buffer_2d = self.renderer.render_context->scratch_buffer_span(
-    std::span(self.render_queue_2d.sprite_data)
-  );
 
-  const auto scene_has_atmosphere = self.gpu_scene_flags & GPU::SceneFlags::HasAtmosphere;
-  const auto scene_has_directional_light = self.gpu_scene_flags & GPU::SceneFlags::HasDirectionalLight;
+  self.render_target = &target;
+  const auto shape = self.frame_shape(display_size, target.format, cvar);
+  self.prepare_frame_params(shape, cvar);
 
-  if (cvar.cvar_bloom_enable.as_bool())
-    self.gpu_scene_flags |= GPU::SceneFlags::HasBloom;
-  // a temporal upscaler already resolves aliasing, and FXAA would smear its output
-  if (cvar.cvar_fxaa_enable.as_bool() && !upscaling)
-    self.gpu_scene_flags |= GPU::SceneFlags::HasFXAA;
-  if (cvar.cvar_vbgtao_enable.as_bool())
-    self.gpu_scene_flags |= GPU::SceneFlags::HasGTAO;
-  if (cvar.cvar_contact_shadows_enabled.as_bool())
-    self.gpu_scene_flags |= GPU::SceneFlags::HasContactShadows;
-  if (cvar.cvar_transparent_background.as_bool())
-    self.gpu_scene_flags |= GPU::SceneFlags::TransparentBackground;
-  if (cvar.cvar_particles_enable.as_bool())
-    self.gpu_scene_flags |= GPU::SceneFlags::HasParticles;
-  if (cvar.cvar_particle_sort.as_bool())
-    self.gpu_scene_flags |= GPU::SceneFlags::HasParticleSorting;
-
-  const auto debug_view = static_cast<GPU::DebugView>(cvar.cvar_debug_view.get());
-  const f32 debug_heatmap_scale = 5.0;
-  const auto debugging = debug_view != GPU::DebugView::None && cvar.cvar_enable_debug_renderer.as_bool();
-  const auto draw_overdraw = debugging && debug_view == GPU::DebugView::Overdraw;
-  const auto debug_uses_visbuffer = debugging && debug_view != GPU::DebugView::DDGIProbes &&
-                                    debug_view != GPU::DebugView::RMVSM && debug_view != GPU::DebugView::RMVSMPointSpot;
-
-  const auto transparent_background = static_cast<bool>(self.gpu_scene_flags & GPU::SceneFlags::TransparentBackground);
-  const auto hdr_format = transparent_background ? vuk::Format::eR16G16B16A16Sfloat
-                                                 : vuk::Format::eB10G11R11UfloatPack32;
-
-  auto final_attachment = vuk::declare_ia(
-    "final_attachment",
-    {.usage = vuk::ImageUsageFlagBits::eSampled | vuk::ImageUsageFlagBits::eColorAttachment,
-     .extent = render_extent,
-     .format = hdr_format,
-     .sample_count = vuk::Samples::e1,
-     .level_count = 1,
-     .layer_count = 1}
-  );
-  final_attachment = vuk::clear_image(
-    std::move(final_attachment),
-    transparent_background ? vuk::Transparent<f32> : vuk::Black<f32>
-  );
-
-  auto depth_attachment = vuk::declare_ia(
-    "depth_image",
-    {.usage = vuk::ImageUsageFlagBits::eDepthStencilAttachment | vuk::ImageUsageFlagBits::eSampled,
-     .extent = render_extent,
-     .format = vuk::Format::eD32Sfloat,
-     .sample_count = vuk::SampleCountFlagBits::e1,
-     .level_count = 1,
-     .layer_count = 1}
-  );
-  depth_attachment = vuk::clear_image(std::move(depth_attachment), vuk::DepthZero);
-
-  auto hiz_extent = vuk::Extent3D{
-    .width = std::bit_ceil((depth_attachment->extent.width + 1) >> 1),
-    .height = std::bit_ceil((depth_attachment->extent.height + 1) >> 1),
-    .depth = 1,
-  };
-
-  auto hiz_attachment = vuk::declare_ia(
-    "hiz",
-    {.usage = vuk::ImageUsageFlagBits::eStorage | vuk::ImageUsageFlagBits::eSampled,
-     .extent = hiz_extent,
-     .format = vuk::Format::eR32Sfloat,
-     .sample_count = vuk::SampleCountFlagBits::e1,
-     .level_count = std::min(Texture::calculate_mip_count(hiz_extent), 13u),
-     .layer_count = 1}
-  );
-  hiz_attachment = vuk::clear_image(std::move(hiz_attachment), vuk::DepthZero);
-
-  auto sky_transmittance_lut_attachment = self.sky_transmittance_lut.acquire(
-    "sky transmittance lut",
-    vuk::eFragmentSampled
-  );
-  auto sky_multiscatter_lut_attachment = self.sky_multiscatter_lut.acquire(
-    "sky multiscatter lut",
-    vuk::eFragmentSampled
-  );
-
-  auto sky_view_lut_attachment = vuk::declare_ia(
-    "sky_view_lut",
-    {.image_type = vuk::ImageType::e2D,
-     .usage = vuk::ImageUsageFlagBits::eSampled | vuk::ImageUsageFlagBits::eStorage,
-     .extent = self.sky_view_lut_extent,
-     .format = vuk::Format::eR16G16B16A16Sfloat,
-     .sample_count = vuk::Samples::e1,
-     .view_type = vuk::ImageViewType::e2D,
-     .level_count = 1,
-     .layer_count = 1}
-  );
-  sky_view_lut_attachment = vuk::clear_image(std::move(sky_view_lut_attachment), vuk::Black<f32>);
-
-  auto sky_aerial_perspective_attachment = vuk::declare_ia(
-    "sky aerial perspective",
-    {.image_type = vuk::ImageType::e3D,
-     .usage = vuk::ImageUsageFlagBits::eSampled | vuk::ImageUsageFlagBits::eStorage,
-     .extent = self.sky_aerial_perspective_lut_extent,
-     .sample_count = vuk::Samples::e1,
-     .view_type = vuk::ImageViewType::e3D,
-     .level_count = 1,
-     .layer_count = 1}
-  );
-  sky_aerial_perspective_attachment.same_format_as(sky_view_lut_attachment);
-  sky_aerial_perspective_attachment = vuk::clear_image(std::move(sky_aerial_perspective_attachment), vuk::Black<f32>);
-
-  auto sky_cubemap_attachment = self.sky_cubemap.acquire("sky cubemap", vuk::eFragmentSampled);
-
-  auto hilbert_noise_lut_attachment = self.hilbert_noise_lut.acquire("hilbert noise", vuk::eFragmentSampled);
-
-  auto visbuffer_attachment = vuk::declare_ia(
-    "visbuffer",
-    {.usage = vuk::ImageUsageFlagBits::eSampled | vuk::ImageUsageFlagBits::eStorage |
-              vuk::ImageUsageFlagBits::eColorAttachment,
-     .format = vuk::Format::eR32Uint,
-     .sample_count = vuk::SampleCountFlagBits::e1}
-  );
-  visbuffer_attachment.same_shape_as(final_attachment);
-
-  auto visbuffer_attachment_2d = vuk::declare_ia(
-    "visbuffer_2d",
-    {.usage = vuk::ImageUsageFlagBits::eSampled | vuk::ImageUsageFlagBits::eColorAttachment,
-     .format = vuk::Format::eR32Uint,
-     .sample_count = vuk::SampleCountFlagBits::e1}
-  );
-  visbuffer_attachment_2d.same_shape_as(final_attachment);
-  visbuffer_attachment_2d = vuk::clear_image(
-    visbuffer_attachment_2d,
-    vuk::ClearColor{~0_u32, ~0_u32, ~0_u32, ~0_u32}
-  ); // Clear to invalid transform id
-
-  auto overdraw_attachment = vuk::declare_ia(
-    "overdraw",
-    {.usage = vuk::ImageUsageFlagBits::eSampled | vuk::ImageUsageFlagBits::eStorage,
-     .extent = draw_overdraw ? render_extent : vuk::Extent3D{1, 1, 1},
-     .format = vuk::Format::eR32Uint,
-     .sample_count = vuk::SampleCountFlagBits::e1,
-     .level_count = 1,
-     .layer_count = 1}
-  );
-
-  // before anything reads vertex positions: the culling passes, both visbuffer encoders and every
-  // shadow pass all fetch through the same pointers this rewrites
-  self.skin_vertices();
-
-  auto vis_clear_pass = vuk::make_pass(
-    "vis clear",
-    [draw_overdraw](
-      vuk::CommandBuffer& cmd_list, //
-      VUK_IA(vuk::eComputeWrite) visbuffer,
-      VUK_IA(vuk::eComputeWrite) overdraw
-    ) {
-      cmd_list //
-        .bind_compute_pipeline("visbuffer_clear")
-        .specialize_constants(0, draw_overdraw)
-        .bind_image(0, 0, visbuffer)
-        .bind_image(0, 1, overdraw)
-        .push_constants(
-          vuk::ShaderStageFlagBits::eCompute,
-          0,
-          PushConstants(glm::uvec2(visbuffer->extent.width, visbuffer->extent.height))
-        )
-        .dispatch_invocations_per_pixel(visbuffer);
-
-      return std::make_tuple(visbuffer, overdraw);
-    }
-  );
-  std::tie(visbuffer_attachment, overdraw_attachment) = vis_clear_pass(
-    std::move(visbuffer_attachment),
-    std::move(overdraw_attachment)
-  );
-
-  auto shadows_attachment = vuk::declare_ia(
-    "shadows",
-    {.usage = vuk::ImageUsageFlagBits::eSampled | vuk::ImageUsageFlagBits::eStorage |
-              vuk::ImageUsageFlagBits::eColorAttachment,
-     .format = vuk::Format::eR8G8Unorm,
-     .sample_count = vuk::SampleCountFlagBits::e1}
-  );
-  shadows_attachment.same_shape_as(final_attachment);
-  shadows_attachment = vuk::clear_image(std::move(shadows_attachment), vuk::White<f32>);
-
-  auto albedo_attachment = vuk::declare_ia(
-    "albedo",
-    {.usage = vuk::ImageUsageFlagBits::eSampled | vuk::ImageUsageFlagBits::eColorAttachment,
-     .format = vuk::Format::eR8G8B8A8Srgb,
-     .sample_count = vuk::Samples::e1}
-  );
-  albedo_attachment.same_shape_as(visbuffer_attachment);
-  albedo_attachment = vuk::clear_image(std::move(albedo_attachment), vuk::Black<f32>);
-
-  auto normal_attachment = vuk::declare_ia(
-    "normal",
-    {.usage = vuk::ImageUsageFlagBits::eSampled | vuk::ImageUsageFlagBits::eColorAttachment,
-     .format = vuk::Format::eR8G8B8A8Snorm,
-     .sample_count = vuk::Samples::e1}
-  );
-  normal_attachment.same_shape_as(visbuffer_attachment);
-  normal_attachment = vuk::clear_image(std::move(normal_attachment), vuk::Black<f32>);
-
-  auto emissive_attachment = vuk::declare_ia(
-    "emissive",
-    {.usage = vuk::ImageUsageFlagBits::eSampled | vuk::ImageUsageFlagBits::eColorAttachment,
-     .format = vuk::Format::eB10G11R11UfloatPack32,
-     .sample_count = vuk::Samples::e1}
-  );
-  emissive_attachment.same_shape_as(visbuffer_attachment);
-  emissive_attachment = vuk::clear_image(std::move(emissive_attachment), vuk::Black<f32>);
-
-  auto metallic_roughness_occlusion_attachment = vuk::declare_ia(
-    "metallic roughness occlusion",
-    {.usage = vuk::ImageUsageFlagBits::eSampled | vuk::ImageUsageFlagBits::eColorAttachment,
-     .format = vuk::Format::eR8G8Unorm,
-     .sample_count = vuk::Samples::e1}
-  );
-  metallic_roughness_occlusion_attachment.same_shape_as(visbuffer_attachment);
-  metallic_roughness_occlusion_attachment = vuk::clear_image(
-    std::move(metallic_roughness_occlusion_attachment),
-    vuk::Black<f32>
-  );
-
-  // alpha blended content (sprites, particles) cannot produce a meaningful motion vector, so it
-  // marks itself reactive here and the upscaler leans on the current frame in those pixels
-  auto reactive_mask_attachment = vuk::declare_ia(
-    "reactive_mask",
-    {.usage = vuk::ImageUsageFlagBits::eSampled | vuk::ImageUsageFlagBits::eColorAttachment,
-     .format = vuk::Format::eR8Unorm,
-     .sample_count = vuk::Samples::e1}
-  );
-  reactive_mask_attachment.same_shape_as(final_attachment);
-  reactive_mask_attachment = vuk::clear_image(std::move(reactive_mask_attachment), vuk::Black<f32>);
-
-  auto velocity_attachment = vuk::declare_ia(
-    "velocity",
-    {.usage = vuk::ImageUsageFlagBits::eSampled | vuk::ImageUsageFlagBits::eColorAttachment,
-     .format = vuk::Format::eR16G16Sfloat,
-     .sample_count = vuk::Samples::e1}
-  );
-  velocity_attachment.same_shape_as(visbuffer_attachment);
-  // background pixels keep a zero vector, which reprojects onto themselves
-  velocity_attachment = vuk::clear_image(std::move(velocity_attachment), vuk::Black<f32>);
-
-  auto vbgtao_occlusion_attachment = vuk::declare_ia(
-    "vbgtao occlusion",
-    {.usage = vuk::ImageUsageFlagBits::eSampled | vuk::ImageUsageFlagBits::eStorage,
-     .format = vuk::Format::eR8Unorm,
-     .sample_count = vuk::Samples::e1,
-     .view_type = vuk::ImageViewType::e2D,
-     .level_count = 1,
-     .layer_count = 1}
-  );
-  vbgtao_occlusion_attachment.same_extent_as(depth_attachment);
-  vbgtao_occlusion_attachment = vuk::clear_image(std::move(vbgtao_occlusion_attachment), vuk::White<f32>);
-
-  auto vbgtao_depth_differences_attachment = vuk::Value<vuk::ImageAttachment>{};
-  auto rmvsm_virtual_page_table_attachment = vuk::Value<vuk::ImageAttachment>{};
-  auto rmvsm_virtual_clipmaps_buffer = vuk::Value<vuk::Buffer>{};
-  auto pointspot_views_for_lighting = vuk::Value<vuk::Buffer>{};
-  auto pointspot_page_table_for_lighting = vuk::Value<vuk::ImageAttachment>{};
-  auto vsm_physical_pages_for_lighting = vuk::Value<vuk::ImageAttachment>{};
-  auto vsm_chain_ran = false;
-
-  auto light_grid_context = LightGridContext{};
-  self.build_light_grid(light_grid_context);
-
-  const auto* terrain = self.scene.terrain != nullptr && self.scene.terrain->is_baked() ? self.scene.terrain.get()
-                                                                                        : nullptr;
-
-  // This needs to be finished before any RT passes begin executing
-  // should probably move this entire scope to somewhere else, shit_in_a_kettle.gif
-  auto& frame_render_context = *self.renderer.render_context;
-  if (
-    frame_render_context.use_ray_tracing() && self.tlas_has_consumer(cvar) &&
-    self.prepared_frame.mesh_instance_count > 0 && self.prepared_frame.blas_addresses_buffer.node != nullptr &&
-    self.prepared_frame.skinned_blas_addresses_buffer.node != nullptr &&
-    self.prepared_frame.mesh_instances_buffer.node != nullptr
-  ) {
-    auto skinned_blas_buffer = build_skinned_blases(
-      frame_render_context,
-      self.skinned_blas_pool,
-      SkinnedBLASBudget{
-        .rebuild_primitive_budget = static_cast<u32>(ox::max(0, cvar.cvar_rt_skinned_rebuild_budget.get())),
-        .max_refits_before_rebuild = static_cast<u32>(ox::max(0, cvar.cvar_rt_skinned_max_refits.get())),
-      },
-      std::move(self.prepared_frame.skinned_vertices_buffer)
-    );
-
-    auto tlas_value = build_scene_tlas(
-      frame_render_context,
-      self.scene_tlas,
-      TLASBuildInfo{
-        .instance_count = self.prepared_frame.mesh_instance_count,
-        .skinned_instance_count = self.prepared_frame.skinned_instance_count,
-        .mesh_instances_buffer = self.prepared_frame.mesh_instances_buffer,
-        .transforms_buffer = self.prepared_frame.transforms_world_buffer,
-        .blas_addresses_buffer = self.prepared_frame.blas_addresses_buffer,
-        .skinned_blas_addresses_buffer = self.prepared_frame.skinned_blas_addresses_buffer,
-        .skinned_blas_buffer = std::move(skinned_blas_buffer),
-      }
-    );
-
-    if (tlas_value.node != nullptr) {
-      // build_scene_tlas waits on the subgraph the builds were threaded into, so by here they have
-      // run: only now may an entry count as built and start publishing its address
-      self.skinned_blas_pool.commit_builds();
-      self.shared_resources.buffer_resources["tlas"] = std::move(tlas_value);
-    }
+  auto* program = self.program_for(shape);
+  if (!program) {
+    return std::unexpected(VK_ERROR_INITIALIZATION_FAILED);
   }
 
-  // --- 3D Pass ---
-  if (self.prepared_frame.mesh_instance_count > 0 || terrain != nullptr) {
-    auto main_geometry_context = MainGeometryContext{
-      .draw_overdraw = draw_overdraw,
-      .bindless_set = &bindless_set,
-      .depth_attachment = std::move(depth_attachment),
-      .hiz_attachment = std::move(hiz_attachment),
-      .visbuffer_attachment = std::move(visbuffer_attachment),
-      .overdraw_attachment = std::move(overdraw_attachment),
-      .albedo_attachment = std::move(albedo_attachment),
-      .normal_attachment = std::move(normal_attachment),
-      .emissive_attachment = std::move(emissive_attachment),
-      .metallic_roughness_occlusion_attachment = std::move(metallic_roughness_occlusion_attachment),
-      .velocity_attachment = std::move(velocity_attachment),
-    };
-
-    auto cull_camera = GPU::CullCamera{
-      .projection_view = self.camera_data.projection_view,
-      .position = self.camera_data.position,
-      .acceptable_lod_error = self.camera_data.acceptable_lod_error,
-      .resolution = self.camera_data.resolution,
-      .near_clip = self.camera_data.near_clip,
-      .mesh_instance_count = self.prepared_frame.mesh_instance_count,
-      .jitter = self.current_jitter,
-      .texture_mip_bias = self.camera_data.texture_mip_bias,
-    };
-    const auto has_meshes = self.prepared_frame.mesh_instance_count > 0;
-
-    // The CullGeometryContext is hoisted outside both passes so the visibility /
-    // dispatch-command buffers allocated by the early pass's `cull_meshes`
-    // pre-pass persist into the late pass (which runs with `init_cull_meshes = false`).
-    auto cull_geometry_context = CullGeometryContext{
-      .use_hiz = true,
-      .init_cull_meshes = true,
-      .cull_camera = cull_camera,
-    };
-
-    auto terrain_context = TerrainContext{.terrain = terrain};
-    auto terrain_brush_context = TerrainBrushContext{.terrain = terrain};
-    if (terrain != nullptr) {
-      terrain_context.terrain_buffer = self.build_terrain_buffer(*terrain);
-      terrain_context.visible_patches_buffer = self.renderer.render_context->alloc_transient_buffer(
-        vuk::MemoryUsage::eGPUonly,
-        static_cast<usize>(terrain->patch_count.x) * terrain->patch_count.y * sizeof(u32)
-      );
-      terrain_context.patch_visibility_mask_buffer = std::move(
-        self.prepared_frame.terrain_patch_visibility_mask_buffer
-      );
-
-      terrain_brush_context.maps = TerrainMaps{
-        .heightmap = terrain->heightmap.acquire("terrain heightmap", vuk::eComputeSampled),
-        .normalmap = terrain->normalmap.acquire("terrain normalmap", vuk::eFragmentSampled),
-        .splatmap = terrain->splatmap.acquire("terrain splatmap", vuk::eFragmentSampled),
-        .patch_minmax = terrain->patch_minmax.acquire("terrain patch minmax", vuk::eComputeSampled),
-      };
-
-      if (terrain->brush.active && terrain->brush.painting) {
-        terrain_brush_context.maps.ridgemap = terrain->ridgemap.acquire("terrain ridgemap", vuk::eFragmentSampled);
-        terrain_brush_context.maps.height_edit = terrain->height_edit.acquire("terrain height edit", vuk::eComputeRW);
-        terrain_brush_context.maps.splat_edit = terrain->splat_edit.acquire("terrain splat edit", vuk::eComputeRW);
-
-        self.scene.terrain->edits_dirty = true;
-      }
-
-      if (terrain->brush.active) {
-        self.apply_terrain_brush(terrain_brush_context);
-      } else {
-        terrain_brush_context.hit_buffer = self.renderer.render_context->scratch_buffer(GPU::TerrainBrushHit{});
-      }
-
-      self.scene.terrain->brush.active = false;
-      self.scene.terrain->brush.painting = false;
-
-      terrain_context.heightmap_attachment = std::move(terrain_brush_context.maps.heightmap);
-      terrain_context.patch_minmax_attachment = std::move(terrain_brush_context.maps.patch_minmax);
-    }
-
-    const auto run_geometry_pass = [&](bool late) {
-      if (late) {
-        cull_geometry_context.cull_flags |= GPU::CullFlag::LatePass;
-        cull_geometry_context.init_cull_meshes = false;
-        cull_geometry_context.cull_camera = cull_camera;
-      }
-
-      if (has_meshes) {
-        cull_geometry_context.hiz_attachment = std::move(main_geometry_context.hiz_attachment);
-        self.cull_geometry(cull_geometry_context);
-        main_geometry_context.hiz_attachment = std::move(cull_geometry_context.hiz_attachment);
-        main_geometry_context.draw_geometry_cmd_buffer = std::move(cull_geometry_context.draw_geometry_cmd_buffer);
-        main_geometry_context.cull_flags = cull_geometry_context.cull_flags;
-        main_geometry_context.cull_camera = cull_geometry_context.cull_camera;
-        main_geometry_context.visibility_buffer = std::move(cull_geometry_context.visibility_buffer);
-        self.draw_for_visbuffer(main_geometry_context);
-        cull_geometry_context.visibility_buffer = std::move(main_geometry_context.visibility_buffer);
-        if (self.prepared_frame.use_mesh_shaders) {
-          cull_geometry_context.cull_meshlets_cmd_buffer = std::move(main_geometry_context.draw_geometry_cmd_buffer);
-        }
-      }
-
-      if (terrain != nullptr) {
-        terrain_context.cull_flags = GPU::CullFlag::TestFrustum | GPU::CullFlag::TestOcclusion;
-        if (late) {
-          terrain_context.cull_flags |= GPU::CullFlag::LatePass;
-        }
-        terrain_context.cull_camera = cull_camera;
-        terrain_context.hiz_attachment = std::move(main_geometry_context.hiz_attachment);
-        self.cull_terrain(terrain_context);
-        main_geometry_context.hiz_attachment = std::move(terrain_context.hiz_attachment);
-
-        terrain_context.visbuffer_attachment = std::move(main_geometry_context.visbuffer_attachment);
-        terrain_context.depth_attachment = std::move(main_geometry_context.depth_attachment);
-        self.draw_terrain_for_visbuffer(terrain_context);
-        main_geometry_context.visbuffer_attachment = std::move(terrain_context.visbuffer_attachment);
-        main_geometry_context.depth_attachment = std::move(terrain_context.depth_attachment);
-      }
-    };
-
-    run_geometry_pass(false);
-    self.generate_hiz(main_geometry_context);
-    run_geometry_pass(true);
-
-    if (terrain != nullptr) {
-      self.prepared_frame.terrain_patch_visibility_mask_buffer = std::move(
-        terrain_context.patch_visibility_mask_buffer
-      );
-    }
-
-    if (has_meshes || terrain != nullptr) {
-      {
-        auto meshlet_instances_buffer = has_meshes ? std::move(self.prepared_frame.meshlet_instances_buffer)
-                                                   : self.renderer.render_context->alloc_transient_buffer(
-                                                       vuk::MemoryUsage::eGPUonly,
-                                                       sizeof(GPU::MeshletInstance)
-                                                     );
-        auto mesh_instances_buffer = has_meshes ? std::move(self.prepared_frame.mesh_instances_buffer)
-                                                : self.renderer.render_context->alloc_transient_buffer(
-                                                    vuk::MemoryUsage::eGPUonly,
-                                                    sizeof(GPU::MeshInstance)
-                                                  );
-
-        RenderStageContext
-          ctx(self, self.shared_resources, RenderStage::VisBufferEncode, *self.renderer.render_context);
-        ctx.set_viewport_size(viewport_size)
-          .set_image_resource("visbuffer_attachment", std::move(main_geometry_context.visbuffer_attachment))
-          .set_image_resource("depth_attachment", std::move(main_geometry_context.depth_attachment))
-          .set_buffer_resource("meshlet_instances_buffer", std::move(meshlet_instances_buffer))
-          .set_buffer_resource("mesh_instances_buffer", std::move(mesh_instances_buffer));
-
-        self.execute_stages_after(RenderStage::VisBufferEncode, ctx);
-
-        main_geometry_context.visbuffer_attachment = ctx.get_image_resource("visbuffer_attachment");
-        main_geometry_context.depth_attachment = ctx.get_image_resource("depth_attachment");
-        if (has_meshes) {
-          self.prepared_frame.meshlet_instances_buffer = ctx.get_buffer_resource("meshlet_instances_buffer");
-          self.prepared_frame.mesh_instances_buffer = ctx.get_buffer_resource("mesh_instances_buffer");
-        }
-      }
-
-      if (has_meshes) {
-        self.decode_visbuffer(main_geometry_context);
-      }
-    }
-
-    if (terrain != nullptr) {
-      auto terrain_decode_context = TerrainDecodeContext{
-        .bindless_set = &bindless_set,
-        .terrain_buffer = std::move(terrain_context.terrain_buffer),
-        .brush_hit_buffer = std::move(terrain_brush_context.hit_buffer),
-        .normalmap_attachment = std::move(terrain_brush_context.maps.normalmap),
-        .splatmap_attachment = std::move(terrain_brush_context.maps.splatmap),
-        .visbuffer_attachment = std::move(main_geometry_context.visbuffer_attachment),
-        .depth_attachment = std::move(main_geometry_context.depth_attachment),
-        .albedo_attachment = std::move(main_geometry_context.albedo_attachment),
-        .normal_attachment = std::move(main_geometry_context.normal_attachment),
-        .emissive_attachment = std::move(main_geometry_context.emissive_attachment),
-        .metallic_roughness_occlusion_attachment = std::move(
-          main_geometry_context.metallic_roughness_occlusion_attachment
-        ),
-        .velocity_attachment = std::move(main_geometry_context.velocity_attachment),
-      };
-      self.decode_terrain(terrain_decode_context);
-
-      main_geometry_context.visbuffer_attachment = std::move(terrain_decode_context.visbuffer_attachment);
-      main_geometry_context.depth_attachment = std::move(terrain_decode_context.depth_attachment);
-      main_geometry_context.albedo_attachment = std::move(terrain_decode_context.albedo_attachment);
-      main_geometry_context.normal_attachment = std::move(terrain_decode_context.normal_attachment);
-      main_geometry_context.emissive_attachment = std::move(terrain_decode_context.emissive_attachment);
-      main_geometry_context.metallic_roughness_occlusion_attachment = std::move(
-        terrain_decode_context.metallic_roughness_occlusion_attachment
-      );
-      main_geometry_context.velocity_attachment = std::move(terrain_decode_context.velocity_attachment);
-    }
-
-    visbuffer_attachment = std::move(main_geometry_context.visbuffer_attachment);
-    depth_attachment = std::move(main_geometry_context.depth_attachment);
-    overdraw_attachment = std::move(main_geometry_context.overdraw_attachment);
-    albedo_attachment = std::move(main_geometry_context.albedo_attachment);
-    normal_attachment = std::move(main_geometry_context.normal_attachment);
-    emissive_attachment = std::move(main_geometry_context.emissive_attachment);
-    metallic_roughness_occlusion_attachment = std::move(main_geometry_context.metallic_roughness_occlusion_attachment);
-    velocity_attachment = std::move(main_geometry_context.velocity_attachment);
-
-    const auto has_shadow_pointspot = self.prepared_frame.shadow_point_light_count +
-                                        self.prepared_frame.shadow_spot_light_count >
-                                      0;
-    if (
-      !(self.gpu_scene_flags & GPU::SceneFlags::HasDirectionalLight) || !self.directional_light_cast_shadows ||
-      !has_meshes
-    ) {
-      self.directional_vsm_cache_valid = false;
-    }
-    if ((self.directional_light_cast_shadows || has_shadow_pointspot) && has_meshes) {
-      auto rmvsm_context = RMVSMContext{
-        .bindless_set = &bindless_set,
-        .sun_moved = self.sun_direction_changed,
-        .depth_extent = render_extent,
-        .depth_attachment = std::move(depth_attachment),
-        .normal_attachment = std::move(normal_attachment),
-        .light_grid_origin = light_grid_context.grid_origin,
-        .light_grid_buffer = std::move(light_grid_context.light_grid_buffer),
-      };
-      self.draw_virtual_shadowmap(rmvsm_context);
-      depth_attachment = std::move(rmvsm_context.depth_attachment);
-      normal_attachment = std::move(rmvsm_context.normal_attachment);
-      light_grid_context.light_grid_buffer = std::move(rmvsm_context.light_grid_buffer);
-
-      vsm_chain_ran = true;
-      pointspot_views_for_lighting = std::move(rmvsm_context.pointspot_views_buffer);
-      pointspot_page_table_for_lighting = std::move(rmvsm_context.pointspot_page_table_attachment);
-
-      if (self.directional_light_cast_shadows) {
-        auto shadow_resolve_context = ShadowResolveContext{
-          .directional_clipmaps_buffer = std::move(rmvsm_context.directional_clipmaps_buffer),
-          .depth_attachment = std::move(depth_attachment),
-          .normal_attachment = std::move(normal_attachment),
-          .virtual_page_table_attachment = std::move(rmvsm_context.virtual_page_table_attachment),
-          .physical_page_table_attachment = std::move(rmvsm_context.physical_page_table_attachment),
-          .shadows_attachment = std::move(shadows_attachment),
-        };
-        self.resolve_shadowmap(shadow_resolve_context);
-        depth_attachment = std::move(shadow_resolve_context.depth_attachment);
-        normal_attachment = std::move(shadow_resolve_context.normal_attachment);
-        shadows_attachment = std::move(shadow_resolve_context.shadows_attachment);
-        rmvsm_virtual_page_table_attachment = std::move(shadow_resolve_context.virtual_page_table_attachment);
-        rmvsm_virtual_clipmaps_buffer = std::move(shadow_resolve_context.directional_clipmaps_buffer);
-        vsm_physical_pages_for_lighting = std::move(shadow_resolve_context.physical_page_table_attachment);
-      } else {
-        vsm_physical_pages_for_lighting = std::move(rmvsm_context.physical_page_table_attachment);
-        rmvsm_virtual_page_table_attachment = std::move(rmvsm_context.virtual_page_table_attachment);
-      }
-    }
-
-    auto contact_shadows_pass = vuk::make_pass(
-      "contact_shadows",
-      [sun_dir = self.directional_light.direction,
-       steps = static_cast<u32>(cvar.cvar_contact_shadows_steps.get()),
-       thickness = cvar.cvar_contact_shadows_thickness.get(),
-       length = cvar.cvar_contact_shadows_length.get()](
-        vuk::CommandBuffer& cmd_list,
-        VUK_IA(vuk::eComputeRW) result,
-        VUK_IA(vuk::eComputeSampled) src_depth,
-        VUK_BA(vuk::eComputeRead) camera
-      ) {
-        cmd_list //
-          .bind_compute_pipeline("contact_shadows")
-          .bind_image(0, 0, src_depth)
-          .bind_image(0, 1, result)
-          .bind_buffer(0, 2, camera)
-          .bind_sampler(0, 3, vuk::NearestSamplerClamped)
-          .bind_sampler(0, 4, vuk::LinearSamplerClamped)
-          .push_constants(vuk::ShaderStageFlagBits::eCompute, 0, PushConstants(sun_dir, steps, thickness, length))
-          .dispatch_invocations_per_pixel(result);
-
-        return std::make_tuple(result, src_depth, camera);
-      }
-    );
-
-    std::tie(shadows_attachment, depth_attachment, self.prepared_frame.camera_buffer) = contact_shadows_pass(
-      std::move(shadows_attachment),
-      std::move(depth_attachment),
-      std::move(self.prepared_frame.camera_buffer)
-    );
+  self.bind_frame(program->program, program->prepared);
+  const auto ticket = render_context.execute(program->program);
+  self.is_skinning_synced = ticket.has_value();
+  self.is_mesh_instances_synced = ticket.has_value();
+  if (ticket && shape.has_atmosphere) {
+    self.atmosphere_luts_dirty = false;
+  }
+  if (ticket && (shape.scene_flags & GPU::SceneFlags::HasColorGrading) != 0) {
+    self.color_grading_baked_settings = self.color_grading_settings;
+    self.color_grading_baked_tonemap = shape.tonemap;
+    self.color_grading_is_baked = true;
+    self.color_grading_dirty = false;
+  }
+  if (ticket && shape.has_tlas) {
+    self.skinned_blas_pool.commit_builds();
+  }
+  if (shape.has_ddgi) {
+    self.ddgi_history_valid = ticket.has_value();
+  }
+  if (shape.has_sssr && ticket) {
+    self.sssr_history_ping = !self.sssr_history_ping;
+    self.sssr_history_valid = true;
+  } else {
+    self.sssr_history_valid = false;
   }
 
-  if (scene_has_atmosphere && scene_has_directional_light) {
-    auto atmos_context = AtmosphereContext{
-      .sky_transmittance_lut_attachment = sky_transmittance_lut_attachment,
-      .sky_multiscatter_lut_attachment = sky_multiscatter_lut_attachment,
-      .sky_view_lut_attachment = std::move(sky_view_lut_attachment),
-      .sky_cubemap_attachment = std::move(sky_cubemap_attachment),
-      .sky_aerial_perspective_lut_attachment = std::move(sky_aerial_perspective_attachment),
-    };
-    self.draw_atmosphere(atmos_context);
-
-    sky_transmittance_lut_attachment = std::move(atmos_context.sky_transmittance_lut_attachment);
-    sky_multiscatter_lut_attachment = std::move(atmos_context.sky_multiscatter_lut_attachment);
-    sky_view_lut_attachment = std::move(atmos_context.sky_view_lut_attachment);
-    sky_cubemap_attachment = std::move(atmos_context.sky_cubemap_attachment);
-    sky_aerial_perspective_attachment = std::move(atmos_context.sky_aerial_perspective_lut_attachment);
+  if (shape.has_volumetric_fog && ticket) {
+    self.volumetric_fog_history_ping = !self.volumetric_fog_history_ping;
+    self.volumetric_fog_history_valid = true;
+  } else {
+    self.volumetric_fog_history_valid = false;
   }
-
-  const auto tlas_it = self.shared_resources.buffer_resources.find("tlas");
-  const auto use_rtao = cvar.cvar_rtao_enable.as_bool() && tlas_it != self.shared_resources.buffer_resources.end();
-  if (use_rtao) {
-    // RTAO feeds the same attachment the GTAO path writes, so PBR needs the flag either way.
-    self.gpu_scene_flags |= GPU::SceneFlags::HasGTAO;
-
-    auto rtao_context = RTAOContext{
-      .tlas = &self.scene_tlas,
-      .ray_count = static_cast<u32>(std::max(cvar.cvar_rtao_ray_count.get(), 1)),
-      .radius = cvar.cvar_rtao_radius.get(),
-      .power = cvar.cvar_rtao_power.get(),
-      .frame_index = static_cast<u32>(self.renderer.render_context->num_frames),
-      .tlas_buffer = std::move(tlas_it->second),
-      .normal_attachment = std::move(normal_attachment),
-      .depth_attachment = std::move(depth_attachment),
-      .ambient_occlusion_attachment = std::move(vbgtao_occlusion_attachment),
-    };
-    self.generate_rtao(rtao_context);
-
-    tlas_it->second = std::move(rtao_context.tlas_buffer);
-    normal_attachment = std::move(rtao_context.normal_attachment);
-    depth_attachment = std::move(rtao_context.depth_attachment);
-    vbgtao_occlusion_attachment = std::move(rtao_context.ambient_occlusion_attachment);
-  } else if (self.gpu_scene_flags & GPU::SceneFlags::HasGTAO) {
-    if (debug_uses_visbuffer) {
-      vbgtao_depth_differences_attachment = vuk::declare_ia(
-        "vbgtao depth differences",
-        {.usage = vuk::ImageUsageFlagBits::eSampled | vuk::ImageUsageFlagBits::eStorage,
-         .extent = render_extent,
-         .format = vuk::Format::eR32Uint,
-         .sample_count = vuk::Samples::e1,
-         .level_count = 1,
-         .layer_count = 1}
-      );
+  if (self.frame_params.is_upscaling) {
+    if (ticket) {
+      self.fsr3_history_ping = !self.fsr3_history_ping;
+      self.fsr3_history_valid = true;
+      self.fsr3_previous_render_size = shape.render_size;
+      self.fsr3_previous_display_size = shape.display_size;
+      self.fsr3_previous_jitter = self.current_jitter;
+      self.fsr3_frame_index += 1;
     } else {
-      vbgtao_depth_differences_attachment = std::move(visbuffer_attachment);
+      self.fsr3_history_valid = false;
     }
+  } else {
+    self.fsr3_history_valid = false;
+  }
+  return ticket;
+}
 
-    auto ao_context = AmbientOcclusionContext{
-      .noise_attachment = std::move(hilbert_noise_lut_attachment),
-      .normal_attachment = std::move(normal_attachment),
-      .depth_attachment = std::move(depth_attachment),
-      .depth_differences_attachment = std::move(vbgtao_depth_differences_attachment),
-      .ambient_occlusion_attachment = std::move(vbgtao_occlusion_attachment),
-    };
-    self.generate_ambient_occlusion(ao_context);
+auto RendererInstance::frame_shape(
+  this RendererInstance& self, glm::uvec2 display_size, vir::Format target_format, const RendererCVar& cvar
+) -> FrameShape {
+  ZoneScoped;
 
-    hilbert_noise_lut_attachment = std::move(ao_context.noise_attachment);
-    normal_attachment = std::move(ao_context.normal_attachment);
-    depth_attachment = std::move(ao_context.depth_attachment);
-    vbgtao_depth_differences_attachment = std::move(ao_context.depth_differences_attachment);
-    vbgtao_occlusion_attachment = std::move(ao_context.ambient_occlusion_attachment);
+  auto& render_context = *self.renderer.render_context;
+  const auto upscaler = static_cast<UpscalerBackend>(
+    std::clamp(cvar.cvar_upscaler_backend.get(), 0, static_cast<i32>(UpscalerBackend::Count) - 1)
+  );
+  const auto is_upscaling = upscaler != UpscalerBackend::None;
+  const auto debug_view = static_cast<GPU::DebugView>(cvar.cvar_debug_view.get());
+  const auto is_debugging = debug_view != GPU::DebugView::None && cvar.cvar_enable_debug_renderer.as_bool() &&
+                            (!is_sssr_debug_view(debug_view) || cvar.cvar_sssr_enable.as_bool());
+  const auto has_meshes = self.frame_data.mesh_instance_count > 0;
+  const auto has_blend_meshes = has_meshes && self.renderer.blend_material_count > 0;
+  const auto has_refractors = has_meshes && self.renderer.refractor_material_count > 0;
+  const auto has_tlas = render_context.use_ray_tracing() && self.tlas_has_consumer(cvar) && has_meshes &&
+                        self.scene_tlas.structure != AccelerationStructureID::Invalid;
+  const auto has_rtao = cvar.cvar_rtao_enable.as_bool() && has_tlas;
+  const auto has_ddgi = !self.probe_volumes.empty() && has_tlas && render_context.use_ray_tracing_pipeline();
 
-    if (!debug_uses_visbuffer) {
-      visbuffer_attachment = std::move(vbgtao_depth_differences_attachment);
+  if (cvar.cvar_bloom_enable.as_bool()) {
+    self.gpu_scene_flags |= GPU::SceneFlags::HasBloom;
+  }
+  // a temporal upscaler already resolves aliasing, and FXAA would smear its output
+  if (cvar.cvar_fxaa_enable.as_bool() && !is_upscaling) {
+    self.gpu_scene_flags |= GPU::SceneFlags::HasFXAA;
+  }
+  // RTAO feeds the same attachment the GTAO path writes, so PBR needs the flag either way
+  if (cvar.cvar_vbgtao_enable.as_bool() || has_rtao) {
+    self.gpu_scene_flags |= GPU::SceneFlags::HasGTAO;
+  }
+  if (
+    cvar.cvar_contact_shadows_enabled.as_bool() &&
+    (has_meshes || (self.scene.terrain && self.scene.terrain->is_baked())) &&
+    cvar.cvar_contact_shadows_length.get() > 0.0f && cvar.cvar_contact_shadows_thickness.get() > 0.0f
+  ) {
+    if (
+      (self.gpu_scene_flags & GPU::SceneFlags::HasDirectionalLight) && self.directional_contact_shadow_strength > 0.0f
+    ) {
+      self.gpu_scene_flags |= GPU::SceneFlags::HasContactShadows;
+    }
+    if (std::ranges::any_of(self.frame_data.lights, [](const GPU::Light& light) {
+          return light.contact_shadow_strength > 0.0f;
+        })) {
+      self.gpu_scene_flags |= GPU::SceneFlags::HasLocalContactShadows;
     }
   }
-
-  if (!vsm_chain_ran) {
-    pointspot_page_table_for_lighting = self.vsm_pointspot_virtual_page_table.acquire(
-      "vsm pointspot page table",
-      vuk::eFragmentSampled
-    );
-    rmvsm_virtual_page_table_attachment = self.vsm_virtual_page_table.acquire(
-      "vsm virtual page table",
-      vuk::eFragmentSampled
-    );
-    vsm_physical_pages_for_lighting = vuk::acquire_ia(
-      "vsm physical page table",
-      self.vsm_physical_page_table_attachment,
-      vuk::eFragmentSampled
-    );
-    constexpr static auto pointspot_views_size_bytes = RMVSMContext::POINT_SPOT_LAYER_COUNT *
-                                                       sizeof(GPU::VSMPointSpotView);
-    pointspot_views_for_lighting = self.renderer.render_context->alloc_transient_buffer(
-      vuk::MemoryUsage::eCPUtoGPU,
-      pointspot_views_size_bytes
-    );
-    std::memset(pointspot_views_for_lighting->mapped_ptr, 0, pointspot_views_size_bytes);
+  if (cvar.cvar_transparent_background.as_bool()) {
+    self.gpu_scene_flags |= GPU::SceneFlags::TransparentBackground;
+  }
+  if (cvar.cvar_particles_enable.as_bool()) {
+    self.gpu_scene_flags |= GPU::SceneFlags::HasParticles;
+  }
+  if (cvar.cvar_particle_sort.as_bool()) {
+    self.gpu_scene_flags |= GPU::SceneFlags::HasParticleSorting;
+  }
+  if (has_ddgi) {
+    self.gpu_scene_flags |= GPU::SceneFlags::HasDDGI;
+  }
+  if (cvar.cvar_sssr_enable.as_bool()) {
+    self.gpu_scene_flags |= GPU::SceneFlags::HasSSSR;
   }
 
-  // --- DDGI Probe Tracing ---
-  const auto draw_ddgi_probes = debug_view == GPU::DebugView::DDGIProbes && debugging;
-  const auto ddgi_distance_culling_enabled = cvar.cvar_ddgi_distance_culling.as_bool();
-  const auto ddgi_distance_culling_changed = ddgi_distance_culling_enabled != self.ddgi_distance_culling_enabled;
-  auto ddgi_irradiance_attachment = vuk::Value<vuk::ImageAttachment>{};
-  auto ddgi_distance_attachment = vuk::Value<vuk::ImageAttachment>{};
-  auto ddgi_probe_states_buffer = vuk::Value<vuk::Buffer>{};
-  auto ddgi_atlas_valid = false;
-  if (!self.probe_volumes.empty()) {
-    auto total_probe_count = 0_u32;
-    for (const auto& volume : self.probe_volumes) {
-      total_probe_count += volume.probe_count;
-    }
-
-    const auto rays_per_probe = static_cast<u32>(std::clamp(cvar.cvar_ddgi_rays_per_probe.get(), 8, 512));
-    const auto ray_data_extent = GPU::ddgi_ray_data_extent(total_probe_count, rays_per_probe);
-
-    self.allocate_ddgi_atlases(total_probe_count);
-
-    ddgi_probe_states_buffer = vuk::acquire_buf("ddgi probe states", *self.ddgi_probe_states, vuk::eMemoryRead);
-    if (!self.ddgi_history_valid) {
-      auto clear_states_pass = vuk::make_pass(
-        "ddgi clear probe states",
-        [](vuk::CommandBuffer& cmd_list, VUK_BA(vuk::eClear) probe_states) {
-          cmd_list.fill_buffer(probe_states, 0u);
-          return probe_states;
-        }
-      );
-
-      ddgi_probe_states_buffer = clear_states_pass(std::move(ddgi_probe_states_buffer));
-    }
-
-    if (tlas_it != self.shared_resources.buffer_resources.end() && frame_render_context.use_ray_tracing_pipeline()) {
-      auto ray_data_attachment = vuk::declare_ia(
-        "ddgi ray data",
-        {.usage = vuk::ImageUsageFlagBits::eSampled | vuk::ImageUsageFlagBits::eStorage,
-         .extent = ray_data_extent,
-         .format = vuk::Format::eR16G16B16A16Sfloat,
-         .sample_count = vuk::Samples::e1,
-         .level_count = 1,
-         .layer_count = 1}
-      );
-
-      auto irradiance_attachment =
-        self.ddgi_history_valid
-          ? vuk::acquire_ia("ddgi irradiance", self.ddgi_irradiance_attachment, vuk::eFragmentSampled)
-          : vuk::clear_image(vuk::discard_ia("ddgi irradiance", self.ddgi_irradiance_attachment), vuk::Black<f32>);
-      auto distance_attachment =
-        self.ddgi_history_valid
-          ? vuk::acquire_ia("ddgi distance", self.ddgi_distance_attachment, vuk::eFragmentSampled)
-          : vuk::clear_image(vuk::discard_ia("ddgi distance", self.ddgi_distance_attachment), vuk::Black<f32>);
-
-      auto ddgi_select_context = DDGISelectContext{
-        .frame_index = static_cast<u32>(self.renderer.render_context->num_frames),
-        .max_interval = static_cast<u32>(std::clamp(cvar.cvar_ddgi_update_max_interval.get(), 1, 255)),
-        .full_rate_distance = cvar.cvar_ddgi_update_full_rate_distance.get(),
-        .update_all = !self.ddgi_history_valid,
-        .force_update_all = ddgi_distance_culling_changed,
-        .distance_culling_enabled = ddgi_distance_culling_enabled,
-        .probe_volumes_buffer = self.renderer.render_context->scratch_buffer_span(std::span(self.probe_volumes)),
-        .probe_states_buffer = std::move(ddgi_probe_states_buffer),
-        .probe_update_list_buffer = vuk::acquire_buf(
-          "ddgi probe update list",
-          *self.ddgi_probe_update_list,
-          vuk::eComputeRead
-        ),
-        // Uploaded zeroed so ddgi_select_probes can atomically count into it without a clear pass.
-        .probe_update_args_buffer = self.renderer.render_context->scratch_buffer(GPU::ProbeUpdateArgs{}),
-      };
-      self.select_ddgi_probes(ddgi_select_context);
-
-      auto ddgi_trace_context = DDGITraceContext{
-        .bindless_set = &bindless_set,
-        .tlas = &self.scene_tlas,
-        .scene_flags = self.gpu_scene_flags,
-        .rays_per_probe = rays_per_probe,
-        .frame_index = static_cast<u32>(self.renderer.render_context->num_frames),
-        .light_count = static_cast<u32>(self.scene.lights.size()),
-        .max_ray_distance = cvar.cvar_ddgi_max_ray_distance.get(),
-        .max_ray_radiance = cvar.cvar_ddgi_max_ray_radiance.get(),
-        .shadow_ray_offset = cvar.cvar_ddgi_shadow_ray_offset.get(),
-        .normal_bias = cvar.cvar_ddgi_normal_bias.get(),
-        .sun_direction = self.directional_light.direction,
-        .sun_intensity = self.directional_light.intensity,
-        .ambient_color = self.sky_data.ambient_color,
-        .volume_count = static_cast<u32>(self.probe_volumes.size()),
-        .radiance_atlas_y_offset = GPU::ddgi_radiance_atlas_y_offset(total_probe_count),
-        .distance_culling_enabled = ddgi_distance_culling_enabled,
-        .bounce_valid = self.ddgi_history_valid,
-        .view_bias = cvar.cvar_ddgi_view_bias.get(),
-        .light_grid_origin = light_grid_context.grid_origin,
-        .tlas_buffer = std::move(tlas_it->second),
-        .probe_volumes_buffer = std::move(ddgi_select_context.probe_volumes_buffer),
-        .probe_states_buffer = std::move(ddgi_select_context.probe_states_buffer),
-        .light_grid_buffer = std::move(light_grid_context.light_grid_buffer),
-        .pointspot_views_buffer = std::move(pointspot_views_for_lighting),
-        .sky_view_lut_attachment = std::move(sky_view_lut_attachment),
-        .sky_transmittance_lut_attachment = std::move(sky_transmittance_lut_attachment),
-        .pointspot_page_table_attachment = std::move(pointspot_page_table_for_lighting),
-        .vsm_physical_pages_attachment = std::move(vsm_physical_pages_for_lighting),
-        .ray_data_attachment = std::move(ray_data_attachment),
-        .irradiance_attachment = std::move(irradiance_attachment),
-        .distance_attachment = std::move(distance_attachment),
-      };
-      self.trace_ddgi_probes(ddgi_trace_context);
-
-      tlas_it->second = std::move(ddgi_trace_context.tlas_buffer);
-      sky_view_lut_attachment = std::move(ddgi_trace_context.sky_view_lut_attachment);
-      sky_transmittance_lut_attachment = std::move(ddgi_trace_context.sky_transmittance_lut_attachment);
-      light_grid_context.light_grid_buffer = std::move(ddgi_trace_context.light_grid_buffer);
-      pointspot_views_for_lighting = std::move(ddgi_trace_context.pointspot_views_buffer);
-      pointspot_page_table_for_lighting = std::move(ddgi_trace_context.pointspot_page_table_attachment);
-      vsm_physical_pages_for_lighting = std::move(ddgi_trace_context.vsm_physical_pages_attachment);
-
-      auto ddgi_relocate_context = DDGIRelocateContext{
-        .rays_per_probe = rays_per_probe,
-        .frame_index = static_cast<u32>(self.renderer.render_context->num_frames),
-        .min_frontface_distance = cvar.cvar_ddgi_min_frontface_distance.get(),
-        .relocation_enabled = cvar.cvar_ddgi_probe_relocation.as_bool(),
-        .distance_culling_enabled = ddgi_distance_culling_enabled,
-        .probe_volumes_buffer = std::move(ddgi_trace_context.probe_volumes_buffer),
-        .probe_states_buffer = std::move(ddgi_trace_context.probe_states_buffer),
-        .probe_update_list_buffer = std::move(ddgi_select_context.probe_update_list_buffer),
-        .probe_update_args_buffer = std::move(ddgi_select_context.probe_update_args_buffer),
-        .ray_data_attachment = std::move(ddgi_trace_context.ray_data_attachment),
-      };
-      self.relocate_ddgi_probes(ddgi_relocate_context);
-
-      ddgi_trace_context.probe_volumes_buffer = std::move(ddgi_relocate_context.probe_volumes_buffer);
-      ddgi_trace_context.probe_states_buffer = std::move(ddgi_relocate_context.probe_states_buffer);
-      ddgi_trace_context.ray_data_attachment = std::move(ddgi_relocate_context.ray_data_attachment);
-      ddgi_select_context.probe_update_list_buffer = std::move(ddgi_relocate_context.probe_update_list_buffer);
-      ddgi_select_context.probe_update_args_buffer = std::move(ddgi_relocate_context.probe_update_args_buffer);
-
-      auto ddgi_update_context = DDGIUpdateContext{
-        .rays_per_probe = rays_per_probe,
-        .frame_index = static_cast<u32>(self.renderer.render_context->num_frames),
-        .radiance_atlas_y_offset = GPU::ddgi_radiance_atlas_y_offset(total_probe_count),
-        .hysteresis = cvar.cvar_ddgi_hysteresis.get(),
-        .max_brightness_step = cvar.cvar_ddgi_max_brightness_step.get(),
-        .firefly_ratio = cvar.cvar_ddgi_firefly_ratio.get(),
-        .hysteresis_dark_bias = cvar.cvar_ddgi_hysteresis_dark_bias.get(),
-        .probe_volumes_buffer = std::move(ddgi_trace_context.probe_volumes_buffer),
-        .probe_states_buffer = std::move(ddgi_trace_context.probe_states_buffer),
-        .probe_update_list_buffer = std::move(ddgi_select_context.probe_update_list_buffer),
-        .probe_update_args_buffer = std::move(ddgi_select_context.probe_update_args_buffer),
-        .ray_data_attachment = std::move(ddgi_trace_context.ray_data_attachment),
-        .irradiance_attachment = std::move(ddgi_trace_context.irradiance_attachment),
-        .distance_attachment = std::move(ddgi_trace_context.distance_attachment),
-      };
-      self.update_ddgi_probes(ddgi_update_context);
-      self.ddgi_distance_culling_enabled = ddgi_distance_culling_enabled;
-
-      ddgi_irradiance_attachment = std::move(ddgi_update_context.irradiance_attachment);
-      ddgi_distance_attachment = std::move(ddgi_update_context.distance_attachment);
-      ddgi_probe_states_buffer = std::move(ddgi_update_context.probe_states_buffer);
-      ddgi_atlas_valid = true;
-      self.gpu_scene_flags |= GPU::SceneFlags::HasDDGI;
-    }
+  if (is_upscaling) {
+    self.gpu_scene_flags |= GPU::SceneFlags::HasTemporalUpscaler;
   }
 
-  auto pbr_context = PBRContext{
-    .bindless_set = &bindless_set,
-    .sky_transmittance_lut_attachment = std::move(sky_transmittance_lut_attachment),
-    .sky_aerial_perspective_lut_attachment = std::move(sky_aerial_perspective_attachment),
-    .sky_view_lut_attachment = std::move(sky_view_lut_attachment),
-    .sky_cubemap_attachment = std::move(sky_cubemap_attachment),
-    .depth_attachment = std::move(depth_attachment),
-    .albedo_attachment = std::move(albedo_attachment),
-    .normal_attachment = std::move(normal_attachment),
-    .emissive_attachment = std::move(emissive_attachment),
-    .metallic_roughness_occlusion_attachment = std::move(metallic_roughness_occlusion_attachment),
-    .ambient_occlusion_attachment = std::move(vbgtao_occlusion_attachment),
-    .shadows_attachment = std::move(shadows_attachment),
-    .light_grid_origin = light_grid_context.grid_origin,
-    .light_grid_buffer = std::move(light_grid_context.light_grid_buffer),
-    .pointspot_views_buffer = std::move(pointspot_views_for_lighting),
-    .pointspot_page_table_attachment = std::move(pointspot_page_table_for_lighting),
-    .vsm_physical_pages_attachment = std::move(vsm_physical_pages_for_lighting),
-    .vsm_page_table_attachment = std::move(rmvsm_virtual_page_table_attachment),
+  const auto flags = self.gpu_scene_flags;
+  auto total_probe_count = 0_u32;
+  for (const auto& volume : self.probe_volumes) {
+    total_probe_count += volume.probe_count;
+  }
+
+  const auto has_particles = cvar.cvar_particles_enable.as_bool() && !self.frame_data.particle_emitters.empty();
+  auto shape = FrameShape{
+    .display_size = display_size,
+    .render_size = self.render_size_,
+    .upscaler = upscaler,
+    .debug_view = is_debugging ? debug_view : GPU::DebugView::None,
+    .target_format = target_format,
+    .scene_flags = flags,
+    .tonemap = self.tonemap_type,
+    .tlas = has_tlas ? self.tlas_handle() : VK_NULL_HANDLE,
+    .is_debugging = is_debugging,
+    .has_meshes = has_meshes,
+    .has_blend_meshes = has_blend_meshes,
+    .has_refractors = has_refractors,
+    .has_terrain = self.scene.terrain != nullptr && self.scene.terrain->is_baked(),
+    .has_decals = !self.decals.empty(),
+    .has_height_fog = self.camera_data.fog.density > 0.0f || self.camera_data.fog.volumetric_distance > 0.0f,
+    .has_volumetric_fog = self.camera_data.fog.volumetric_distance > 0.0f,
+    .has_sprites = !self.render_queue_2d.sprite_data.empty(),
+    .has_particles = has_particles,
+    .has_atmosphere = static_cast<bool>(flags & GPU::SceneFlags::HasAtmosphere),
+    .has_directional_light = static_cast<bool>(flags & GPU::SceneFlags::HasDirectionalLight),
+    .has_directional_shadows = self.directional_light_cast_shadows,
+    .has_pointspot_shadows = self.frame_data.shadow_point_light_count + self.frame_data.shadow_spot_light_count > 0,
+    .has_bloom = static_cast<bool>(flags & GPU::SceneFlags::HasBloom),
+    .has_fxaa = static_cast<bool>(flags & GPU::SceneFlags::HasFXAA),
+    .has_gtao = static_cast<bool>(flags & GPU::SceneFlags::HasGTAO),
+    .has_rtao = has_rtao,
+    .has_contact_shadows = static_cast<bool>(flags & GPU::SceneFlags::HasContactShadows),
+    .has_eye_adaptation = static_cast<bool>(flags & GPU::SceneFlags::HasEyeAdaptation),
+    .has_ddgi = has_ddgi,
+    .has_sssr = static_cast<bool>(flags & GPU::SceneFlags::HasSSSR),
+    .has_tlas = has_tlas,
+    .has_debug_renderer = cvar.cvar_enable_debug_renderer.as_bool(),
+    .use_mesh_shaders = self.frame_data.use_mesh_shaders,
+    .is_transparent = static_cast<bool>(flags & GPU::SceneFlags::TransparentBackground),
+    .is_particle_sort = has_particles && self.frame_data.particle_sort_enabled,
+    .particle_sorted_count = has_particles ? self.frame_data.particle_sorted_count : 0_u32,
+    .probe_volume_count = static_cast<u32>(self.probe_volumes.size()),
+    .ddgi_probe_count = total_probe_count,
+    .ddgi_rays_per_probe = static_cast<u32>(std::clamp(cvar.cvar_ddgi_rays_per_probe.get(), 8, 512)),
   };
-  final_attachment = self.apply_pbr(pbr_context, std::move(final_attachment));
-  rmvsm_virtual_page_table_attachment = std::move(pbr_context.vsm_page_table_attachment);
-  depth_attachment = std::move(pbr_context.depth_attachment);
-  albedo_attachment = std::move(pbr_context.albedo_attachment);
-  normal_attachment = std::move(pbr_context.normal_attachment);
-  emissive_attachment = std::move(pbr_context.emissive_attachment);
-  metallic_roughness_occlusion_attachment = std::move(pbr_context.metallic_roughness_occlusion_attachment);
-  vbgtao_occlusion_attachment = std::move(pbr_context.ambient_occlusion_attachment);
-
-  auto rmvsm_pointspot_page_table_attachment = std::move(pbr_context.pointspot_page_table_attachment);
-  auto rmvsm_pointspot_views_buffer = std::move(pbr_context.pointspot_views_buffer);
-  auto rmvsm_light_grid_buffer = std::move(pbr_context.light_grid_buffer);
-  const auto rmvsm_light_grid_origin = pbr_context.light_grid_origin;
-
-  // --- DDGI Apply ---
-  if (ddgi_atlas_valid) {
-    auto ddgi_apply_context = DDGIApplyContext{
-      .volume_count = static_cast<u32>(self.probe_volumes.size()),
-      .normal_bias = cvar.cvar_ddgi_normal_bias.get(),
-      .view_bias = cvar.cvar_ddgi_view_bias.get(),
-      .intensity = cvar.cvar_ddgi_intensity.get(),
-      .ambient_color = self.sky_data.ambient_color,
-      .probe_volumes_buffer = self.renderer.render_context->scratch_buffer_span(std::span(self.probe_volumes)),
-      .probe_states_buffer = std::move(ddgi_probe_states_buffer),
-      .depth_attachment = std::move(depth_attachment),
-      .albedo_attachment = std::move(albedo_attachment),
-      .normal_attachment = std::move(normal_attachment),
-      .metallic_roughness_occlusion_attachment = std::move(metallic_roughness_occlusion_attachment),
-      .ambient_occlusion_attachment = std::move(vbgtao_occlusion_attachment),
-      .irradiance_attachment = std::move(ddgi_irradiance_attachment),
-      .distance_attachment = std::move(ddgi_distance_attachment),
-    };
-
-    final_attachment = self.apply_ddgi(ddgi_apply_context, std::move(final_attachment));
-
-    depth_attachment = std::move(ddgi_apply_context.depth_attachment);
-    albedo_attachment = std::move(ddgi_apply_context.albedo_attachment);
-    normal_attachment = std::move(ddgi_apply_context.normal_attachment);
-    metallic_roughness_occlusion_attachment = std::move(ddgi_apply_context.metallic_roughness_occlusion_attachment);
-    vbgtao_occlusion_attachment = std::move(ddgi_apply_context.ambient_occlusion_attachment);
-    ddgi_irradiance_attachment = std::move(ddgi_apply_context.irradiance_attachment);
-    ddgi_distance_attachment = std::move(ddgi_apply_context.distance_attachment);
-    ddgi_probe_states_buffer = std::move(ddgi_apply_context.probe_states_buffer);
+  for (const auto& callback : self.stage_callbacks) {
+    shape.stages.push_back(callback.name);
   }
 
-  // --- 2D Pass ---
-  if (!self.render_queue_2d.sprite_data.empty()) {
-    // WARN: rq2d is copied each frame (it needs to be copied)
+  std::ranges::sort(shape.stages);
+  return shape;
+}
 
-    auto forward_2d_vis_pass = vuk::make_pass(
-      "2d_forward_vis_pass",
-      [rq2d = self.render_queue_2d, &descriptor_set = bindless_set](
-        vuk::CommandBuffer& cmd_list,
-        VUK_IA(vuk::eColorWrite) target,
-        VUK_IA(vuk::eDepthStencilRW) depth,
-        VUK_BA(vuk::eAttributeRead) vertex_buffer,
-        VUK_BA(vuk::eVertexRead) materials,
-        VUK_BA(vuk::eVertexRead) camera,
-        VUK_BA(vuk::eVertexRead) transforms_
-      ) {
-        const auto vertex_pack_2d = vuk::Packed{
-          vuk::Format::eR32Uint, // 4 material_id
-          vuk::Format::eR32Uint, // 4 flags
-          vuk::Format::eR32Uint, // 4 transforms_id
-        };
+auto RendererInstance::prepare_frame_params(
+  this RendererInstance& self, const FrameShape& shape, const RendererCVar& cvar
+) -> void {
+  ZoneScoped;
 
-        for (const auto& batch : rq2d.batches) {
-          if (batch.count < 1)
-            continue;
+  auto& params = self.frame_params;
+  params.shape = shape;
+  params.cvar = &cvar;
+  params.delta_time = static_cast<f32>(App::get_timestep().get_millis()) * 0.001f;
+  // a running scene animates on its gameplay clock so materials pause with it, the editor previews in real time
+  const auto shading_step = self.scene.is_running() ? static_cast<f64>(self.scene.last_step_delta)
+                                                    : static_cast<f64>(params.delta_time);
+  self.shading_time = std::fmod(self.shading_time + shading_step, 3600.0);
+  self.fog_noise_time += shading_step;
+  params.time = static_cast<f32>(self.shading_time);
+  params.frame_index = static_cast<u32>(self.renderer.render_context->num_frames);
+  params.is_upscaling = shape.upscaler != UpscalerBackend::None;
+  params.render_size = shape.render_size;
+  params.display_size = shape.display_size;
+  params.bloom_intensity = cvar.cvar_bloom_intensity.get();
+  params.cull_camera = GPU::CullCamera{
+    .projection_view = self.camera_data.projection_view,
+    .position = self.camera_data.position,
+    .acceptable_lod_error = self.camera_data.acceptable_lod_error,
+    .resolution = self.camera_data.resolution,
+    .near_clip = self.camera_data.near_clip,
+    .mesh_instance_count = self.frame_data.mesh_instance_count,
+    .jitter = self.current_jitter,
+    .texture_mip_bias = self.camera_data.texture_mip_bias,
+    .meshlet_instance_capacity = self.frame_data.max_meshlet_instance_count,
+  };
 
-          cmd_list.bind_graphics_pipeline("2d_forward_vis")
-            .set_depth_stencil(
-              vuk::PipelineDepthStencilStateCreateInfo{
-                .depthTestEnable = true,
-                .depthWriteEnable = true,
-                .depthCompareOp = vuk::CompareOp::eGreaterOrEqual,
-              }
-            )
-            .set_dynamic_state(vuk::DynamicStateFlagBits::eScissor | vuk::DynamicStateFlagBits::eViewport)
-            .set_viewport(0, vuk::Rect2D::framebuffer())
-            .set_scissor(0, vuk::Rect2D::framebuffer())
-            .broadcast_color_blend(vuk::BlendPreset::eOff)
-            .set_rasterization({.cullMode = vuk::CullModeFlagBits::eNone})
-            .bind_vertex_buffer(0, vertex_buffer, 0, vertex_pack_2d, vuk::VertexInputRate::eInstance)
-            .push_constants(
-              vuk::ShaderStageFlagBits::eVertex | vuk::ShaderStageFlagBits::eFragment,
-              0,
-              PushConstants(materials->device_address, camera->device_address, transforms_->device_address)
-            )
-            .bind_persistent(1, descriptor_set)
-            .draw(6, batch.count, 0, batch.offset);
-        }
-
-        return std::make_tuple(target, depth, camera, vertex_buffer, materials, transforms_);
-      }
-    );
-
-    std::tie(
-      visbuffer_attachment_2d,
-      depth_attachment,
-      self.prepared_frame.camera_buffer,
-      vertex_buffer_2d,
-      self.prepared_frame.materials_buffer,
-      self.prepared_frame.transforms_world_buffer
-    ) =
-      forward_2d_vis_pass(
-        std::move(visbuffer_attachment_2d),
-        std::move(depth_attachment),
-        std::move(vertex_buffer_2d),
-        std::move(self.prepared_frame.materials_buffer),
-        std::move(self.prepared_frame.camera_buffer),
-        std::move(self.prepared_frame.transforms_world_buffer)
-      );
-
-    auto forward_2d_pass = vuk::make_pass(
-      "2d_forward_pass",
-      [rq2d = self.render_queue_2d, &descriptor_set = bindless_set](
-        vuk::CommandBuffer& cmd_list,
-        VUK_IA(vuk::eColorWrite) target,
-        VUK_IA(vuk::eColorRW) reactive,
-        VUK_IA(vuk::eDepthStencilRW) depth,
-        VUK_BA(vuk::eAttributeRead) vertex_buffer,
-        VUK_BA(vuk::eVertexRead) materials,
-        VUK_BA(vuk::eVertexRead) camera,
-        VUK_BA(vuk::eVertexRead) transforms_
-      ) {
-        const auto vertex_pack_2d = vuk::Packed{
-          vuk::Format::eR32Uint, // 4 material_id
-          vuk::Format::eR32Uint, // 4 flags
-          vuk::Format::eR32Uint, // 4 transforms_id
-        };
-
-        for (const auto& batch : rq2d.batches) {
-          if (batch.count < 1)
-            continue;
-
-          cmd_list.bind_graphics_pipeline(batch.pipeline_name)
-            .set_depth_stencil(
-              vuk::PipelineDepthStencilStateCreateInfo{
-                .depthTestEnable = true,
-                .depthWriteEnable = true,
-                .depthCompareOp = vuk::CompareOp::eGreaterOrEqual,
-              }
-            )
-            .set_dynamic_state(vuk::DynamicStateFlagBits::eScissor | vuk::DynamicStateFlagBits::eViewport)
-            .set_viewport(0, vuk::Rect2D::framebuffer())
-            .set_scissor(0, vuk::Rect2D::framebuffer())
-            .set_color_blend(target, vuk::BlendPreset::eAlphaBlend)
-            .set_color_blend(reactive, REACTIVE_MASK_BLEND_STATE)
-            .set_rasterization({.cullMode = vuk::CullModeFlagBits::eNone})
-            .bind_vertex_buffer(0, vertex_buffer, 0, vertex_pack_2d, vuk::VertexInputRate::eInstance)
-            .push_constants(
-              vuk::ShaderStageFlagBits::eVertex | vuk::ShaderStageFlagBits::eFragment,
-              0,
-              PushConstants(materials->device_address, camera->device_address, transforms_->device_address)
-            )
-            .bind_persistent(1, descriptor_set)
-            .draw(6, batch.count, 0, batch.offset);
-        }
-
-        return std::make_tuple(target, reactive, depth, camera, vertex_buffer, materials, transforms_);
-      }
-    );
-
-    std::tie(
-      final_attachment,
-      reactive_mask_attachment,
-      depth_attachment,
-      self.prepared_frame.camera_buffer,
-      vertex_buffer_2d,
-      self.prepared_frame.materials_buffer,
-      self.prepared_frame.transforms_world_buffer
-    ) =
-      forward_2d_pass(
-        std::move(final_attachment),
-        std::move(reactive_mask_attachment),
-        std::move(depth_attachment),
-        std::move(vertex_buffer_2d),
-        std::move(self.prepared_frame.materials_buffer),
-        std::move(self.prepared_frame.camera_buffer),
-        std::move(self.prepared_frame.transforms_world_buffer)
-      );
-
-    RenderStageContext ctx(self, self.shared_resources, RenderStage::Forward2D, *self.renderer.render_context);
-    ctx.set_viewport_size(viewport_size)
-      .set_image_resource("final_attachment", final_attachment)
-      .set_image_resource("visbuffer_attachment_2d", std::move(visbuffer_attachment_2d));
-
-    self.execute_stages_after(RenderStage::Forward2D, ctx);
-
-    visbuffer_attachment_2d = ctx.get_image_resource("visbuffer_attachment_2d");
-    final_attachment = ctx.get_image_resource("final_attachment");
-  }
-
-  // --- Particle Simulation Pass ---
-  if (!self.prepared_frame.particle_emitters.empty()) {
-    auto particle_context = ParticleContext{
-      .total_capacity = self.prepared_frame.particle_total_capacity,
-      .sorted_count = self.prepared_frame.particle_sorted_count,
-      .emitter_count = static_cast<u32>(self.prepared_frame.particle_emitters.size()),
-      .total_spawn = self.prepared_frame.particle_total_spawn,
-      .needs_init = self.prepared_frame.particle_pool_reset,
-      .sort_enabled = self.prepared_frame.particle_sort_enabled,
-      .mesh_draws = std::span(self.prepared_frame.particle_mesh_draws),
-      .emitters_buffer = self.renderer.render_context->scratch_buffer_span(
-        std::span(self.prepared_frame.particle_emitters)
-      ),
-      .program_buffer = self.renderer.render_context->scratch_buffer_span(
-        std::span(self.prepared_frame.particle_instructions)
-      ),
-      .constants_buffer = self.renderer.render_context->scratch_buffer_span(
-        std::span(self.prepared_frame.particle_constants)
-      ),
-      .camera_buffer = std::move(self.prepared_frame.camera_buffer),
-      .materials_buffer = std::move(self.prepared_frame.materials_buffer),
-      .depth_attachment = std::move(depth_attachment),
-      .reactive_mask_attachment = std::move(reactive_mask_attachment),
-    };
-
-    self.simulate_particles(particle_context);
-    final_attachment = self.draw_particles(particle_context, std::move(final_attachment));
-
-    depth_attachment = std::move(particle_context.depth_attachment);
-    reactive_mask_attachment = std::move(particle_context.reactive_mask_attachment);
-    self.prepared_frame.camera_buffer = std::move(particle_context.camera_buffer);
-    self.prepared_frame.materials_buffer = std::move(particle_context.materials_buffer);
-  }
-
-  // --- DDGI Probe Debug Pass ---
-  if (draw_ddgi_probes && !self.probe_volumes.empty()) {
-    if (!ddgi_atlas_valid) {
-      self.ddgi_history_valid = false;
-    }
-
-    auto ddgi_debug_context = DDGIDebugContext{
-      .probe_radius = cvar.cvar_ddgi_probe_debug_radius.get(),
-      .atlas_valid = ddgi_atlas_valid,
-      .probe_volumes_buffer = self.renderer.render_context->scratch_buffer_span(std::span(self.probe_volumes)),
-      .probe_states_buffer = std::move(ddgi_probe_states_buffer),
-      .irradiance_attachment = ddgi_atlas_valid ? std::move(ddgi_irradiance_attachment)
-                                                : vuk::discard_ia("ddgi irradiance", self.ddgi_irradiance_attachment),
-      .depth_attachment = std::move(depth_attachment),
-    };
-
-    final_attachment = self.draw_ddgi_probes(ddgi_debug_context, std::move(final_attachment));
-    depth_attachment = std::move(ddgi_debug_context.depth_attachment);
-    ddgi_irradiance_attachment = std::move(ddgi_debug_context.irradiance_attachment);
-    ddgi_probe_states_buffer = std::move(ddgi_debug_context.probe_states_buffer);
-  }
-
-  // --- FSR3 Upscale ---
-  // sits between scene composition and post processing, so bloom and tonemap run at display
-  // resolution on the upscaled image
-  if (upscaling) {
+  if (params.is_upscaling) {
+    const auto render_size = shape.render_size;
+    const auto display_size = shape.display_size;
     self.allocate_fsr3_resources(render_size, display_size);
 
-    const auto resolution_changed = self.fsr3_previous_render_size != render_size ||
-                                    self.fsr3_previous_display_size != display_size;
-    const auto reset_history = !self.fsr3_history_valid || resolution_changed;
-
-    if (reset_history) {
+    const auto is_resolution_changed = self.fsr3_previous_render_size != render_size ||
+                                       self.fsr3_previous_display_size != display_size;
+    const auto is_reset = !self.fsr3_history_valid || is_resolution_changed || self.is_camera_cut;
+    if (is_reset) {
       self.fsr3_frame_index = 0;
     }
 
-    auto fsr3_constants = GPU::FSR3Constants{
+    auto constants = GPU::FSR3Constants{
       .render_size = glm::ivec2(render_size),
-      .previous_frame_render_size = glm::ivec2(reset_history ? render_size : self.fsr3_previous_render_size),
+      .previous_frame_render_size = glm::ivec2(is_reset ? render_size : self.fsr3_previous_render_size),
       .upscale_size = glm::ivec2(display_size),
-      .previous_frame_upscale_size = glm::ivec2(reset_history ? display_size : self.fsr3_previous_display_size),
+      .previous_frame_upscale_size = glm::ivec2(is_reset ? display_size : self.fsr3_previous_display_size),
       .max_render_size = glm::ivec2(self.fsr3_render_size),
       .max_upscale_size = glm::ivec2(self.fsr3_display_size),
       .jitter_offset = self.current_jitter,
-      .previous_frame_jitter_offset = reset_history ? self.current_jitter : self.previous_jitter,
+      .previous_frame_jitter_offset = is_reset ? self.current_jitter : self.fsr3_previous_jitter,
       // velocity is written in render resolution pixels, fsr reprojects in uv
       .motion_vector_scale = 1.0f / glm::vec2(render_size),
       .downscale_factor = glm::vec2(render_size) / glm::vec2(display_size),
       // motion vectors are built from unjittered matrices, so there is nothing to cancel
       .motion_vector_jitter_cancellation = {},
       .jitter_phase_count = static_cast<f32>(upscaler_jitter_phase_count(render_size.x, display_size.x)),
-      .delta_time = static_cast<f32>(App::get_timestep().get_millis()) * 0.001f,
+      .delta_time = params.delta_time,
       // oxylus does not pre-expose the hdr buffer, so there is no exposure delta to undo
       .delta_pre_exposure = 1.0f,
       .frame_index = static_cast<f32>(self.fsr3_frame_index),
     };
 
     // reversed-z with a finite far plane: the SDK's inverted, non-infinite case
-    {
-      const auto near_clip = self.camera_data.near_clip;
-      const auto far_clip = self.camera_data.far_clip;
-      const auto depth_min = std::max(near_clip, far_clip);
-      const auto depth_max = std::min(near_clip, far_clip);
-      const auto q = depth_max / (depth_min - depth_max);
+    const auto near_clip = self.camera_data.near_clip;
+    const auto far_clip = self.camera_data.far_clip;
+    const auto depth_min = std::max(near_clip, far_clip);
+    const auto depth_max = std::min(near_clip, far_clip);
+    const auto q = depth_max / (depth_min - depth_max);
+    const auto aspect = static_cast<f32>(render_size.x) / static_cast<f32>(render_size.y);
+    const auto fov_vertical = glm::radians(self.camera_data.fov);
+    const auto cot_half_fov_y = std::cos(0.5f * fov_vertical) / std::sin(0.5f * fov_vertical);
+    constants.device_to_view_depth = {-1.0f * q, q * depth_min, aspect / cot_half_fov_y, 1.0f / cot_half_fov_y};
+    constants.tan_half_fov = 1.0f / cot_half_fov_y;
 
-      const auto aspect = static_cast<f32>(render_size.x) / static_cast<f32>(render_size.y);
-      const auto fov_vertical = glm::radians(self.camera_data.fov);
-      const auto cot_half_fov_y = std::cos(0.5f * fov_vertical) / std::sin(0.5f * fov_vertical);
+    params.fsr3_constants = constants;
+    params.fsr3_sharpness = std::clamp(cvar.cvar_upscaler_sharpness.get(), 0.0f, 1.0f);
+    params.fsr3_reset = is_reset;
+    params.fsr3_debug_view = static_cast<u32>(std::max(cvar.cvar_upscaler_debug_view.get(), 0));
+    params.fsr3_history_ping = self.fsr3_history_ping;
+  }
 
-      fsr3_constants.device_to_view_depth = {
-        -1.0f * q,
-        q * depth_min,
-        aspect / cot_half_fov_y,
-        1.0f / cot_half_fov_y,
-      };
-      fsr3_constants.tan_half_fov = 1.0f / cot_half_fov_y;
+  if (shape.has_volumetric_fog) {
+    self.allocate_volumetric_fog_resources(shape.render_size);
+  }
+
+  params.sssr_reset = false;
+  if (shape.has_sssr) {
+    self.allocate_sssr_resources(shape.render_size);
+    params.sssr_reset = !self.sssr_history_valid || self.is_camera_cut || (params.is_upscaling && params.fsr3_reset);
+    params.sssr_history_ping = self.sssr_history_ping;
+  }
+
+  params.is_terrain_brush_active = false;
+  params.is_terrain_brush_painting = false;
+  if (shape.has_terrain) {
+    auto& terrain = *self.scene.terrain;
+    params.is_terrain_brush_active = terrain.brush.active;
+    params.is_terrain_brush_painting = terrain.brush.active && terrain.brush.painting;
+    if (params.is_terrain_brush_painting) {
+      terrain.edits_dirty = true;
     }
 
-    auto fsr3_context = FSR3Context{
-      .constants = fsr3_constants,
-      .sharpness = std::clamp(upscaler.sharpness, 0.0f, 1.0f),
-      .reset = reset_history,
-      .debug_view = static_cast<u32>(std::max(cvar.cvar_upscaler_debug_view.get(), 0)),
-      .color_attachment = std::move(final_attachment),
-      .depth_attachment = std::move(depth_attachment),
-      .velocity_attachment = std::move(velocity_attachment),
-      .reactive_mask_attachment = std::move(reactive_mask_attachment),
-      .exposure_buffer = std::move(self.prepared_frame.exposure_buffer),
+    terrain.brush.active = false;
+    terrain.brush.painting = false;
+  }
+
+  self.prepare_virtual_shadowmap();
+  self.prepare_ddgi(cvar);
+}
+
+auto RendererInstance::dump_program(this const RendererInstance& self) -> std::string {
+  if (self.program_order.empty()) {
+    return {};
+  }
+
+  const auto it = self.programs.find(self.program_order.back());
+  return it != self.programs.end() ? it->second->program.dump() : std::string{};
+}
+
+auto RendererInstance::program_for(this RendererInstance& self, const FrameShape& shape) -> RecordedFrame* {
+  ZoneScoped;
+
+  if (const auto it = self.programs.find(shape); it != self.programs.end()) {
+    const auto order = std::ranges::find(self.program_order, shape);
+    std::rotate(order, order + 1, self.program_order.end());
+    return it->second.get();
+  }
+
+  const auto timer = Timer();
+  auto recorded = std::make_unique<RecordedFrame>();
+  auto module = vir::Module{};
+  self.record_frame(module, shape, recorded->prepared);
+  auto compiled = self.renderer.render_context->compile(std::move(module));
+  if (!compiled) {
+    OX_LOG_ERROR("failed to compile the frame program ({})", std::to_underlying(compiled.error()));
+    return nullptr;
+  }
+
+  if (const auto* dump = std::getenv("OX_DUMP_IR"); dump && std::string_view(dump) == "1") {
+    OX_LOG_INFO("frame program IR:\n{}", compiled->dump());
+  }
+
+  auto& stats = self.program_stats;
+  stats.compile_count += 1;
+  stats.last_compile_ms = timer.get_elapsed_ms();
+
+  const auto evicted = std::ranges::find(self.evicted_shapes, FrameShapeHash{}(shape));
+  if (evicted != self.evicted_shapes.end()) {
+    self.evicted_shapes.erase(evicted);
+    stats.recompile_count += 1;
+    // powers of two, so a shape thrashing every frame doesn't flood the log
+    if (std::has_single_bit(stats.recompile_count)) {
+      OX_LOG_WARN(
+        "recompiled an evicted frame program in {:.1f} ms, {} times so far. More than {} frame shapes are alternating",
+        stats.last_compile_ms,
+        stats.recompile_count,
+        MAX_FRAME_PROGRAMS
+      );
+    }
+  }
+
+  recorded->program = std::move(*compiled);
+  auto* program = self.programs.emplace(shape, std::move(recorded)).first->second.get();
+  self.program_order.push_back(shape);
+  while (self.program_order.size() > MAX_FRAME_PROGRAMS) {
+    if (self.evicted_shapes.size() >= EVICTED_SHAPE_HISTORY) {
+      self.evicted_shapes.erase(self.evicted_shapes.begin());
+    }
+
+    self.evicted_shapes.push_back(FrameShapeHash{}(self.program_order.front()));
+    self.programs.erase(self.program_order.front());
+    self.program_order.erase(self.program_order.begin());
+  }
+
+  stats.cached_count = static_cast<u32>(self.programs.size());
+  return program;
+}
+
+auto RendererInstance::bind_frame(
+  this const RendererInstance& self, vir::Program& program, const PreparedFrame& prepared
+) -> void {
+  ZoneScoped;
+
+  auto& render_context = *self.renderer.render_context;
+  const auto& data = self.frame_data;
+  program.set(prepared.transforms_world, render_context.buffer(self.transforms_world_buffer));
+  program.set(prepared.transforms_previous, render_context.buffer(self.transforms_previous_buffer));
+  program.set(prepared.meshes, render_context.buffer(self.meshes_buffer));
+  program.set(prepared.blas_addresses, render_context.buffer(self.blas_addresses_buffer));
+  program.set(prepared.skinned_blas_addresses, render_context.buffer(self.skinned_blas_addresses_buffer));
+  program.set(prepared.mesh_instances, render_context.buffer(self.mesh_instances_buffer));
+  program.set(prepared.skinning_transforms, render_context.buffer(self.skinning_transforms_buffer));
+  program.set(prepared.lights, render_context.buffer(self.lights_buffer));
+  program.set(
+    prepared.meshlet_instance_visibility_mask,
+    render_context.buffer(self.meshlet_instance_visibility_mask_buffer)
+  );
+  program.set(prepared.exposure, render_context.buffer(self.exposure_buffer));
+  if (self.render_target != nullptr) {
+    program.set(prepared.post_process.render_target, *self.render_target);
+  }
+  program.set(prepared.skinned_vertices, render_context.buffer(self.skinned_vertices_buffer));
+  program.set(prepared.materials, render_context.buffer(self.renderer.materials_buffer));
+  program.set(prepared.terrain_patch_visibility_mask, render_context.buffer(self.terrain_patch_visibility_mask_buffer));
+
+  if (program.has_variable(prepared.transforms_world_staging)) {
+    auto staging = render_context.upload_frame_buffer(host_bytes(data.transforms_world), "transforms world upload");
+    if (!staging) {
+      OX_LOG_ERROR("failed to stage {}", "transforms world upload");
+    }
+    program.set(prepared.transforms_world_staging, staging.value_or(vir::Buffer{}));
+  }
+  if (program.has_variable(prepared.transforms_previous_staging)) {
+    auto staging = render_context.upload_frame_buffer(
+      host_bytes(data.transforms_previous),
+      "transforms previous upload"
+    );
+    if (!staging) {
+      OX_LOG_ERROR("failed to stage {}", "transforms previous upload");
+    }
+    program.set(prepared.transforms_previous_staging, staging.value_or(vir::Buffer{}));
+  }
+  if (program.has_variable(prepared.mesh_instances_staging)) {
+    auto staging = render_context.upload_frame_buffer(host_bytes(data.mesh_instances), "mesh instances upload");
+    if (!staging) {
+      OX_LOG_ERROR("failed to stage {}", "mesh instances upload");
+    }
+    program.set(prepared.mesh_instances_staging, staging.value_or(vir::Buffer{}));
+  }
+  self.bind_upload(program, prepared.meshes_upload, host_bytes(data.meshes), "meshes upload");
+  self.bind_upload(program, prepared.blas_addresses_upload, host_bytes(data.blas_addresses), "blas addresses upload");
+  self.bind_upload(
+    program,
+    prepared.skinned_blas_addresses_upload,
+    host_bytes(data.skinned_blas_addresses),
+    "skinned blas addresses upload"
+  );
+  if (program.has_variable(prepared.skinning_transforms_staging)) {
+    auto staging = render_context.upload_frame_buffer(
+      host_bytes(data.skinning_transforms),
+      "skinning transforms upload"
+    );
+    if (!staging) {
+      OX_LOG_ERROR("failed to stage {}", "skinning transforms upload");
+    }
+    program.set(prepared.skinning_transforms_staging, staging.value_or(vir::Buffer{}));
+  }
+  if (program.has_variable(prepared.skin_jobs)) {
+    auto staging = render_context.upload_frame_buffer(host_bytes(data.skin_jobs), "skin jobs");
+    if (!staging) {
+      OX_LOG_ERROR("failed to stage {}", "skin jobs");
+    }
+    program.set(prepared.skin_jobs, staging.value_or(vir::Buffer{}));
+  }
+  self.bind_upload(program, prepared.lights_upload, host_bytes(data.lights), "lights upload");
+  program.set(prepared.is_meshlet_visibility_reset, data.is_meshlet_visibility_reset);
+  program.set(prepared.is_terrain_visibility_reset, data.is_terrain_visibility_reset);
+  program.set(prepared.is_exposure_reset, data.is_exposure_reset);
+
+  if (program.has_variable(prepared.camera)) {
+    auto staging = render_context.upload_frame_buffer(host_bytes(self.camera_data), "camera");
+    if (!staging) {
+      OX_LOG_ERROR("failed to stage {}", "camera");
+    }
+    program.set(prepared.camera, staging.value_or(vir::Buffer{}));
+  }
+  if (program.has_variable(prepared.atmosphere)) {
+    auto staging = render_context.upload_frame_buffer(host_bytes(self.atmosphere), "atmosphere");
+    if (!staging) {
+      OX_LOG_ERROR("failed to stage {}", "atmosphere");
+    }
+    program.set(prepared.atmosphere, staging.value_or(vir::Buffer{}));
+  }
+  if (program.has_variable(prepared.dirty_mesh_instances)) {
+    auto staging = render_context.upload_frame_buffer(host_bytes(data.dirty_mesh_instances), "dirty mesh instances");
+    if (!staging) {
+      OX_LOG_ERROR("failed to stage {}", "dirty mesh instances");
+    }
+    program.set(prepared.dirty_mesh_instances, staging.value_or(vir::Buffer{}));
+  }
+  if (program.has_variable(prepared.removed_mesh_bounds)) {
+    auto staging = render_context.upload_frame_buffer(host_bytes(data.removed_mesh_bounds), "removed mesh bounds");
+    if (!staging) {
+      OX_LOG_ERROR("failed to stage {}", "removed mesh bounds");
+    }
+    program.set(prepared.removed_mesh_bounds, staging.value_or(vir::Buffer{}));
+  }
+  if (program.has_variable(prepared.probe_volumes)) {
+    auto staging = render_context.upload_frame_buffer(host_bytes(self.probe_volumes), "probe volumes");
+    if (!staging) {
+      OX_LOG_ERROR("failed to stage {}", "probe volumes");
+    }
+    program.set(prepared.probe_volumes, staging.value_or(vir::Buffer{}));
+  }
+
+  const auto has_decals = program.has_variable(prepared.decals);
+  if (has_decals) {
+    auto staging = render_context.upload_frame_buffer(host_bytes(self.decals), "decals");
+    if (!staging) {
+      OX_LOG_ERROR("failed to stage {}", "decals");
+    }
+    program.set(prepared.decals, staging.value_or(vir::Buffer{}));
+  }
+
+  program.set_bytes(prepared.decal_count, has_decals ? static_cast<u32>(self.decals.size()) : 0_u32);
+
+  if (program.has_variable(prepared.volumetric_fog.params)) {
+    auto params = self.volumetric_fog_params;
+    params.grid_size = {
+      (self.render_size_.x + GPU::FROXEL_TILE_SIZE - 1) / GPU::FROXEL_TILE_SIZE,
+      (self.render_size_.y + GPU::FROXEL_TILE_SIZE - 1) / GPU::FROXEL_TILE_SIZE,
+      GPU::FROXEL_DEPTH_SLICES,
     };
-
-    final_attachment = self.apply_fsr3(fsr3_context);
-    depth_attachment = std::move(fsr3_context.depth_attachment);
-    velocity_attachment = std::move(fsr3_context.velocity_attachment);
-    reactive_mask_attachment = std::move(fsr3_context.reactive_mask_attachment);
-    self.prepared_frame.exposure_buffer = std::move(fsr3_context.exposure_buffer);
-
-    self.fsr3_previous_render_size = render_size;
-    self.fsr3_previous_display_size = display_size;
-    self.fsr3_frame_index += 1;
+    params.is_history_valid = self.volumetric_fog_history_valid && !self.is_camera_cut ? 1_u32 : 0_u32;
+    auto staging = render_context.upload_frame_buffer(host_bytes(params), "volumetric fog params");
+    if (!staging) {
+      OX_LOG_ERROR("failed to stage {}", "volumetric fog params");
+    }
+    program.set(prepared.volumetric_fog.params, staging.value_or(vir::Buffer{}));
   }
 
-  // --- FXAA Pass ---
-  if (self.gpu_scene_flags & GPU::SceneFlags::HasFXAA) {
-    auto fxaa_attachment = vuk::declare_ia(
-      "fxaa_attachment",
-      {.usage = vuk::ImageUsageFlagBits::eSampled | vuk::ImageUsageFlagBits::eColorAttachment,
-       .sample_count = vuk::Samples::e1}
+  if (program.has_variable(prepared.volumetric_fog.fog_volumes)) {
+    // never empty, the shader only reads `fog_volume_count` of them
+    const auto placeholder = GPU::FogVolume{};
+    const auto bytes = self.fog_volumes.empty() ? host_bytes(placeholder) : host_bytes(self.fog_volumes);
+    auto staging = render_context.upload_frame_buffer(bytes, "fog volumes");
+    if (!staging) {
+      OX_LOG_ERROR("failed to stage {}", "fog volumes");
+    }
+    program.set(prepared.volumetric_fog.fog_volumes, staging.value_or(vir::Buffer{}));
+  }
+
+  if (program.has_variable(prepared.volumetric_fog.history)) {
+    const auto current_index = self.volumetric_fog_history_ping ? 1 : 0;
+    program.set(prepared.volumetric_fog.history, self.volumetric_fog_history[current_index].attachment_info());
+    program.set(
+      prepared.volumetric_fog.previous_history,
+      self.volumetric_fog_history[1 - current_index].attachment_info()
     );
-    fxaa_attachment.same_shape_as(final_attachment);
-    fxaa_attachment.same_format_as(final_attachment);
-    fxaa_attachment = vuk::clear_image(std::move(fxaa_attachment), vuk::Black<f32>);
-
-    auto fxaa_pass = vuk::make_pass(
-      "fxaa",
-      [](vuk::CommandBuffer& cmd_list, VUK_IA(vuk::eColorWrite) dst, VUK_IA(vuk::eFragmentSampled) src) {
-        const glm::vec2 inverse_screen_size = 1.f / glm::vec2(src->extent.width, src->extent.height);
-        cmd_list.bind_graphics_pipeline("fxaa")
-          .set_rasterization({})
-          .set_color_blend(dst, {})
-          .set_dynamic_state(vuk::DynamicStateFlagBits::eViewport | vuk::DynamicStateFlagBits::eScissor)
-          .set_viewport(0, vuk::Rect2D::framebuffer())
-          .set_scissor(0, vuk::Rect2D::framebuffer())
-          .bind_image(0, 0, src)
-          .bind_sampler(0, 1, vuk::LinearSamplerClamped)
-          .push_constants(vuk::ShaderStageFlagBits::eFragment, 0, PushConstants(inverse_screen_size))
-          .draw(3, 1, 0, 0);
-        return std::make_tuple(dst, src);
-      }
-    );
-
-    std::tie(final_attachment, fxaa_attachment) = fxaa_pass(std::move(fxaa_attachment), std::move(final_attachment));
   }
 
-  auto bloom_upsampled_attachment = vuk::Value<vuk::ImageAttachment>{};
-  if (self.gpu_scene_flags & GPU::SceneFlags::HasBloom) {
-    const auto bloom_extent = vuk::Extent3D{
-      .width = std::max(dst_extent.width / 2, 1u),
-      .height = std::max(dst_extent.height / 2, 1u),
-      .depth = 1,
-    };
-    bloom_upsampled_attachment = vuk::declare_ia(
-      "bloom upsampled",
-      {.usage = vuk::ImageUsageFlagBits::eSampled | vuk::ImageUsageFlagBits::eStorage,
-       .extent = bloom_extent,
-       .format = vuk::Format::eB10G11R11UfloatPack32,
-       .sample_count = vuk::SampleCountFlagBits::e1,
-       .level_count = Texture::calculate_mip_count(bloom_extent),
-       .layer_count = 1}
-    );
-    bloom_upsampled_attachment = vuk::clear_image(std::move(bloom_upsampled_attachment), vuk::Black<float>);
-  } else {
-    bloom_upsampled_attachment = vuk::declare_ia(
-      "bloom disabled",
-      {.usage = vuk::ImageUsageFlagBits::eSampled,
-       .extent = {1, 1, 1},
-       .format = vuk::Format::eB10G11R11UfloatPack32,
-       .sample_count = vuk::SampleCountFlagBits::e1,
-       .level_count = 1,
-       .layer_count = 1}
-    );
-    bloom_upsampled_attachment = vuk::clear_image(std::move(bloom_upsampled_attachment), vuk::Black<float>);
+  if (program.has_variable(prepared.sprites)) {
+    auto staging = render_context.upload_frame_buffer(host_bytes(self.render_queue_2d.sprite_data), "sprites");
+    if (!staging) {
+      OX_LOG_ERROR("failed to stage {}", "sprites");
+    }
+    program.set(prepared.sprites, staging.value_or(vir::Buffer{}));
   }
 
-  /// POST PROCESSING
-  auto post_process_context = PostProcessContext{
-    .delta_time = static_cast<f32>(App::get_timestep().get_millis()) * 0.001f,
-    .extent = dst_extent,
-    .dst_attachment = std::move(dst_attachment),
-    .final_attachment = std::move(final_attachment),
-    .bloom_upsampled_attachment = std::move(bloom_upsampled_attachment),
-  };
-
-  if (self.gpu_scene_flags & GPU::SceneFlags::HasEyeAdaptation) {
-    self.apply_eye_adaptation(post_process_context);
+  if (program.has_variable(prepared.meshlet_instances)) {
+    auto buffer = render_context.allocate_frame_buffer({
+      .size = std::max<u64>(data.meshlet_instances_size, 16),
+      .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+               VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+               VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+      .location = vir::MemoryLocation::GpuOnly,
+      .alignment = 16,
+      .name = "meshlet instances",
+    });
+    if (!buffer) {
+      OX_LOG_ERROR("failed to allocate {}", "meshlet instances");
+    }
+    program.set(prepared.meshlet_instances, buffer.value_or(vir::Buffer{}));
+  }
+  if (
+    prepared.transparent_meshlet_instances != vir::ValueID::Invalid &&
+    program.has_variable(prepared.transparent_meshlet_instances)
+  ) {
+    auto buffer = render_context.allocate_frame_buffer({
+      .size = std::max<u64>(data.meshlet_instances_size, 16),
+      .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+               VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+               VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+      .location = vir::MemoryLocation::GpuOnly,
+      .alignment = 16,
+      .name = "transparent meshlet instances",
+    });
+    if (!buffer) {
+      OX_LOG_ERROR("failed to allocate {}", "transparent meshlet instances");
+    }
+    program.set(prepared.transparent_meshlet_instances, buffer.value_or(vir::Buffer{}));
+  }
+  if (program.has_variable(prepared.visible_meshlet_instances_indices)) {
+    auto buffer = render_context.allocate_frame_buffer({
+      .size = std::max<u64>(data.visible_meshlet_instances_size, 16),
+      .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+               VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+               VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+      .location = vir::MemoryLocation::GpuOnly,
+      .alignment = 16,
+      .name = "visible meshlet instances",
+    });
+    if (!buffer) {
+      OX_LOG_ERROR("failed to allocate {}", "visible meshlet instances");
+    }
+    program.set(prepared.visible_meshlet_instances_indices, buffer.value_or(vir::Buffer{}));
+  }
+  if (program.has_variable(prepared.reordered_indices)) {
+    auto buffer = render_context.allocate_frame_buffer({
+      .size = std::max<u64>(data.reordered_indices_size, 16),
+      .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+               VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+               VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+      .location = vir::MemoryLocation::GpuOnly,
+      .alignment = 16,
+      .name = "reordered indices",
+    });
+    if (!buffer) {
+      OX_LOG_ERROR("failed to allocate {}", "reordered indices");
+    }
+    program.set(prepared.reordered_indices, buffer.value_or(vir::Buffer{}));
+  }
+  if (program.has_variable(prepared.terrain_visible_patches)) {
+    auto buffer = render_context.allocate_frame_buffer({
+      .size = std::max<u64>(data.terrain_visible_patches_size, 16),
+      .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+               VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+               VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+      .location = vir::MemoryLocation::GpuOnly,
+      .alignment = 16,
+      .name = "terrain visible patches",
+    });
+    if (!buffer) {
+      OX_LOG_ERROR("failed to allocate {}", "terrain visible patches");
+    }
+    program.set(prepared.terrain_visible_patches, buffer.value_or(vir::Buffer{}));
   }
 
-  if (self.gpu_scene_flags & GPU::SceneFlags::HasBloom) {
-    self.apply_bloom(post_process_context, cvar);
+  self.bind_acceleration_structures(program, prepared);
+  self.bind_cull_variables(program, prepared.cull);
+  self.bind_light_grid_variables(program, prepared.light_grid);
+  self.bind_terrain_variables(program, prepared.terrain);
+  self.bind_shadow_variables(program, prepared.shadow);
+  self.bind_atmosphere_variables(program, prepared.pbr);
+  self.bind_ambient_occlusion_variables(program, prepared.pbr);
+  self.bind_rtao_variables(program, prepared.pbr);
+  self.bind_pbr_variables(program, prepared.pbr);
+  self.bind_ddgi_variables(program, prepared.ddgi);
+  self.bind_fsr3_variables(program, prepared.fsr3);
+  self.bind_sssr_variables(program, prepared.sssr);
+  self.bind_eye_adaptation_variables(program, prepared.post_process);
+  self.bind_bloom_variables(program, prepared.post_process);
+  self.bind_tonemap_variables(program, prepared.post_process);
+  self.bind_particle_variables(program, prepared.particle);
+  self.bind_debug_variables(program, prepared.debug);
+
+  if (program.has_variable(prepared.particle.emitters)) {
+    auto staging = render_context.upload_frame_buffer(host_bytes(data.particle_emitters), "particle emitters");
+    if (!staging) {
+      OX_LOG_ERROR("failed to stage {}", "particle emitters");
+    }
+    program.set(prepared.particle.emitters, staging.value_or(vir::Buffer{}));
+  }
+  if (program.has_variable(prepared.particle.programs)) {
+    auto staging = render_context.upload_frame_buffer(host_bytes(data.particle_instructions), "particle programs");
+    if (!staging) {
+      OX_LOG_ERROR("failed to stage {}", "particle programs");
+    }
+    program.set(prepared.particle.programs, staging.value_or(vir::Buffer{}));
+  }
+  if (program.has_variable(prepared.particle.constants)) {
+    auto staging = render_context.upload_frame_buffer(host_bytes(data.particle_constants), "particle constants");
+    if (!staging) {
+      OX_LOG_ERROR("failed to stage {}", "particle constants");
+    }
+    program.set(prepared.particle.constants, staging.value_or(vir::Buffer{}));
+  }
+  if (program.has_variable(prepared.particle.index_counts)) {
+    auto staging = render_context.upload_frame_buffer(host_bytes(data.particle_index_counts), "particle index counts");
+    if (!staging) {
+      OX_LOG_ERROR("failed to stage {}", "particle index counts");
+    }
+    program.set(prepared.particle.index_counts, staging.value_or(vir::Buffer{}));
+  }
+  if (program.has_variable(prepared.particle.meshes)) {
+    auto staging = render_context.upload_frame_buffer(host_bytes(data.particle_meshes), "particle meshes");
+    if (!staging) {
+      OX_LOG_ERROR("failed to stage {}", "particle meshes");
+    }
+    program.set(prepared.particle.meshes, staging.value_or(vir::Buffer{}));
+  }
+  if (program.has_variable(prepared.debug.vertices)) {
+    auto staging = render_context.upload_frame_buffer(host_bytes(self.debug_vertices), "debug vertices");
+    if (!staging) {
+      OX_LOG_ERROR("failed to stage {}", "debug vertices");
+    }
+    program.set(prepared.debug.vertices, staging.value_or(vir::Buffer{}));
   }
 
-  dst_attachment = self.apply_tonemap(post_process_context);
+  for (const auto& callback : self.stage_callbacks) {
+    if (!callback.bind) {
+      continue;
+    }
 
-  // overlay passes in the PostProcessing stage bind depth as a real attachment next to the display
-  // resolution result, and vulkan needs the extents to match
-  if (upscaling) {
-    auto upscaled_depth = vuk::declare_ia(
-      "depth_image_display",
-      {.usage = vuk::ImageUsageFlagBits::eDepthStencilAttachment | vuk::ImageUsageFlagBits::eSampled,
-       .extent = dst_extent,
-       .format = vuk::Format::eD32Sfloat,
-       .sample_count = vuk::SampleCountFlagBits::e1,
-       .level_count = 1,
-       .layer_count = 1}
-    );
-    upscaled_depth = vuk::clear_image(std::move(upscaled_depth), vuk::DepthZero);
-
-    auto depth_upscale_pass = vuk::make_pass(
-      "depth upscale",
-      [](vuk::CommandBuffer& cmd_list, VUK_IA(vuk::eDepthStencilRW) dst, VUK_IA(vuk::eFragmentSampled) src) {
-        cmd_list.bind_graphics_pipeline("depth_upscale")
-          .set_rasterization({})
-          .set_depth_stencil(
-            {.depthTestEnable = true, .depthWriteEnable = true, .depthCompareOp = vuk::CompareOp::eAlways}
-          )
-          .set_dynamic_state(vuk::DynamicStateFlagBits::eViewport | vuk::DynamicStateFlagBits::eScissor)
-          .set_viewport(0, vuk::Rect2D::framebuffer())
-          .set_scissor(0, vuk::Rect2D::framebuffer())
-          .bind_image(0, 0, src)
-          .bind_sampler(0, 1, vuk::NearestSamplerClamped)
-          .draw(3, 1, 0, 0);
-
-        return std::make_tuple(dst, src);
-      }
-    );
-
-    std::tie(upscaled_depth, depth_attachment) = depth_upscale_pass(
-      std::move(upscaled_depth),
-      std::move(depth_attachment)
-    );
-    depth_attachment = std::move(upscaled_depth);
+    if (const auto it = prepared.stage_variables.find(callback.name); it != prepared.stage_variables.end()) {
+      callback.bind(program, it->second);
+    }
   }
-
-  {
-    RenderStageContext ctx(self, self.shared_resources, RenderStage::PostProcessing, *self.renderer.render_context);
-    ctx.set_viewport_size(viewport_size)
-      .set_buffer_resource("camera_buffer", std::move(self.prepared_frame.camera_buffer))
-      .set_image_resource("depth_attachment", std::move(depth_attachment))
-      .set_image_resource("result_attachment", std::move(dst_attachment));
-
-    self.execute_stages_after(RenderStage::PostProcessing, ctx);
-
-    self.prepared_frame.camera_buffer = ctx.get_buffer_resource("camera_buffer");
-    depth_attachment = ctx.get_image_resource("depth_attachment");
-    dst_attachment = ctx.get_image_resource("result_attachment");
-  }
-
-  auto debug_context = DebugContext{
-    .overdraw_heatmap_scale = debug_heatmap_scale,
-    .debug_view = debug_view,
-    .visbuffer_attachment = std::move(visbuffer_attachment),
-    // The bounding-box pass also consumes depth after the debug view is composed.
-    .depth_attachment = depth_attachment,
-    .overdraw_attachment = std::move(overdraw_attachment),
-    .albedo_attachment = std::move(albedo_attachment),
-    .normal_attachment = std::move(normal_attachment),
-    .emissive_attachment = std::move(emissive_attachment),
-    .metallic_roughness_occlusion_attachment = std::move(metallic_roughness_occlusion_attachment),
-    .ambient_occlusion_attachment = std::move(vbgtao_occlusion_attachment),
-  };
-
-  if (debug_view == GPU::DebugView::RMVSM) {
-    debug_context.vsm_page_table_attachment = std::move(rmvsm_virtual_page_table_attachment);
-    debug_context.vsm_clipmaps_buffer = std::move(rmvsm_virtual_clipmaps_buffer);
-  } else if (debug_view == GPU::DebugView::RMVSMPointSpot) {
-    debug_context.light_grid_origin = rmvsm_light_grid_origin;
-    debug_context.pointspot_views_buffer = std::move(rmvsm_pointspot_views_buffer);
-    debug_context.light_grid_buffer = std::move(rmvsm_light_grid_buffer);
-    debug_context.vsm_pointspot_page_table_attachment = std::move(rmvsm_pointspot_page_table_attachment);
-  }
-
-  if (debugging && debug_view != GPU::DebugView::DDGIProbes && self.prepared_frame.mesh_instance_count > 0) {
-    dst_attachment = self.apply_debug_view(debug_context, std::move(dst_attachment));
-  }
-
-  if (cvar.cvar_enable_debug_renderer.as_bool()) {
-    dst_attachment = self.draw_debug_shapes(std::move(depth_attachment), std::move(dst_attachment));
-  }
-
-  return dst_attachment;
 }
 
 auto RendererInstance::tlas_has_consumer(this const RendererInstance& self, const RendererCVar& cvar) -> bool {
@@ -2052,17 +1761,1517 @@ auto RendererInstance::tlas_has_consumer(this const RendererInstance& self, cons
          (!self.probe_volumes.empty() && self.renderer.render_context->use_ray_tracing_pipeline());
 }
 
+auto RendererInstance::tlas_handle(this const RendererInstance& self) -> VkAccelerationStructureKHR {
+  if (self.scene_tlas.structure == AccelerationStructureID::Invalid) {
+    return VK_NULL_HANDLE;
+  }
+
+  return self.renderer.render_context->acceleration_structure(self.scene_tlas.structure).handle;
+}
+
+auto RendererInstance::record_acceleration_structures(
+  this RendererInstance& self, vir::Module& module, FrameRecording& recording
+) -> void {
+  ZoneScoped;
+  auto& prepared = recording.prepared;
+  auto& values = recording.values;
+
+  auto& render_context = *self.renderer.render_context;
+
+  // the skinned structures, refit or rebuilt out of this frame's skinned vertices. Most frames build
+  // a handful, and a frame that builds none records nothing
+  prepared.skinned_blas_arena = module.declare_buffer_var("skinned blas arena", STRUCTURE_REST);
+  prepared.skinned_blas_scratch = module.declare_buffer_var("skinned blas scratch", STRUCTURE_REST);
+  prepared.skinned_blas_builds = module.declare_acceleration_structure_builds_var("skinned blas builds");
+  auto arena = prepared.skinned_blas_arena;
+  auto arena_scratch = prepared.skinned_blas_scratch;
+  {
+    const auto resources = std::array{
+      vir::ResourceAccess{arena, vir::Access::AccelerationStructureBuildRW},
+      vir::ResourceAccess{arena_scratch, vir::Access::AccelerationStructureBuildRW},
+      vir::ResourceAccess{values.skinned_vertices, vir::Access::AccelerationStructureBuildRead},
+    };
+    const auto built = module.build_acceleration_structures(prepared.skinned_blas_builds, {}, resources);
+    arena = built[0];
+    arena_scratch = built[1];
+    values.skinned_vertices = built[2];
+  }
+
+  prepared.tlas_instances = module.declare_buffer_var("tlas instances", vir::Access::AccelerationStructureBuildRead);
+  prepared.tlas_instance_count = module.declare_u32_var("tlas instance count", 0);
+  prepared.tlas_instance_counts = module.declare_bytes_var("tlas instance counts", sizeof(glm::uvec2));
+  auto instances = prepared.tlas_instances;
+  std::tie(
+    instances,
+    values.mesh_instances,
+    values.transforms_world,
+    values.blas_addresses,
+    values.skinned_blas_addresses,
+    values.materials
+  ) = std::tuple_cat( //
+    module
+      .begin_compute(
+        {{instances, vir::Access::ComputeWrite},
+         {values.mesh_instances, vir::Access::ComputeRead},
+         {values.transforms_world, vir::Access::ComputeRead},
+         {values.blas_addresses, vir::Access::ComputeRead},
+         {values.skinned_blas_addresses, vir::Access::ComputeRead},
+         {values.materials, vir::Access::ComputeRead}}
+      )
+      .with_name("tlas write instances")
+      .bind_compute_pipeline(render_context.pipeline("tlas_write_instances"))
+      .bind_buffer(0, 0, values.mesh_instances)
+      .bind_buffer(0, 1, values.transforms_world)
+      .bind_buffer(0, 2, values.blas_addresses)
+      .bind_buffer(0, 3, instances)
+      .bind_buffer(0, 4, values.skinned_blas_addresses)
+      .bind_buffer(0, 5, values.materials)
+      .push_constants_from(prepared.tlas_instance_counts)
+      .dispatch_invocations(prepared.tlas_instance_count, 1, 1)
+      .end_compute()
+  );
+
+  prepared.tlas = module.declare_buffer_var("tlas", STRUCTURE_REST);
+  prepared.tlas_scratch = module.declare_buffer_var("tlas scratch", STRUCTURE_REST);
+  prepared.tlas_builds = module.declare_acceleration_structure_builds_var("tlas builds");
+  auto tlas_scratch = prepared.tlas_scratch;
+  {
+    // the arena rides along so the build lands after the skinned structures it points at
+    const auto resources = std::array{
+      vir::ResourceAccess{prepared.tlas, vir::Access::AccelerationStructureBuildWrite},
+      vir::ResourceAccess{instances, vir::Access::AccelerationStructureBuildRead},
+      vir::ResourceAccess{tlas_scratch, vir::Access::AccelerationStructureBuildRW},
+      vir::ResourceAccess{arena, vir::Access::AccelerationStructureBuildRead},
+    };
+    const auto built = module.build_acceleration_structures(prepared.tlas_builds, {}, resources);
+    values.tlas = built[0];
+    instances = built[1];
+    tlas_scratch = built[2];
+    arena = built[3];
+  }
+
+  module.export_to(arena, STRUCTURE_REST);
+  module.export_to(arena_scratch, STRUCTURE_REST);
+  module.export_to(instances, vir::Access::AccelerationStructureBuildRead);
+  module.export_to(tlas_scratch, STRUCTURE_REST);
+  self.shared_resources.buffer_resources["tlas"] = values.tlas;
+}
+
+auto RendererInstance::bind_acceleration_structures(
+  this const RendererInstance& self, vir::Program& program, const PreparedFrame& prepared
+) -> void {
+  ZoneScoped;
+
+  const auto& render_context = *self.renderer.render_context;
+  const auto& data = self.frame_data;
+  // a structure nothing has built yet still binds, against a stand-in
+  const auto tlas_buffer = self.scene_tlas.structure != AccelerationStructureID::Invalid
+                             ? render_context.acceleration_structure(self.scene_tlas.structure).buffer
+                             : BufferID::Invalid;
+
+  program.set(
+    prepared.skinned_blas_arena,
+    render_context.buffer(
+      self.skinned_blas_pool.buffer != BufferID::Invalid ? self.skinned_blas_pool.buffer : self.placeholder_buffer
+    )
+  );
+  program.set(
+    prepared.skinned_blas_scratch,
+    render_context.buffer(
+      self.skinned_blas_pool.scratch_buffer != BufferID::Invalid ? self.skinned_blas_pool.scratch_buffer
+                                                                 : self.placeholder_buffer
+    )
+  );
+  program.set(prepared.skinned_blas_builds, data.skinned_blas_builds);
+  program.set(
+    prepared.tlas_instances,
+    render_context.buffer(
+      self.scene_tlas.instances_buffer != BufferID::Invalid ? self.scene_tlas.instances_buffer : self.placeholder_buffer
+    )
+  );
+  program.set(prepared.tlas_instance_count, data.mesh_instance_count);
+  program.set_bytes(prepared.tlas_instance_counts, glm::uvec2(data.mesh_instance_count, data.skinned_instance_count));
+  program.set(
+    prepared.tlas,
+    render_context.buffer(tlas_buffer != BufferID::Invalid ? tlas_buffer : self.placeholder_buffer)
+  );
+  program.set(
+    prepared.tlas_scratch,
+    render_context.buffer(
+      self.scene_tlas.scratch_buffer != BufferID::Invalid ? self.scene_tlas.scratch_buffer : self.placeholder_buffer
+    )
+  );
+  program.set(prepared.tlas_builds, data.tlas_builds);
+}
+
+auto RendererInstance::record_frame(
+  this RendererInstance& self, vir::Module& module, const FrameShape& shape, PreparedFrame& prepared
+) -> void {
+  ZoneScoped;
+
+  auto& render_context = *self.renderer.render_context;
+  const auto& data = self.frame_data;
+  const auto render_extent = vir::Extent3D{shape.render_size.x, shape.render_size.y, 1};
+  const auto display_extent = vir::Extent3D{shape.display_size.x, shape.display_size.y, 1};
+  const auto is_upscaling = shape.upscaler != UpscalerBackend::None;
+  const auto is_overdraw = shape.is_debugging && shape.debug_view == GPU::DebugView::Overdraw;
+  const auto black = vir::ClearValue::rgba_f32(0.0f, 0.0f, 0.0f, 1.0f);
+  const auto white = vir::ClearValue::rgba_f32(1.0f, 1.0f, 1.0f, 1.0f);
+  const auto zero = vir::ClearValue::rgba_f32(0.0f, 0.0f, 0.0f, 0.0f);
+
+  // --- per frame inputs ---
+  auto recording = FrameRecording{.shape = shape, .prepared = prepared};
+  auto& values = recording.values;
+  prepared.transforms_world = module.declare_buffer_var("transforms world", SCENE_BUFFER_REST);
+  prepared.transforms_previous = module.declare_buffer_var("transforms previous", SCENE_BUFFER_REST);
+  std::tie(values.transforms_world, prepared.transforms_world_staging) = record_run_upload<GPU::TransformWorld>(
+    module,
+    data.transform_runs,
+    "transforms world upload",
+    prepared.transforms_world
+  );
+  std::tie(values.transforms_previous, prepared.transforms_previous_staging) = record_run_upload<
+    GPU::TransformPrevious>(module, data.transform_runs, "transforms previous upload", prepared.transforms_previous);
+
+  prepared.meshes = module.declare_buffer_var("meshes", SCENE_BUFFER_REST);
+  prepared.blas_addresses = module.declare_buffer_var("blas addresses", SCENE_BUFFER_REST);
+  prepared.skinned_blas_addresses = module.declare_buffer_var("skinned blas addresses", SCENE_BUFFER_REST);
+  // read back by the next frame through the pointers in here, so it rests read and write
+  prepared.mesh_instances = module.declare_buffer_var("mesh instances", GPU_STATE_REST);
+  prepared.skinning_transforms = module.declare_buffer_var("skinning transforms", SCENE_BUFFER_REST);
+  prepared.lights = module.declare_buffer_var("lights", SCENE_BUFFER_REST);
+  values.meshes = record_upload(module, "meshes upload", prepared.meshes, prepared.meshes_upload);
+  values.blas_addresses = record_upload(
+    module,
+    "blas addresses upload",
+    prepared.blas_addresses,
+    prepared.blas_addresses_upload
+  );
+  values.skinned_blas_addresses = record_upload(
+    module,
+    "skinned blas addresses upload",
+    prepared.skinned_blas_addresses,
+    prepared.skinned_blas_addresses_upload
+  );
+  std::tie(values.mesh_instances, prepared.mesh_instances_staging) = record_run_upload<GPU::MeshInstance>(
+    module,
+    data.mesh_instance_runs,
+    "mesh instances upload",
+    prepared.mesh_instances
+  );
+  std::tie(values.skinning_transforms, prepared.skinning_transforms_staging) =
+    record_run_upload<GPU::SkinningTransform>(
+      module,
+      data.skinning_transform_runs,
+      "skinning transforms upload",
+      prepared.skinning_transforms
+    );
+  values.lights = record_upload(module, "lights upload", prepared.lights, prepared.lights_upload);
+
+  // both decode passes push the decal address, so a frame without decals points them at a stand in
+  if (shape.has_decals) {
+    prepared.decals = module.declare_buffer_var("decals", vir::Access::None);
+    values.decals = prepared.decals;
+  } else {
+    values.decals = module.transient_buffer({
+      .size = sizeof(GPU::Decal),
+      .usage = TRANSIENT_BUFFER_USAGE,
+      .location = vir::MemoryLocation::GpuOnly,
+      .name = "unused decals",
+    });
+    values.decal_tiles = module.transient_buffer({
+      .size = sizeof(u32),
+      .usage = TRANSIENT_BUFFER_USAGE,
+      .location = vir::MemoryLocation::GpuOnly,
+      .name = "unused decal tiles",
+    });
+  }
+
+  prepared.decal_count = module.declare_bytes_var("decal count", sizeof(u32));
+
+  prepared.meshlet_instance_visibility_mask = module.declare_buffer_var(
+    "meshlet instance visibility mask",
+    GPU_STATE_REST
+  );
+  prepared.exposure = module.declare_buffer_var("exposure", GPU_STATE_REST);
+  std::tie(
+    values.meshlet_instance_visibility_mask,
+    prepared.is_meshlet_visibility_reset
+  ) = record_fill(module, "meshlet instance visibility reset", prepared.meshlet_instance_visibility_mask, 0);
+  std::tie(
+    values.exposure,
+    prepared.is_exposure_reset
+  ) = record_fill(module, "exposure reset", prepared.exposure, std::bit_cast<u32>(1.0f));
+
+  prepared.skinned_vertices = module.declare_buffer_var("skinned vertices", GPU_STATE_REST);
+  prepared.materials = module.declare_buffer_var("materials", SCENE_BUFFER_REST);
+  values.skinned_vertices = prepared.skinned_vertices;
+  values.materials = prepared.materials;
+
+  prepared.camera = module.declare_buffer_var("camera", vir::Access::None);
+  prepared.atmosphere = module.declare_buffer_var("atmosphere", vir::Access::None);
+  prepared.dirty_mesh_instances = module.declare_buffer_var("dirty mesh instances", vir::Access::None);
+  prepared.removed_mesh_bounds = module.declare_buffer_var("removed mesh bounds", vir::Access::None);
+  prepared.skin_jobs = module.declare_buffer_var("skin jobs", vir::Access::None);
+  prepared.meshlet_instances = module.declare_buffer_var("meshlet instances", vir::Access::None);
+  if (shape.has_blend_meshes || shape.has_refractors) {
+    prepared.transparent_meshlet_instances = module.declare_buffer_var(
+      "transparent meshlet instances",
+      vir::Access::None
+    );
+  }
+  prepared.visible_meshlet_instances_indices = module.declare_buffer_var(
+    "visible meshlet instances",
+    vir::Access::None
+  );
+  prepared.reordered_indices = module.declare_buffer_var("reordered indices", vir::Access::None);
+  values.camera = prepared.camera;
+  values.atmosphere = prepared.atmosphere;
+  values.dirty_mesh_instances = prepared.dirty_mesh_instances;
+  values.removed_mesh_bounds = prepared.removed_mesh_bounds;
+  values.skin_jobs = prepared.skin_jobs;
+  values.meshlet_instances = prepared.meshlet_instances;
+  values.transparent_meshlet_instances = prepared.transparent_meshlet_instances;
+  values.visible_meshlet_instances_indices = prepared.visible_meshlet_instances_indices;
+  values.reordered_indices = prepared.reordered_indices;
+
+  // --- attachments ---
+  const auto hdr_format = shape.is_transparent ? vir::Format::RGBA16Sfloat : vir::Format::B10G11R11UfloatPack32;
+  auto final_attachment = module.transient_image({.extent = render_extent, .format = hdr_format, .name = "final"});
+  final_attachment = module.clear(final_attachment, shape.is_transparent ? zero : black);
+  auto depth_attachment = module.transient_image(
+    {.extent = render_extent, .format = vir::Format::D32Sfloat, .name = "depth"}
+  );
+
+  depth_attachment = module.clear(depth_attachment, vir::ClearValue::depth(0.0f));
+  auto froxel_tile_depth_attachment = vir::ValueID::Invalid;
+
+  const auto hiz_extent = vir::Extent3D{
+    .width = std::bit_ceil((render_extent.width + 1) >> 1),
+    .height = std::bit_ceil((render_extent.height + 1) >> 1),
+    .depth = 1,
+  };
+  auto hiz_attachment = module.transient_image({
+    .extent = hiz_extent,
+    .format = vir::Format::R32Sfloat,
+    .mip_levels = std::min(Texture::calculate_mip_count(hiz_extent), 13u),
+    .name = "hiz",
+  });
+  hiz_attachment = module.clear(hiz_attachment, zero);
+
+  auto sky_transmittance_lut_attachment = self.sky_transmittance_lut.import(module, TEXTURE_REST);
+  auto sky_multiscatter_lut_attachment = self.sky_multiscatter_lut.import(module, TEXTURE_REST);
+  auto sky_cubemap_attachment = self.sky_cubemap.import(module, TEXTURE_REST);
+  auto hilbert_noise_attachment = self.hilbert_noise_lut.import(module, TEXTURE_REST);
+  auto color_grading_lut_attachment = self.color_grading_lut.import(module, TEXTURE_REST);
+  auto sky_view_lut_attachment = module.transient_image({
+    .extent = self.sky_view_lut_extent,
+    .format = vir::Format::RGBA16Sfloat,
+    .name = "sky view lut",
+  });
+  auto sky_aerial_perspective_attachment = module.transient_image({
+    .extent = self.sky_aerial_perspective_lut_extent,
+    .format = vir::Format::RGBA16Sfloat,
+    .image_type = vir::ImageType::e3D,
+    .view_type = vir::ImageViewType::e3D,
+    .name = "sky aerial perspective",
+  });
+
+  // the sky runs on async compute ahead of the visbuffer, and its passes write every texel of both
+  // luts, so they are cleared only when no atmosphere fills them
+  if (shape.has_atmosphere && shape.has_directional_light) {
+    auto atmosphere_context = AtmosphereContext{
+      .sky_transmittance_lut_attachment = sky_transmittance_lut_attachment,
+      .sky_multiscatter_lut_attachment = sky_multiscatter_lut_attachment,
+      .sky_view_lut_attachment = sky_view_lut_attachment,
+      .sky_cubemap_attachment = sky_cubemap_attachment,
+      .sky_aerial_perspective_lut_attachment = sky_aerial_perspective_attachment,
+    };
+    self.draw_atmosphere(module, recording, atmosphere_context);
+    sky_transmittance_lut_attachment = atmosphere_context.sky_transmittance_lut_attachment;
+    sky_multiscatter_lut_attachment = atmosphere_context.sky_multiscatter_lut_attachment;
+    sky_view_lut_attachment = atmosphere_context.sky_view_lut_attachment;
+    sky_cubemap_attachment = atmosphere_context.sky_cubemap_attachment;
+    sky_aerial_perspective_attachment = atmosphere_context.sky_aerial_perspective_lut_attachment;
+  } else {
+    sky_view_lut_attachment = module.clear(sky_view_lut_attachment, black);
+    sky_aerial_perspective_attachment = module.clear(sky_aerial_perspective_attachment, black);
+  }
+
+  auto visbuffer_attachment = module.transient_image(
+    {.extent = render_extent, .format = vir::Format::R32Uint, .name = "visbuffer"}
+  );
+  // cleared to an invalid transform id
+  auto visbuffer_2d_attachment = module.transient_image(
+    {.extent = render_extent, .format = vir::Format::R32Uint, .name = "visbuffer 2d"}
+  );
+  visbuffer_2d_attachment = module.clear(
+    visbuffer_2d_attachment,
+    vir::ClearValue::rgba_u32(~0_u32, ~0_u32, ~0_u32, ~0_u32)
+  );
+  auto overdraw_attachment = module.transient_image({
+    .extent = is_overdraw ? render_extent : vir::Extent3D{1, 1, 1},
+    .format = vir::Format::R32Uint,
+    .name = "overdraw",
+  });
+
+  // before anything reads vertex positions: the culling passes, both visbuffer encoders and every
+  // shadow pass all fetch through the same pointers this rewrites
+  if (shape.has_meshes) {
+    self.skin_vertices(module, recording);
+  }
+
+  {
+    const auto extent = glm::uvec2(render_extent.width, render_extent.height);
+    std::tie(visbuffer_attachment, overdraw_attachment) = std::tuple_cat(
+      module
+        .begin_compute(
+          {{visbuffer_attachment, vir::Access::ComputeWrite}, {overdraw_attachment, vir::Access::ComputeWrite}}
+        )
+        .with_name("vis clear")
+        .bind_compute_pipeline(render_context.pipeline("visbuffer_clear"))
+        .specialize_constant(0, is_overdraw)
+        .bind_image(0, 0, visbuffer_attachment)
+        .bind_image(0, 1, overdraw_attachment)
+        .push_constants(PushConstants(extent))
+        .dispatch_invocations_per_pixel(visbuffer_attachment)
+        .end_compute()
+    );
+  }
+
+  auto albedo_attachment = module.transient_image(
+    {.extent = render_extent, .format = vir::Format::RGBA8Srgb, .name = "albedo"}
+  );
+
+  albedo_attachment = module.clear(albedo_attachment, black);
+  auto normal_attachment = module.transient_image(
+    {.extent = render_extent,
+     .format = shape.has_sssr ? vir::Format::RGBA16Sfloat : vir::Format::RGBA8Snorm,
+     .name = "normal"}
+  );
+
+  normal_attachment = module.clear(normal_attachment, black);
+  auto emissive_attachment = module.transient_image(
+    {.extent = render_extent, .format = vir::Format::B10G11R11UfloatPack32, .name = "emissive"}
+  );
+
+  emissive_attachment = module.clear(emissive_attachment, black);
+  auto metallic_roughness_occlusion_attachment = module.transient_image(
+    {.extent = render_extent, .format = vir::Format::RG8Unorm, .name = "metallic roughness occlusion"}
+  );
+
+  metallic_roughness_occlusion_attachment = module.clear(metallic_roughness_occlusion_attachment, black);
+  // alpha blended content (sprites, particles) cannot produce a meaningful motion vector, so it
+  // marks itself reactive here and the upscaler leans on the current frame in those pixels
+  auto reactive_mask_attachment = module.transient_image(
+    {.extent = render_extent, .format = vir::Format::R8Unorm, .name = "reactive mask"}
+  );
+  reactive_mask_attachment = module.clear(reactive_mask_attachment, black);
+  // background pixels keep a zero vector, which reprojects onto themselves
+  auto velocity_attachment = module.transient_image(
+    {.extent = render_extent, .format = vir::Format::RG16Sfloat, .name = "velocity"}
+  );
+  velocity_attachment = module.clear(velocity_attachment, zero);
+  auto ambient_occlusion_attachment = module.transient_image(
+    {.extent = render_extent, .format = vir::Format::R8Unorm, .name = "ambient occlusion"}
+  );
+
+  ambient_occlusion_attachment = module.clear(ambient_occlusion_attachment, white);
+
+  auto vsm_virtual_page_table_attachment = self.vsm_virtual_page_table.import(module, TEXTURE_REST);
+  auto vsm_pointspot_page_table_attachment = self.vsm_pointspot_virtual_page_table.import(module, TEXTURE_REST);
+  auto vsm_physical_pages_attachment = self.vsm_physical_page_table.import(module, TEXTURE_REST);
+  auto vsm_directional_clipmaps_buffer = vir::ValueID::Invalid;
+  auto pointspot_views_buffer = vir::ValueID::Invalid;
+
+  auto light_grid_context = LightGridContext{};
+  build_light_grid(module, render_context, recording, light_grid_context);
+  auto light_grid_buffer = light_grid_context.light_grid_buffer;
+
+  if (shape.has_tlas) {
+    self.record_acceleration_structures(module, recording);
+  }
+
+  // the refractor visbuffer and its meshlet list are only handed over when the shape has refractors
+  const auto record_visbuffer_stages = [&](vir::ValueID visbuffer, vir::ValueID depth, vir::ValueID refractor_visbuffer)
+    -> std::tuple<vir::ValueID, vir::ValueID, vir::ValueID> {
+    auto resources = SharedResources{};
+    resources.image_resources = {{"visbuffer_attachment", visbuffer}, {"depth_attachment", depth}};
+    resources.buffer_resources = {
+      {"meshlet_instances_buffer", values.meshlet_instances},
+      {"mesh_instances_buffer", values.mesh_instances},
+    };
+    const auto has_refractor_visbuffer = refractor_visbuffer != vir::ValueID::Invalid;
+    if (has_refractor_visbuffer) {
+      resources.image_resources["refractor_visbuffer_attachment"] = refractor_visbuffer;
+      resources.buffer_resources["transparent_meshlet_instances_buffer"] = values.transparent_meshlet_instances;
+    }
+
+    self.execute_stages_after(RenderStage::VisBufferEncode, module, resources, prepared);
+    values.meshlet_instances = resources.buffer_resources.at("meshlet_instances_buffer");
+    values.mesh_instances = resources.buffer_resources.at("mesh_instances_buffer");
+    if (has_refractor_visbuffer) {
+      refractor_visbuffer = resources.image_resources.at("refractor_visbuffer_attachment");
+      values.transparent_meshlet_instances = resources.buffer_resources.at("transparent_meshlet_instances_buffer");
+    }
+
+    return {
+      resources.image_resources.at("visbuffer_attachment"),
+      resources.image_resources.at("depth_attachment"),
+      refractor_visbuffer
+    };
+  };
+
+  // shared by both culls so the visibility and dispatch buffers the early pass's `cull_meshes`
+  // allocates carry into the late pass, and into the transparency cull after lighting
+  auto cull_geometry_context = CullGeometryContext{
+    .use_hiz = true,
+    .init_cull_meshes = true,
+  };
+  if (shape.has_blend_meshes) {
+    cull_geometry_context.cull_flags |= GPU::CullFlag::RouteBlend;
+  }
+
+  if (shape.has_refractors) {
+    cull_geometry_context.cull_flags |= GPU::CullFlag::RouteRefractors;
+  }
+
+  auto contact_visibility_attachment = vir::ValueID::Invalid;
+  auto refractor_visbuffer_attachment = vir::ValueID::Invalid;
+  auto refractor_depth_attachment = vir::ValueID::Invalid;
+  auto blend_visbuffer_attachment = vir::ValueID::Invalid;
+  auto blend_depth_attachment = vir::ValueID::Invalid;
+
+  // --- 3D ---
+  if (shape.has_meshes || shape.has_terrain) {
+    auto main_geometry_context = MainGeometryContext{
+      .draw_overdraw = is_overdraw,
+      .depth_attachment = depth_attachment,
+      .hiz_attachment = hiz_attachment,
+      .visbuffer_attachment = visbuffer_attachment,
+      .overdraw_attachment = overdraw_attachment,
+      .albedo_attachment = albedo_attachment,
+      .normal_attachment = normal_attachment,
+      .emissive_attachment = emissive_attachment,
+      .metallic_roughness_occlusion_attachment = metallic_roughness_occlusion_attachment,
+      .velocity_attachment = velocity_attachment,
+    };
+
+    auto terrain_context = TerrainContext{};
+    auto terrain_brush_context = TerrainBrushContext{};
+    if (shape.has_terrain) {
+      terrain_context.terrain_buffer = self.build_terrain_buffer(module, recording);
+      prepared.terrain_visible_patches = module.declare_buffer_var("terrain visible patches", vir::Access::None);
+      prepared.terrain_patch_visibility_mask = module.declare_buffer_var(
+        "terrain patch visibility mask",
+        GPU_STATE_REST
+      );
+      terrain_context.visible_patches_buffer = prepared.terrain_visible_patches;
+      std::tie(
+        terrain_context.patch_visibility_mask_buffer,
+        prepared.is_terrain_visibility_reset
+      ) = record_fill(module, "terrain patch visibility reset", prepared.terrain_patch_visibility_mask, 0);
+
+      // each map rests where Terrain::bake leaves it
+      prepared.terrain
+        .heightmap = module.declare_image_var("terrain heightmap", vir::Format::R16Unorm, TERRAIN_HEIGHT_REST);
+      prepared.terrain.ridgemap = module.declare_image_var("terrain ridgemap", vir::Format::R16Sfloat, TEXTURE_REST);
+      prepared.terrain.normalmap = module.declare_image_var("terrain normalmap", vir::Format::RG16Sfloat, TEXTURE_REST);
+      prepared.terrain.splatmap = module.declare_image_var("terrain splatmap", vir::Format::RGBA8Unorm, TEXTURE_REST);
+      prepared.terrain
+        .patch_minmax = module.declare_image_var("terrain patch minmax", vir::Format::RG16Unorm, TERRAIN_HEIGHT_REST);
+      prepared.terrain
+        .height_edit = module.declare_image_var("terrain height edit", vir::Format::R32Sfloat, TERRAIN_EDIT_REST);
+      prepared.terrain
+        .splat_edit = module.declare_image_var("terrain splat edit", vir::Format::RGBA8Unorm, TERRAIN_EDIT_REST);
+      prepared.terrain.track = module.declare_buffer_var("terrain track", vir::Access::None);
+      prepared.terrain.track_points = module.declare_buffer_var("terrain track points", vir::Access::None);
+      prepared.terrain.stamps = module.declare_buffer_var("terrain stamps", vir::Access::None);
+      terrain_brush_context.maps = TerrainMapValues{
+        .heightmap = prepared.terrain.heightmap,
+        .ridgemap = prepared.terrain.ridgemap,
+        .normalmap = prepared.terrain.normalmap,
+        .splatmap = prepared.terrain.splatmap,
+        .patch_minmax = prepared.terrain.patch_minmax,
+        .height_edit = prepared.terrain.height_edit,
+        .splat_edit = prepared.terrain.splat_edit,
+        .track = prepared.terrain.track,
+        .track_points = prepared.terrain.track_points,
+        .stamps = prepared.terrain.stamps,
+      };
+      self.apply_terrain_brush(module, recording, terrain_brush_context);
+      terrain_context.heightmap_attachment = terrain_brush_context.maps.heightmap;
+      terrain_context.patch_minmax_attachment = terrain_brush_context.maps.patch_minmax;
+    }
+
+    const auto run_geometry_pass = [&](bool is_late) {
+      if (is_late) {
+        cull_geometry_context.cull_flags |= GPU::CullFlag::LatePass;
+        cull_geometry_context.init_cull_meshes = false;
+      }
+
+      if (shape.has_meshes) {
+        cull_geometry_context.hiz_attachment = main_geometry_context.hiz_attachment;
+        cull_geometry(module, render_context, recording, cull_geometry_context);
+        main_geometry_context.hiz_attachment = cull_geometry_context.hiz_attachment;
+        main_geometry_context.draw_geometry_cmd_buffer = cull_geometry_context.draw_geometry_cmd_buffer;
+        main_geometry_context.cull_flags = cull_geometry_context.cull_flags;
+        main_geometry_context.visibility_buffer = cull_geometry_context.visibility_buffer;
+        self.draw_for_visbuffer(module, recording, main_geometry_context);
+        cull_geometry_context.visibility_buffer = main_geometry_context.visibility_buffer;
+        if (shape.use_mesh_shaders) {
+          cull_geometry_context.cull_meshlets_cmd_buffer = main_geometry_context.draw_geometry_cmd_buffer;
+        }
+      }
+
+      if (shape.has_terrain) {
+        terrain_context.cull_flags = GPU::CullFlag::TestFrustum | GPU::CullFlag::TestOcclusion;
+        if (is_late) {
+          terrain_context.cull_flags |= GPU::CullFlag::LatePass;
+        }
+
+        terrain_context.hiz_attachment = main_geometry_context.hiz_attachment;
+        cull_terrain(module, render_context, recording, terrain_context);
+        main_geometry_context.hiz_attachment = terrain_context.hiz_attachment;
+
+        terrain_context.visbuffer_attachment = main_geometry_context.visbuffer_attachment;
+        terrain_context.depth_attachment = main_geometry_context.depth_attachment;
+        self.draw_terrain_for_visbuffer(module, recording, terrain_context);
+        main_geometry_context.visbuffer_attachment = terrain_context.visbuffer_attachment;
+        main_geometry_context.depth_attachment = terrain_context.depth_attachment;
+      }
+    };
+
+    run_geometry_pass(false);
+    self.generate_hiz(module, render_context, main_geometry_context);
+    run_geometry_pass(true);
+
+    if (shape.has_refractors) {
+      std::tie(
+        refractor_visbuffer_attachment,
+        refractor_depth_attachment
+      ) = self.draw_transparent_visbuffer(module, recording, cull_geometry_context, main_geometry_context, true);
+    }
+
+    if (shape.has_blend_meshes) {
+      std::tie(
+        blend_visbuffer_attachment,
+        blend_depth_attachment
+      ) = self.draw_transparent_visbuffer(module, recording, cull_geometry_context, main_geometry_context, false);
+    }
+
+    // after the refractors, so editor picking and outlines see glass ahead of what's behind it
+    std::tie(
+      main_geometry_context.visbuffer_attachment,
+      main_geometry_context.depth_attachment,
+      refractor_visbuffer_attachment
+    ) =
+      record_visbuffer_stages(
+        main_geometry_context.visbuffer_attachment,
+        main_geometry_context.depth_attachment,
+        refractor_visbuffer_attachment
+      );
+
+    // the opaque depth is final here, recorded any later the trace would not be done by the time lighting waits on it
+    if (shape.has_contact_shadows) {
+      contact_visibility_attachment = self.draw_contact_shadows(
+        module,
+        recording,
+        main_geometry_context.depth_attachment
+      );
+    }
+
+    if (shape.has_decals) {
+      auto decal_cull_context = DecalCullContext{.depth_attachment = main_geometry_context.depth_attachment};
+      self.cull_decals(module, recording, decal_cull_context);
+      main_geometry_context.depth_attachment = decal_cull_context.depth_attachment;
+    }
+
+    if (shape.has_meshes) {
+      self.decode_visbuffer(module, recording, main_geometry_context);
+    }
+
+    if (shape.has_terrain) {
+      auto terrain_decode_context = TerrainDecodeContext{
+        .terrain_buffer = terrain_context.terrain_buffer,
+        .brush_hit_buffer = terrain_brush_context.hit_buffer,
+        .normalmap_attachment = terrain_brush_context.maps.normalmap,
+        .splatmap_attachment = terrain_brush_context.maps.splatmap,
+        .visbuffer_attachment = main_geometry_context.visbuffer_attachment,
+        .depth_attachment = main_geometry_context.depth_attachment,
+        .albedo_attachment = main_geometry_context.albedo_attachment,
+        .normal_attachment = main_geometry_context.normal_attachment,
+        .emissive_attachment = main_geometry_context.emissive_attachment,
+        .metallic_roughness_occlusion_attachment = main_geometry_context.metallic_roughness_occlusion_attachment,
+        .velocity_attachment = main_geometry_context.velocity_attachment,
+      };
+      self.decode_terrain(module, recording, terrain_decode_context);
+      main_geometry_context.visbuffer_attachment = terrain_decode_context.visbuffer_attachment;
+      main_geometry_context.depth_attachment = terrain_decode_context.depth_attachment;
+      main_geometry_context.albedo_attachment = terrain_decode_context.albedo_attachment;
+      main_geometry_context.normal_attachment = terrain_decode_context.normal_attachment;
+      main_geometry_context.emissive_attachment = terrain_decode_context.emissive_attachment;
+      main_geometry_context.metallic_roughness_occlusion_attachment = terrain_decode_context
+                                                                        .metallic_roughness_occlusion_attachment;
+      main_geometry_context.velocity_attachment = terrain_decode_context.velocity_attachment;
+
+      // the maps the brush may have rewritten go back to rest for the next frame and the CPU readbacks
+      const auto& maps = terrain_brush_context.maps;
+      module.export_to(terrain_context.heightmap_attachment, TERRAIN_HEIGHT_REST);
+      module.export_to(terrain_context.patch_minmax_attachment, TERRAIN_HEIGHT_REST);
+      module.export_to(maps.ridgemap, TEXTURE_REST);
+      module.export_to(terrain_decode_context.normalmap_attachment, TEXTURE_REST);
+      module.export_to(terrain_decode_context.splatmap_attachment, TEXTURE_REST);
+      module.export_to(maps.height_edit, TERRAIN_EDIT_REST);
+      module.export_to(maps.splat_edit, TERRAIN_EDIT_REST);
+
+      module.export_to(terrain_context.patch_visibility_mask_buffer, GPU_STATE_REST);
+    }
+
+    visbuffer_attachment = main_geometry_context.visbuffer_attachment;
+    depth_attachment = main_geometry_context.depth_attachment;
+    hiz_attachment = main_geometry_context.hiz_attachment;
+    overdraw_attachment = main_geometry_context.overdraw_attachment;
+    albedo_attachment = main_geometry_context.albedo_attachment;
+    normal_attachment = main_geometry_context.normal_attachment;
+    emissive_attachment = main_geometry_context.emissive_attachment;
+    metallic_roughness_occlusion_attachment = main_geometry_context.metallic_roughness_occlusion_attachment;
+    velocity_attachment = main_geometry_context.velocity_attachment;
+
+    if (shape.has_volumetric_fog) {
+      froxel_tile_depth_attachment = self.record_volumetric_fog_tile_depth(module, recording, depth_attachment);
+    }
+
+    if ((shape.has_directional_shadows || shape.has_pointspot_shadows) && shape.has_meshes) {
+      auto rmvsm_context = RMVSMContext{
+        .depth_extent = render_extent,
+        .depth_attachment = depth_attachment,
+        .froxel_tile_depth_attachment = froxel_tile_depth_attachment,
+        .normal_attachment = normal_attachment,
+        .virtual_page_table_attachment = vsm_virtual_page_table_attachment,
+        .physical_page_table_attachment = vsm_physical_pages_attachment,
+        .light_grid_buffer = light_grid_buffer,
+        .pointspot_page_table_attachment = vsm_pointspot_page_table_attachment,
+        .refractor_visbuffer_attachment = refractor_visbuffer_attachment,
+        .refractor_depth_attachment = refractor_depth_attachment,
+        .blend_visbuffer_attachment = blend_visbuffer_attachment,
+        .blend_depth_attachment = blend_depth_attachment,
+      };
+      self.draw_virtual_shadowmap(module, recording, rmvsm_context);
+      refractor_visbuffer_attachment = rmvsm_context.refractor_visbuffer_attachment;
+      refractor_depth_attachment = rmvsm_context.refractor_depth_attachment;
+      blend_visbuffer_attachment = rmvsm_context.blend_visbuffer_attachment;
+      blend_depth_attachment = rmvsm_context.blend_depth_attachment;
+      depth_attachment = rmvsm_context.depth_attachment;
+      froxel_tile_depth_attachment = rmvsm_context.froxel_tile_depth_attachment;
+      normal_attachment = rmvsm_context.normal_attachment;
+      light_grid_buffer = rmvsm_context.light_grid_buffer;
+      pointspot_views_buffer = rmvsm_context.pointspot_views_buffer;
+      vsm_pointspot_page_table_attachment = rmvsm_context.pointspot_page_table_attachment;
+      vsm_virtual_page_table_attachment = rmvsm_context.virtual_page_table_attachment;
+      vsm_physical_pages_attachment = rmvsm_context.physical_page_table_attachment;
+      vsm_directional_clipmaps_buffer = rmvsm_context.directional_clipmaps_buffer;
+    }
+  }
+
+  if (!shape.has_meshes && !shape.has_terrain) {
+    std::tie(visbuffer_attachment, depth_attachment, std::ignore) = record_visbuffer_stages(
+      visbuffer_attachment,
+      depth_attachment,
+      vir::ValueID::Invalid
+    );
+    if (shape.has_contact_shadows) {
+      contact_visibility_attachment = self.draw_contact_shadows(module, recording, depth_attachment);
+    }
+  }
+
+  if (shape.has_rtao) {
+    auto rtao_context = RTAOContext{
+      .tlas_buffer = values.tlas,
+      .normal_attachment = normal_attachment,
+      .depth_attachment = depth_attachment,
+      .ambient_occlusion_attachment = ambient_occlusion_attachment,
+    };
+    self.generate_rtao(module, recording, rtao_context);
+    values.tlas = rtao_context.tlas_buffer;
+    normal_attachment = rtao_context.normal_attachment;
+    depth_attachment = rtao_context.depth_attachment;
+    ambient_occlusion_attachment = rtao_context.ambient_occlusion_attachment;
+  } else if (shape.has_gtao) {
+    auto ao_context = AmbientOcclusionContext{
+      .noise_attachment = hilbert_noise_attachment,
+      .normal_attachment = normal_attachment,
+      .depth_attachment = depth_attachment,
+      .depth_differences_attachment = module.transient_image(
+        {.extent = render_extent, .format = vir::Format::R32Uint, .name = "vbgtao depth differences"}
+      ),
+      .ambient_occlusion_attachment = ambient_occlusion_attachment,
+    };
+    self.generate_ambient_occlusion(module, recording, ao_context);
+    hilbert_noise_attachment = ao_context.noise_attachment;
+    normal_attachment = ao_context.normal_attachment;
+    depth_attachment = ao_context.depth_attachment;
+    ambient_occlusion_attachment = ao_context.ambient_occlusion_attachment;
+  }
+
+  // lighting reads the point and spot views even on a frame that ran no shadow pass
+  if (pointspot_views_buffer == vir::ValueID::Invalid) {
+    pointspot_views_buffer = module.transient_buffer({
+      .size = RMVSMContext::POINT_SPOT_LAYER_COUNT * sizeof(GPU::VSMPointSpotView),
+      .usage = TRANSIENT_BUFFER_USAGE,
+      .location = vir::MemoryLocation::GpuOnly,
+      .name = "vsm pointspot views",
+    });
+    pointspot_views_buffer = module.fill_buffer(pointspot_views_buffer, 0);
+  }
+
+  if (vsm_directional_clipmaps_buffer == vir::ValueID::Invalid) {
+    vsm_directional_clipmaps_buffer = module.transient_buffer({
+      .size = RMVSMContext::MAX_DIRECTIONAL_CLIPMAP_COUNT * sizeof(GPU::VirtualClipmap),
+      .usage = TRANSIENT_BUFFER_USAGE,
+      .location = vir::MemoryLocation::GpuOnly,
+      .name = "vsm directional clipmaps",
+    });
+    vsm_directional_clipmaps_buffer = module.fill_buffer(vsm_directional_clipmaps_buffer, 0);
+  }
+
+  // --- DDGI tracing ---
+  auto probe_volumes_buffer = vir::ValueID::Invalid;
+  auto probe_states_buffer = vir::ValueID::Invalid;
+  auto ddgi_irradiance_attachment = vir::ValueID::Invalid;
+  auto ddgi_distance_attachment = vir::ValueID::Invalid;
+  if (shape.probe_volume_count > 0) {
+    prepared.probe_volumes = module.declare_buffer_var("probe volumes", vir::Access::None);
+    probe_volumes_buffer = prepared.probe_volumes;
+    prepared.ddgi.probe_states = module.declare_buffer_var("ddgi probe states", GPU_STATE_REST);
+    prepared.ddgi.irradiance = module.declare_image_var("ddgi irradiance", vir::Format::RGBA16Sfloat, TEXTURE_REST);
+    prepared.ddgi.distance = module.declare_image_var("ddgi distance", vir::Format::RG16Sfloat, TEXTURE_REST);
+    probe_states_buffer = prepared.ddgi.probe_states;
+    ddgi_irradiance_attachment = prepared.ddgi.irradiance;
+    ddgi_distance_attachment = prepared.ddgi.distance;
+
+    prepared.ddgi.is_history_invalid = module.declare_bool_var("ddgi history invalid", false);
+    probe_states_buffer = module.set_condition(
+      prepared.ddgi.is_history_invalid,
+      [&](vir::Module& arm) { return arm.fill_buffer(probe_states_buffer, 0); },
+      [&](vir::Module&) { return probe_states_buffer; }
+    );
+
+    if (shape.has_ddgi) {
+      prepared.ddgi.probe_update_list = module.declare_buffer_var("ddgi probe update list", GPU_STATE_REST);
+      auto ddgi_context = DDGIContext{
+        .tlas_buffer = values.tlas,
+        .probe_volumes_buffer = probe_volumes_buffer,
+        .probe_states_buffer = probe_states_buffer,
+        .probe_update_list_buffer = prepared.ddgi.probe_update_list,
+        .light_grid_buffer = light_grid_buffer,
+        .pointspot_views_buffer = pointspot_views_buffer,
+        .sky_view_lut_attachment = sky_view_lut_attachment,
+        .sky_transmittance_lut_attachment = sky_transmittance_lut_attachment,
+        .pointspot_page_table_attachment = vsm_pointspot_page_table_attachment,
+        .vsm_physical_pages_attachment = vsm_physical_pages_attachment,
+        .irradiance_attachment = ddgi_irradiance_attachment,
+        .distance_attachment = ddgi_distance_attachment,
+      };
+      self.record_ddgi(module, recording, ddgi_context);
+      values.tlas = ddgi_context.tlas_buffer;
+      probe_volumes_buffer = ddgi_context.probe_volumes_buffer;
+      probe_states_buffer = ddgi_context.probe_states_buffer;
+      light_grid_buffer = ddgi_context.light_grid_buffer;
+      pointspot_views_buffer = ddgi_context.pointspot_views_buffer;
+      sky_view_lut_attachment = ddgi_context.sky_view_lut_attachment;
+      sky_transmittance_lut_attachment = ddgi_context.sky_transmittance_lut_attachment;
+      vsm_pointspot_page_table_attachment = ddgi_context.pointspot_page_table_attachment;
+      vsm_physical_pages_attachment = ddgi_context.vsm_physical_pages_attachment;
+      ddgi_irradiance_attachment = ddgi_context.irradiance_attachment;
+      ddgi_distance_attachment = ddgi_context.distance_attachment;
+      module.export_to(ddgi_context.probe_update_list_buffer, GPU_STATE_REST);
+    }
+  }
+
+  // sssr, transparency and volumetric fog bind the probe resources under a spec constant, a scene without probe volumes
+  // shares one set of stand-ins they never sample
+  const auto has_transparency = shape.has_blend_meshes || shape.has_refractors;
+  if (shape.probe_volume_count == 0 && (shape.has_sssr || has_transparency || shape.has_volumetric_fog)) {
+    probe_volumes_buffer = module.transient_buffer({
+      .size = sizeof(u32),
+      .usage = TRANSIENT_BUFFER_USAGE,
+      .location = vir::MemoryLocation::GpuOnly,
+      .name = "unused probe volumes",
+    });
+    probe_states_buffer = module.transient_buffer({
+      .size = sizeof(u32),
+      .usage = TRANSIENT_BUFFER_USAGE,
+      .location = vir::MemoryLocation::GpuOnly,
+      .name = "unused probe states",
+    });
+    ddgi_irradiance_attachment = module.transient_image(
+      {.extent = {1, 1, 1}, .format = vir::Format::RGBA16Sfloat, .name = "unused ddgi irradiance"}
+    );
+    ddgi_distance_attachment = module.transient_image(
+      {.extent = {1, 1, 1}, .format = vir::Format::RG16Sfloat, .name = "unused ddgi distance"}
+    );
+  }
+
+  // --- lighting ---
+  auto pbr_context = PBRContext{
+    .sky_transmittance_lut_attachment = sky_transmittance_lut_attachment,
+    .sky_aerial_perspective_lut_attachment = sky_aerial_perspective_attachment,
+    .sky_view_lut_attachment = sky_view_lut_attachment,
+    .sky_cubemap_attachment = sky_cubemap_attachment,
+    .depth_attachment = depth_attachment,
+    .albedo_attachment = albedo_attachment,
+    .normal_attachment = normal_attachment,
+    .emissive_attachment = emissive_attachment,
+    .metallic_roughness_occlusion_attachment = metallic_roughness_occlusion_attachment,
+    .ambient_occlusion_attachment = ambient_occlusion_attachment,
+    .contact_visibility_attachment = contact_visibility_attachment,
+    .light_grid_buffer = light_grid_buffer,
+    .pointspot_views_buffer = pointspot_views_buffer,
+    .pointspot_page_table_attachment = vsm_pointspot_page_table_attachment,
+    .vsm_physical_pages_attachment = vsm_physical_pages_attachment,
+    .vsm_page_table_attachment = vsm_virtual_page_table_attachment,
+    .directional_clipmaps_buffer = vsm_directional_clipmaps_buffer,
+  };
+  final_attachment = self.apply_pbr(module, recording, pbr_context, final_attachment);
+  sky_transmittance_lut_attachment = pbr_context.sky_transmittance_lut_attachment;
+  sky_cubemap_attachment = pbr_context.sky_cubemap_attachment;
+  depth_attachment = pbr_context.depth_attachment;
+  albedo_attachment = pbr_context.albedo_attachment;
+  normal_attachment = pbr_context.normal_attachment;
+  emissive_attachment = pbr_context.emissive_attachment;
+  metallic_roughness_occlusion_attachment = pbr_context.metallic_roughness_occlusion_attachment;
+  ambient_occlusion_attachment = pbr_context.ambient_occlusion_attachment;
+  light_grid_buffer = pbr_context.light_grid_buffer;
+  pointspot_views_buffer = pbr_context.pointspot_views_buffer;
+  vsm_pointspot_page_table_attachment = pbr_context.pointspot_page_table_attachment;
+  vsm_physical_pages_attachment = pbr_context.vsm_physical_pages_attachment;
+  vsm_virtual_page_table_attachment = pbr_context.vsm_page_table_attachment;
+  vsm_directional_clipmaps_buffer = pbr_context.directional_clipmaps_buffer;
+
+  if (shape.has_ddgi) {
+    auto ddgi_apply_context = DDGIApplyContext{
+      .probe_volumes_buffer = probe_volumes_buffer,
+      .probe_states_buffer = probe_states_buffer,
+      .depth_attachment = depth_attachment,
+      .albedo_attachment = albedo_attachment,
+      .normal_attachment = normal_attachment,
+      .metallic_roughness_occlusion_attachment = metallic_roughness_occlusion_attachment,
+      .ambient_occlusion_attachment = ambient_occlusion_attachment,
+      .irradiance_attachment = ddgi_irradiance_attachment,
+      .distance_attachment = ddgi_distance_attachment,
+    };
+    final_attachment = self.apply_ddgi(module, recording, ddgi_apply_context, final_attachment);
+    probe_volumes_buffer = ddgi_apply_context.probe_volumes_buffer;
+    probe_states_buffer = ddgi_apply_context.probe_states_buffer;
+    depth_attachment = ddgi_apply_context.depth_attachment;
+    albedo_attachment = ddgi_apply_context.albedo_attachment;
+    normal_attachment = ddgi_apply_context.normal_attachment;
+    metallic_roughness_occlusion_attachment = ddgi_apply_context.metallic_roughness_occlusion_attachment;
+    ambient_occlusion_attachment = ddgi_apply_context.ambient_occlusion_attachment;
+    ddgi_irradiance_attachment = ddgi_apply_context.irradiance_attachment;
+    ddgi_distance_attachment = ddgi_apply_context.distance_attachment;
+  }
+
+  // --- SSSR ---
+  auto sssr_context = SSSRContext{};
+  if (shape.has_sssr) {
+    sssr_context.final_attachment = final_attachment;
+    sssr_context.depth_attachment = depth_attachment;
+    sssr_context.albedo_attachment = albedo_attachment;
+    sssr_context.normal_attachment = normal_attachment;
+    sssr_context.metallic_roughness_occlusion_attachment = metallic_roughness_occlusion_attachment;
+    sssr_context.ambient_occlusion_attachment = ambient_occlusion_attachment;
+    sssr_context.velocity_attachment = velocity_attachment;
+    sssr_context.probe_volumes_buffer = probe_volumes_buffer;
+    sssr_context.probe_states_buffer = probe_states_buffer;
+    sssr_context.irradiance_attachment = ddgi_irradiance_attachment;
+    sssr_context.distance_attachment = ddgi_distance_attachment;
+    sssr_context.sky_cubemap_attachment = sky_cubemap_attachment;
+    sssr_context.sky_view_lut_attachment = sky_view_lut_attachment;
+    record_sssr(module, render_context, recording, sssr_context);
+    final_attachment = sssr_context.final_attachment;
+    depth_attachment = sssr_context.depth_attachment;
+    albedo_attachment = sssr_context.albedo_attachment;
+    normal_attachment = sssr_context.normal_attachment;
+    metallic_roughness_occlusion_attachment = sssr_context.metallic_roughness_occlusion_attachment;
+    ambient_occlusion_attachment = sssr_context.ambient_occlusion_attachment;
+    velocity_attachment = sssr_context.velocity_attachment;
+    probe_volumes_buffer = sssr_context.probe_volumes_buffer;
+    probe_states_buffer = sssr_context.probe_states_buffer;
+    ddgi_irradiance_attachment = sssr_context.irradiance_attachment;
+    ddgi_distance_attachment = sssr_context.distance_attachment;
+    sky_cubemap_attachment = sssr_context.sky_cubemap_attachment;
+    sky_view_lut_attachment = sssr_context.sky_view_lut_attachment;
+  }
+
+  // --- volumetric fog ---
+  // the fog passes, transparents and particles all sample the froxels, a frame without them gets a stand in
+  auto froxel_attachment = vir::ValueID::Invalid;
+  if (shape.has_volumetric_fog) {
+    if (froxel_tile_depth_attachment == vir::ValueID::Invalid) {
+      froxel_tile_depth_attachment = self.record_volumetric_fog_tile_depth(module, recording, depth_attachment);
+    }
+
+    auto volumetric_fog_context = VolumetricFogContext{
+      .lighting_buffer = pbr_context.lighting_buffer,
+      .light_grid_buffer = light_grid_buffer,
+      .pointspot_views_buffer = pointspot_views_buffer,
+      .directional_clipmaps_buffer = vsm_directional_clipmaps_buffer,
+      .vsm_page_table_attachment = vsm_virtual_page_table_attachment,
+      .pointspot_page_table_attachment = vsm_pointspot_page_table_attachment,
+      .vsm_physical_pages_attachment = vsm_physical_pages_attachment,
+      .probe_volumes_buffer = probe_volumes_buffer,
+      .probe_states_buffer = probe_states_buffer,
+      .irradiance_attachment = ddgi_irradiance_attachment,
+      .distance_attachment = ddgi_distance_attachment,
+      .sky_cubemap_attachment = sky_cubemap_attachment,
+      .tile_depth_attachment = froxel_tile_depth_attachment,
+    };
+    self.record_volumetric_fog(module, recording, volumetric_fog_context);
+    probe_volumes_buffer = volumetric_fog_context.probe_volumes_buffer;
+    probe_states_buffer = volumetric_fog_context.probe_states_buffer;
+    ddgi_irradiance_attachment = volumetric_fog_context.irradiance_attachment;
+    ddgi_distance_attachment = volumetric_fog_context.distance_attachment;
+    sky_cubemap_attachment = volumetric_fog_context.sky_cubemap_attachment;
+    pbr_context.lighting_buffer = volumetric_fog_context.lighting_buffer;
+    light_grid_buffer = volumetric_fog_context.light_grid_buffer;
+    pointspot_views_buffer = volumetric_fog_context.pointspot_views_buffer;
+    vsm_directional_clipmaps_buffer = volumetric_fog_context.directional_clipmaps_buffer;
+    vsm_virtual_page_table_attachment = volumetric_fog_context.vsm_page_table_attachment;
+    vsm_pointspot_page_table_attachment = volumetric_fog_context.pointspot_page_table_attachment;
+    vsm_physical_pages_attachment = volumetric_fog_context.vsm_physical_pages_attachment;
+    froxel_tile_depth_attachment = volumetric_fog_context.tile_depth_attachment;
+    froxel_attachment = volumetric_fog_context.integrated_attachment;
+  } else {
+    froxel_attachment = module.transient_image({
+      .extent = {1, 1, 1},
+      .format = vir::Format::RGBA16Sfloat,
+      .image_type = vir::ImageType::e3D,
+      .view_type = vir::ImageViewType::e3D,
+      .name = "unused froxels",
+    });
+    froxel_attachment = module.clear(froxel_attachment, zero);
+  }
+
+  // --- height fog ---
+  // after every pass that adds opaque light and before anything blends over it, which fogs itself
+  if (shape.has_height_fog) {
+    auto height_fog_context = HeightFogContext{
+      .depth_attachment = depth_attachment,
+      .final_attachment = final_attachment,
+      .froxel_attachment = froxel_attachment,
+    };
+    self.apply_height_fog(module, recording, height_fog_context);
+    depth_attachment = height_fog_context.depth_attachment;
+    final_attachment = height_fog_context.final_attachment;
+    froxel_attachment = height_fog_context.froxel_attachment;
+  }
+
+  // --- transparency ---
+  auto wboit_revealage_attachment = vir::ValueID::Invalid;
+  auto wboit_revealage_front_attachment = vir::ValueID::Invalid;
+  if (has_transparency) {
+    const auto is_atmosphere = static_cast<bool>(shape.scene_flags & GPU::SceneFlags::HasAtmosphere);
+    cull_geometry_context.hiz_attachment = hiz_attachment;
+    auto transparency_context = TransparencyContext{
+      .visibility_buffer = cull_geometry_context.visibility_buffer,
+      .hiz_attachment = cull_geometry_context.hiz_attachment,
+      .final_attachment = final_attachment,
+      .depth_attachment = depth_attachment,
+      .reactive_mask_attachment = reactive_mask_attachment,
+      .sky_transmittance_lut_attachment = sky_transmittance_lut_attachment,
+      .sky_aerial_perspective_lut_attachment = sky_aerial_perspective_attachment,
+      .sky_cubemap_attachment = sky_cubemap_attachment,
+      .lighting_buffer = pbr_context.lighting_buffer,
+      .light_grid_buffer = light_grid_buffer,
+      .pointspot_views_buffer = pointspot_views_buffer,
+      .pointspot_page_table_attachment = vsm_pointspot_page_table_attachment,
+      .vsm_physical_pages_attachment = vsm_physical_pages_attachment,
+      .vsm_page_table_attachment = vsm_virtual_page_table_attachment,
+      .directional_clipmaps_buffer = vsm_directional_clipmaps_buffer,
+      .probe_volumes_buffer = probe_volumes_buffer,
+      .probe_states_buffer = probe_states_buffer,
+      .irradiance_attachment = ddgi_irradiance_attachment,
+      .distance_attachment = ddgi_distance_attachment,
+      .refractor_visbuffer_attachment = refractor_visbuffer_attachment,
+      .refractor_depth_attachment = refractor_depth_attachment,
+      .environment_buffer = is_atmosphere ? values.atmosphere : pbr_context.sky_buffer,
+      .froxel_attachment = froxel_attachment,
+    };
+
+    // the rear pair resolves over the scene first, so refractors see blended content behind them
+    if (shape.has_blend_meshes) {
+      transparency_context
+        .draw_cmd_buffer = cull_transparent(module, render_context, recording, cull_geometry_context, false);
+      transparency_context.visibility_buffer = cull_geometry_context.visibility_buffer;
+      transparency_context.hiz_attachment = cull_geometry_context.hiz_attachment;
+      self.draw_transparency(module, recording, transparency_context);
+      resolve_transparency(module, render_context, transparency_context);
+    }
+
+    if (shape.has_refractors) {
+      if (shape.has_sssr) {
+        const auto traced = record_sssr_refractor_trace(
+          module,
+          render_context,
+          recording,
+          {
+            .camera = values.camera,
+            .refractor_visbuffer_attachment = transparency_context.refractor_visbuffer_attachment,
+            .refractor_depth_attachment = transparency_context.refractor_depth_attachment,
+            .opaque_depth_attachment = transparency_context.depth_attachment,
+            .opaque_normal_attachment = normal_attachment,
+            .depth_hierarchy = sssr_context.depth_hierarchy,
+            .meshes = values.meshes,
+            .mesh_instances = values.mesh_instances,
+            .meshlet_instances = values.transparent_meshlet_instances,
+            .transforms = values.transforms_world,
+            .materials = values.materials,
+            .lighting_buffer = transparency_context.lighting_buffer,
+          }
+        );
+        values.camera = traced.camera;
+        transparency_context.refractor_visbuffer_attachment = traced.refractor_visbuffer_attachment;
+        transparency_context.refractor_depth_attachment = traced.refractor_depth_attachment;
+        transparency_context.depth_attachment = traced.opaque_depth_attachment;
+        normal_attachment = traced.opaque_normal_attachment;
+        sssr_context.depth_hierarchy = traced.depth_hierarchy;
+        values.meshes = traced.meshes;
+        values.mesh_instances = traced.mesh_instances;
+        values.transparent_meshlet_instances = traced.meshlet_instances;
+        values.transforms_world = traced.transforms;
+        values.materials = traced.materials;
+        transparency_context.lighting_buffer = traced.lighting_buffer;
+        transparency_context.refractor_reflection_attachment = traced.reflection_attachment;
+      }
+
+      std::tie(
+        transparency_context.final_attachment,
+        transparency_context.transmission_attachment
+      ) = build_transmission_source(module, render_context, transparency_context.final_attachment);
+      self.shade_refractors(module, recording, transparency_context);
+    }
+
+    if (shape.has_blend_meshes && shape.has_refractors) {
+      std::swap(transparency_context.accumulation_attachment, transparency_context.accumulation_front_attachment);
+      std::swap(transparency_context.revealage_attachment, transparency_context.revealage_front_attachment);
+      resolve_transparency(module, render_context, transparency_context);
+    }
+
+    // the debug views read the rear pair, which the swap above moved into the front slots
+    if (shape.has_blend_meshes) {
+      const auto is_split = shape.has_refractors;
+      wboit_revealage_attachment = is_split ? transparency_context.revealage_front_attachment
+                                            : transparency_context.revealage_attachment;
+      wboit_revealage_front_attachment = is_split ? transparency_context.revealage_attachment : vir::ValueID::Invalid;
+    }
+
+    if (is_atmosphere) {
+      values.atmosphere = transparency_context.environment_buffer;
+    }
+
+    final_attachment = transparency_context.final_attachment;
+    depth_attachment = transparency_context.depth_attachment;
+    reactive_mask_attachment = transparency_context.reactive_mask_attachment;
+    froxel_attachment = transparency_context.froxel_attachment;
+    hiz_attachment = transparency_context.hiz_attachment;
+    cull_geometry_context.visibility_buffer = transparency_context.visibility_buffer;
+    refractor_visbuffer_attachment = transparency_context.refractor_visbuffer_attachment;
+    refractor_depth_attachment = transparency_context.refractor_depth_attachment;
+    sky_transmittance_lut_attachment = transparency_context.sky_transmittance_lut_attachment;
+    sky_aerial_perspective_attachment = transparency_context.sky_aerial_perspective_lut_attachment;
+    sky_cubemap_attachment = transparency_context.sky_cubemap_attachment;
+    light_grid_buffer = transparency_context.light_grid_buffer;
+    pointspot_views_buffer = transparency_context.pointspot_views_buffer;
+    vsm_pointspot_page_table_attachment = transparency_context.pointspot_page_table_attachment;
+    vsm_physical_pages_attachment = transparency_context.vsm_physical_pages_attachment;
+    vsm_virtual_page_table_attachment = transparency_context.vsm_page_table_attachment;
+    vsm_directional_clipmaps_buffer = transparency_context.directional_clipmaps_buffer;
+    probe_volumes_buffer = transparency_context.probe_volumes_buffer;
+    probe_states_buffer = transparency_context.probe_states_buffer;
+    ddgi_irradiance_attachment = transparency_context.irradiance_attachment;
+    ddgi_distance_attachment = transparency_context.distance_attachment;
+  }
+
+  // --- 2D ---
+  if (shape.has_sprites) {
+    prepared.sprites = module.declare_buffer_var("sprites", vir::Access::None);
+    auto sprites = prepared.sprites;
+    // the batches change every frame, so they draw from a callback over the queue
+    const auto draw_batches = [&self](vir::Recorder& recorder) -> void {
+      for (const auto& batch : self.render_queue_2d.batches) {
+        if (batch.count < 1) {
+          continue;
+        }
+
+        recorder.push_constants(batch.offset, 32).draw(batch.count * 6, 1);
+      }
+    };
+    static constexpr auto sprite_depth = vir::DepthState{
+      .is_test_enabled = true,
+      .is_write_enabled = true,
+      .compare_op = VK_COMPARE_OP_GREATER_OR_EQUAL,
+    };
+
+    std::tie(
+      visbuffer_2d_attachment,
+      depth_attachment,
+      sprites,
+      values.materials,
+      values.camera,
+      values.transforms_world
+    ) = std::tuple_cat( //
+      module
+        .begin_rendering(
+          {{visbuffer_2d_attachment, vir::Access::ColorWrite},
+           {depth_attachment, vir::Access::DepthStencilRW},
+           {sprites, vir::Access::VertexRead},
+           {values.materials, vir::Access::VertexRead | vir::Access::FragmentRead},
+           {values.camera, vir::Access::VertexRead},
+           {values.transforms_world, vir::Access::VertexRead}}
+        )
+        .with_name("2d forward vis")
+        .bind_graphics_pipeline(render_context.pipeline("2d_forward_vis"))
+        .set_depth(sprite_depth)
+        .set_viewport(0, vir::Rect2D::framebuffer())
+        .set_scissor(0, vir::Rect2D::framebuffer())
+        .push_constant_address(0, values.materials)
+        .push_constant_address(8, values.camera)
+        .push_constant_address(16, values.transforms_world)
+        .push_constant_address(24, sprites)
+        .record_from(module.declare_callback_var("2d forward vis batches", draw_batches))
+        .end_rendering()
+    );
+
+    std::tie(
+      final_attachment,
+      reactive_mask_attachment,
+      depth_attachment,
+      std::ignore,
+      values.materials,
+      values.camera,
+      values.transforms_world
+    ) = std::tuple_cat( //
+      module
+        .begin_rendering(
+          {{final_attachment, vir::Access::ColorRW},
+           {reactive_mask_attachment, vir::Access::ColorRW},
+           {depth_attachment, vir::Access::DepthStencilRW},
+           {sprites, vir::Access::VertexRead},
+           {values.materials, vir::Access::VertexRead | vir::Access::FragmentRead},
+           {values.camera, vir::Access::VertexRead},
+           {values.transforms_world, vir::Access::VertexRead}}
+        )
+        .with_name("2d forward")
+        .bind_graphics_pipeline(render_context.pipeline("2d_forward"))
+        .set_depth(sprite_depth)
+        .set_color_blend(0, vir::BlendPreset::AlphaBlend)
+        .set_color_blend(1, reactive_mask_blend_state())
+        .set_viewport(0, vir::Rect2D::framebuffer())
+        .set_scissor(0, vir::Rect2D::framebuffer())
+        .push_constant_address(0, values.materials)
+        .push_constant_address(8, values.camera)
+        .push_constant_address(16, values.transforms_world)
+        .push_constant_address(24, sprites)
+        .record_from(module.declare_callback_var("2d forward batches", draw_batches))
+        .end_rendering()
+    );
+  }
+
+  {
+    auto resources = SharedResources{};
+    resources.image_resources = {
+      {"final_attachment", final_attachment},
+      {"visbuffer_attachment_2d", visbuffer_2d_attachment},
+    };
+    self.execute_stages_after(RenderStage::Forward2D, module, resources, prepared);
+    visbuffer_2d_attachment = resources.image_resources.at("visbuffer_attachment_2d");
+    final_attachment = resources.image_resources.at("final_attachment");
+  }
+
+  // --- particles ---
+  if (shape.has_particles) {
+    prepared.particle.emitters = module.declare_buffer_var("particle emitters", vir::Access::None);
+    prepared.particle.programs = module.declare_buffer_var("particle programs", vir::Access::None);
+    prepared.particle.constants = module.declare_buffer_var("particle constants", vir::Access::None);
+
+    auto particle_context = ParticleContext{
+      .emitters_buffer = prepared.particle.emitters,
+      .program_buffer = prepared.particle.programs,
+      .constants_buffer = prepared.particle.constants,
+      .depth_attachment = depth_attachment,
+      .reactive_mask_attachment = reactive_mask_attachment,
+      .froxel_attachment = froxel_attachment,
+    };
+    self.simulate_particles(module, recording, particle_context);
+    final_attachment = self.draw_particles(module, recording, particle_context, final_attachment);
+    froxel_attachment = particle_context.froxel_attachment;
+    depth_attachment = particle_context.depth_attachment;
+    reactive_mask_attachment = particle_context.reactive_mask_attachment;
+  }
+
+  // --- DDGI probe debug ---
+  if (shape.debug_view == GPU::DebugView::DDGIProbes && shape.probe_volume_count > 0) {
+    auto ddgi_debug_context = DDGIDebugContext{
+      .probe_volumes_buffer = probe_volumes_buffer,
+      .probe_states_buffer = probe_states_buffer,
+      .irradiance_attachment = ddgi_irradiance_attachment,
+      .depth_attachment = depth_attachment,
+    };
+    final_attachment = draw_ddgi_probes(module, render_context, recording, ddgi_debug_context, final_attachment);
+    depth_attachment = ddgi_debug_context.depth_attachment;
+    probe_states_buffer = ddgi_debug_context.probe_states_buffer;
+    ddgi_irradiance_attachment = ddgi_debug_context.irradiance_attachment;
+  }
+
+  if (shape.probe_volume_count > 0) {
+    module.export_to(probe_states_buffer, GPU_STATE_REST);
+    module.export_to(ddgi_irradiance_attachment, TEXTURE_REST);
+    module.export_to(ddgi_distance_attachment, TEXTURE_REST);
+  }
+
+  // --- FSR3, between scene composition and post processing, so bloom and tonemap run on the
+  // upscaled image ---
+  if (is_upscaling) {
+    auto fsr3_context = FSR3Context{
+      .color_attachment = final_attachment,
+      .depth_attachment = depth_attachment,
+      .velocity_attachment = velocity_attachment,
+      .reactive_mask_attachment = reactive_mask_attachment,
+      .exposure_buffer = values.exposure,
+    };
+    final_attachment = self.apply_fsr3(module, recording, fsr3_context);
+    depth_attachment = fsr3_context.depth_attachment;
+    velocity_attachment = fsr3_context.velocity_attachment;
+    reactive_mask_attachment = fsr3_context.reactive_mask_attachment;
+    values.exposure = fsr3_context.exposure_buffer;
+  }
+
+  if (shape.has_fxaa) {
+    auto fxaa_attachment = module.transient_image({.extent = render_extent, .format = hdr_format, .name = "fxaa"});
+    fxaa_attachment = module.clear(fxaa_attachment, black);
+    const auto inverse_screen_size = 1.0f / glm::vec2(render_extent.width, render_extent.height);
+    final_attachment = //
+      module
+        .begin_rendering({{fxaa_attachment, vir::Access::ColorWrite}, {final_attachment, vir::Access::FragmentSampled}})
+        .with_name("fxaa")
+        .bind_graphics_pipeline(render_context.pipeline("fxaa"))
+        .set_viewport(0, vir::Rect2D::framebuffer())
+        .set_scissor(0, vir::Rect2D::framebuffer())
+        .bind_image(0, 0, final_attachment)
+        .bind_sampler(0, 1, render_context.cached_sampler_handle(LinearSamplerClamped))
+        .push_constants(PushConstants(inverse_screen_size))
+        .draw(3, 1)
+        .end_rendering()[0];
+  }
+
+  // --- post processing ---
+  const auto bloom_extent = shape.has_bloom ? vir::Extent3D{
+                                                .width = std::max(display_extent.width / 2, 1u),
+                                                .height = std::max(display_extent.height / 2, 1u),
+                                                .depth = 1,
+                                              }
+                                            : vir::Extent3D{1, 1, 1};
+  prepared.post_process.render_target = module.declare_image_var("render target", shape.target_format, TEXTURE_REST);
+  auto bloom_upsampled_attachment = module.transient_image({
+    .extent = bloom_extent,
+    .format = vir::Format::B10G11R11UfloatPack32,
+    .mip_levels = shape.has_bloom ? Texture::calculate_mip_count(bloom_extent) : 1,
+    .name = "bloom upsampled",
+  });
+  bloom_upsampled_attachment = module.clear(bloom_upsampled_attachment, black);
+  auto post_process_context = PostProcessContext{
+    .extent = display_extent,
+    .dst_attachment = prepared.post_process.render_target,
+    .final_attachment = final_attachment,
+    .bloom_upsampled_attachment = bloom_upsampled_attachment,
+    .color_grading_lut_attachment = color_grading_lut_attachment,
+  };
+
+  if (shape.has_eye_adaptation) {
+    apply_eye_adaptation(module, render_context, recording, post_process_context);
+  }
+
+  if (shape.has_bloom) {
+    apply_bloom(module, render_context, recording, post_process_context);
+  }
+
+  const auto render_target_root = module.resource_root(post_process_context.dst_attachment);
+  auto dst_attachment = apply_tonemap(module, render_context, recording, post_process_context);
+  // stages may hand back an image of their own, the frame always ends in the render target
+  auto render_target = dst_attachment;
+
+  // overlay passes in the PostProcessing stage bind depth as a real attachment next to the display
+  // resolution result, and vulkan needs the extents to match
+  if (is_upscaling) {
+    auto upscaled_depth = module.transient_image(
+      {.extent = display_extent, .format = vir::Format::D32Sfloat, .name = "depth display"}
+    );
+    upscaled_depth = module.clear(upscaled_depth, vir::ClearValue::depth(0.0f));
+    depth_attachment = //
+      module
+        .begin_rendering(
+          {{upscaled_depth, vir::Access::DepthStencilRW}, {depth_attachment, vir::Access::FragmentSampled}}
+        )
+        .with_name("depth upscale")
+        .bind_graphics_pipeline(render_context.pipeline("depth_upscale"))
+        .set_depth({.is_test_enabled = true, .is_write_enabled = true, .compare_op = VK_COMPARE_OP_ALWAYS})
+        .set_viewport(0, vir::Rect2D::framebuffer())
+        .set_scissor(0, vir::Rect2D::framebuffer())
+        .bind_image(0, 0, depth_attachment)
+        .bind_sampler(0, 1, render_context.cached_sampler_handle(NearestSamplerClamped))
+        .draw(3, 1)
+        .end_rendering()[0];
+  }
+
+  {
+    auto resources = SharedResources{};
+    resources.buffer_resources = {{"camera_buffer", values.camera}};
+    resources.image_resources = {{"depth_attachment", depth_attachment}, {"result_attachment", dst_attachment}};
+    self.execute_stages_after(RenderStage::PostProcessing, module, resources, prepared);
+    values.camera = resources.buffer_resources.at("camera_buffer");
+    depth_attachment = resources.image_resources.at("depth_attachment");
+    dst_attachment = resources.image_resources.at("result_attachment");
+    if (module.resource_root(dst_attachment) == render_target_root) {
+      render_target = dst_attachment;
+    }
+  }
+
+  if (shape.is_debugging && shape.debug_view != GPU::DebugView::DDGIProbes && shape.has_meshes) {
+    auto debug_context = DebugContext{
+      .vsm_clipmaps_buffer = vsm_directional_clipmaps_buffer,
+      .visbuffer_attachment = visbuffer_attachment,
+      .depth_attachment = depth_attachment,
+      .overdraw_attachment = overdraw_attachment,
+      .albedo_attachment = albedo_attachment,
+      .normal_attachment = normal_attachment,
+      .emissive_attachment = emissive_attachment,
+      .metallic_roughness_occlusion_attachment = metallic_roughness_occlusion_attachment,
+      .ambient_occlusion_attachment = ambient_occlusion_attachment,
+      .vsm_page_table_attachment = vsm_virtual_page_table_attachment,
+      .pointspot_views_buffer = pointspot_views_buffer,
+      .light_grid_buffer = light_grid_buffer,
+      .vsm_pointspot_page_table_attachment = vsm_pointspot_page_table_attachment,
+      .sssr_reflection_attachment = sssr_context.radiance,
+      .sssr_confidence_attachment = sssr_context.confidence,
+      .sssr_variance_attachment = sssr_context.variance,
+      .sssr_sample_count_attachment = sssr_context.sample_count,
+      .wboit_revealage_attachment = wboit_revealage_attachment,
+      .wboit_revealage_front_attachment = wboit_revealage_front_attachment,
+      .refractor_visbuffer_attachment = refractor_visbuffer_attachment,
+      .refractor_depth_attachment = refractor_depth_attachment,
+      .reactive_mask_attachment = reactive_mask_attachment,
+    };
+    dst_attachment = self.apply_debug_view(module, recording, debug_context, dst_attachment);
+    sssr_context.radiance = debug_context.sssr_reflection_attachment;
+    sssr_context.confidence = debug_context.sssr_confidence_attachment;
+    sssr_context.variance = debug_context.sssr_variance_attachment;
+    sssr_context.sample_count = debug_context.sssr_sample_count_attachment;
+    vsm_virtual_page_table_attachment = debug_context.vsm_page_table_attachment;
+    vsm_pointspot_page_table_attachment = debug_context.vsm_pointspot_page_table_attachment;
+    if (module.resource_root(dst_attachment) == render_target_root) {
+      render_target = dst_attachment;
+    }
+  }
+
+  if (shape.has_debug_renderer) {
+    dst_attachment = self.draw_debug_shapes(module, recording, depth_attachment, dst_attachment);
+    if (module.resource_root(dst_attachment) == render_target_root) {
+      render_target = dst_attachment;
+    }
+  }
+
+  {
+    // last, over everything the frame drew, like the scene's own UI
+    auto resources = SharedResources{};
+    resources.image_resources = {{"depth_attachment", depth_attachment}, {"result_attachment", dst_attachment}};
+    self.execute_stages_after(RenderStage::FinalOutput, module, resources, prepared);
+    dst_attachment = resources.image_resources.at("result_attachment");
+    if (module.resource_root(dst_attachment) == render_target_root) {
+      render_target = dst_attachment;
+    }
+  }
+
+  if (module.resource_root(dst_attachment) != render_target_root) {
+    dst_attachment = module.copy_image(dst_attachment, render_target);
+  }
+
+  // --- everything that outlives the frame goes back to rest ---
+  module.export_to(dst_attachment, TEXTURE_REST);
+  for (const auto texture : {
+         sky_transmittance_lut_attachment,
+         sky_multiscatter_lut_attachment,
+         sky_cubemap_attachment,
+         hilbert_noise_attachment,
+         post_process_context.color_grading_lut_attachment,
+         vsm_virtual_page_table_attachment,
+         vsm_pointspot_page_table_attachment,
+         vsm_physical_pages_attachment,
+       }) {
+    module.export_to(texture, TEXTURE_REST);
+  }
+
+  for (const auto buffer : {
+         values.transforms_world,
+         values.transforms_previous,
+         values.meshes,
+         values.blas_addresses,
+         values.skinned_blas_addresses,
+         values.skinning_transforms,
+         values.lights,
+         values.materials,
+       }) {
+    module.export_to(buffer, SCENE_BUFFER_REST);
+  }
+
+  for (const auto buffer : {
+         values.mesh_instances,
+         values.meshlet_instance_visibility_mask,
+         values.exposure,
+         values.skinned_vertices,
+       }) {
+    module.export_to(buffer, GPU_STATE_REST);
+  }
+
+  if (shape.has_sssr) {
+    for (const auto history :
+         {sssr_context.depth_hierarchy,
+          sssr_context.previous_depth_hierarchy,
+          sssr_context.radiance,
+          sssr_context.previous_radiance,
+          sssr_context.variance,
+          sssr_context.previous_variance,
+          sssr_context.sample_count,
+          sssr_context.previous_sample_count,
+          sssr_context.roughness,
+          sssr_context.previous_roughness,
+          sssr_context.normal,
+          sssr_context.previous_normal,
+          sssr_context.average_radiance}) {
+      module.export_to(history, SSSRContext::HISTORY_REST);
+    }
+    module.export_to(sssr_context.blue_noise_tables, vir::Access::MemoryRead);
+  }
+
+  if (shape.has_tlas) {
+    module.export_to(values.tlas, STRUCTURE_REST);
+  }
+}
+
 auto RendererInstance::update(this RendererInstance& self, RendererInstanceUpdateInfo& info, const RendererCVar& cvar)
   -> void {
   ZoneScoped;
-
-  self.update_ran_this_frame = true;
 
   auto& asset_man = App::mod<AssetManager>();
   auto& render_context = *self.renderer.render_context;
 
   self.gpu_scene_flags = {};
-  self.prepared_frame = {};
+  reset_frame_data(self.frame_data);
+
+  if (!self.queries) {
+    self.queries = RendererInstanceQueries::create(self.scene.world);
+  }
 
   CameraComponent current_camera = {};
   CameraComponent frozen_camera = {};
@@ -2070,34 +3279,43 @@ auto RendererInstance::update(this RendererInstance& self, RendererInstanceUpdat
   // an explicitly active camera wins over a later one; with none marked the last one still does,
   // which is what every single-camera scene has always relied on
   auto found_active_camera = false;
+  auto found_override_camera = false;
+  flecs::entity_t camera_entity = 0;
 
-  self.scene.world
-    .query_builder<const TransformComponent, const CameraComponent>() //
-    .build()
-    .each([&](flecs::entity e, const TransformComponent& tc, const CameraComponent& c) {
-      if (freeze_culling && !self.saved_camera) {
-        self.saved_camera = true;
-        frozen_camera = current_camera;
-      } else if (!freeze_culling && self.saved_camera) {
-        self.saved_camera = false;
-      }
+  self.queries->cameras.each([&](flecs::entity e, const TransformComponent& tc, const CameraComponent& c) {
+    if (freeze_culling && !self.saved_camera) {
+      self.saved_camera = true;
+      frozen_camera = current_camera;
+    } else if (!freeze_culling && self.saved_camera) {
+      self.saved_camera = false;
+    }
 
-      if (
-        static_cast<bool>(cvar.cvar_freeze_culling_frustum.get()) &&
-        static_cast<bool>(cvar.cvar_draw_camera_frustum.get())
-      ) {
-        const auto proj = frozen_camera.get_projection_matrix() * frozen_camera.get_view_matrix();
-        self.scene.debug_renderer
-          .draw_frustum(proj, glm::vec4(0, 1, 0, 1), frozen_camera.near_clip, frozen_camera.far_clip);
-      }
+    if (
+      static_cast<bool>(cvar.cvar_freeze_culling_frustum.get()) &&
+      static_cast<bool>(cvar.cvar_draw_camera_frustum.get())
+    ) {
+      const auto proj = frozen_camera.get_projection_matrix() * frozen_camera.get_view_matrix();
+      self.scene.debug_renderer
+        .draw_frustum(proj, glm::vec4(0, 1, 0, 1), frozen_camera.near_clip, frozen_camera.far_clip);
+    }
 
-      if (c.active || !found_active_camera) {
-        current_camera = c;
-        found_active_camera = c.active;
-      }
-    });
+    const auto is_override_camera = self.camera_override != 0 && e.id() == self.camera_override;
+    if (is_override_camera || (!found_override_camera && (c.active || !found_active_camera))) {
+      current_camera = c;
+      camera_entity = e.id();
+      found_active_camera = c.active;
+      found_override_camera = is_override_camera;
+    }
+  });
 
   CameraComponent cam = freeze_culling ? frozen_camera : current_camera;
+
+  // a switch to another camera is how a cinematic cuts, a jump further than anything travels in a frame is a teleport.
+  // A turn alone isn't a cut, reprojection already follows it
+  constexpr auto CAMERA_CUT_DISTANCE = 5.0f;
+  const auto camera_travel = glm::distance(cam.position, glm::vec3(self.previous_camera_data.position));
+  self.is_camera_cut = camera_entity != self.previous_camera_entity || camera_travel > CAMERA_CUT_DISTANCE;
+  self.previous_camera_entity = camera_entity;
 
   self.camera_data = GPU::Camera{
     .position = glm::vec4(cam.position, 0.0f),
@@ -2138,99 +3356,233 @@ auto RendererInstance::update(this RendererInstance& self, RendererInstanceUpdat
   // rank lights before assigning the limited shadow slots
   ankerl::svector<PendingLight, 32> pending_lights = {};
 
-  self.scene.world
-    .query_builder<const TransformComponent, const LightComponent>() //
-    .build()
-    .each([&self, &pending_lights](flecs::entity e, const TransformComponent& tc, const LightComponent& lc) {
-      if (!e.enabled()) {
-        return;
-      }
+  self.queries->lights.each([&self,
+                             &pending_lights](flecs::entity e, const TransformComponent& tc, const LightComponent& lc) {
+    if (!e.enabled()) {
+      return;
+    }
 
-      const auto world_transform = self.scene.get_world_transform(e);
-      const auto world_position = world_transform[3];
-      const auto world_forward = glm::normalize(glm::mat3(world_transform) * glm::vec3(0.0f, 0.0f, -1.0f));
+    const auto world_transform = self.scene.get_resolved_world_transform(e);
+    const auto world_position = world_transform[3];
+    const auto world_forward = glm::normalize(glm::mat3(world_transform) * glm::vec3(0.0f, 0.0f, -1.0f));
 
-      if (lc.type == LightComponent::LightType::Directional) {
-        self.gpu_scene_flags |= GPU::SceneFlags::HasDirectionalLight;
-        self.directional_light.color = lc.color;
-        self.directional_light.intensity = lc.intensity;
-        self.sun_direction_changed = world_forward != self.previous_sun_direction;
-        self.previous_sun_direction = world_forward;
-        self.directional_light.direction = world_forward;
-        self.first_clipmap_width = lc.first_clipmap_width;
-        self.clipmap_selection_bias = lc.clipmap_selection_bias;
+    const auto* contact = e.try_get<ContactShadowsComponent>();
+    const auto strength = lc.cast_shadows && contact ? std::clamp(contact->strength, 0.0f, 1.0f) : 0.0f;
+    if (lc.type == LightComponent::LightType::Directional) {
+      self.gpu_scene_flags |= GPU::SceneFlags::HasDirectionalLight;
+      self.directional_light.color = lc.color;
+      self.directional_light.intensity = lc.intensity;
+      self.sun_direction_changed = world_forward != self.previous_sun_direction;
+      self.previous_sun_direction = world_forward;
+      self.directional_light.direction = world_forward;
+      self.first_clipmap_width = lc.first_clipmap_width;
+      self.clipmap_selection_bias = lc.clipmap_selection_bias;
 
-        self.directional_light_cast_shadows = lc.cast_shadows;
-      } else {
-        const auto kind = lc.type == LightComponent::LightType::Spot ? GPU::LightKind::Spot : GPU::LightKind::Point;
-        const auto direction = lc.type == LightComponent::LightType::Spot ? world_forward : glm::vec3(0.0f);
+      self.directional_light_cast_shadows = lc.cast_shadows;
+      self.directional_contact_shadow_strength = strength;
+    } else {
+      const auto kind = lc.type == LightComponent::LightType::Spot ? GPU::LightKind::Spot : GPU::LightKind::Point;
+      const auto direction = lc.type == LightComponent::LightType::Spot ? world_forward : glm::vec3(0.0f);
 
-        pending_lights.emplace_back(
-          PendingLight{
-            .light =
-              GPU::Light{
-                .position = world_position,
-                .intensity = lc.intensity,
-                .color = lc.color,
-                .range = lc.radius,
-                .direction = direction,
-                .inner_cone_angle = lc.inner_cone_angle,
-                .outer_cone_angle = lc.outer_cone_angle,
-                .kind = kind,
-                .shadow_map_index = -1,
-              },
-            .entity_id = static_cast<u64>(e.id()),
-            .cast_shadows = lc.cast_shadows,
-          }
-        );
-      }
-    });
+      pending_lights.emplace_back(
+        PendingLight{
+          .light =
+            GPU::Light{
+              .position = world_position,
+              .intensity = lc.intensity,
+              .color = lc.color,
+              .range = lc.radius,
+              .direction = direction,
+              .inner_cone_angle = lc.inner_cone_angle,
+              .outer_cone_angle = lc.outer_cone_angle,
+              .kind = kind,
+              .shadow_map_index = -1,
+              .contact_shadow_strength = strength,
+            },
+          .entity_id = static_cast<u64>(e.id()),
+          .cast_shadows = lc.cast_shadows,
+        }
+      );
+    }
+  });
 
   // queried apart from the lights: an environment does not need a light on the same entity, and
   // riding along with one meant a scene that lit itself any other way silently lost its sky
-  self.scene.world
-    .query_builder<const AtmosphereComponent>() //
-    .build()
-    .each([&self](flecs::entity e, const AtmosphereComponent& atmos_info) {
-      if (!e.enabled()) {
-        return;
+  self.queries->atmospheres.each([&self](flecs::entity e, const AtmosphereComponent& atmos_info) {
+    if (!e.enabled()) {
+      return;
+    }
+
+    self.gpu_scene_flags |= GPU::SceneFlags::HasAtmosphere;
+
+    self.atmosphere.rayleigh_scatter = atmos_info.rayleigh_scattering * 1e-3f;
+    self.atmosphere.mie_scatter = atmos_info.mie_scattering * 1e-3f;
+    self.atmosphere.mie_extinction = atmos_info.mie_extinction * 1e-3f;
+    self.atmosphere.mie_asymmetry = atmos_info.mie_asymmetry;
+    self.atmosphere.ozone_absorption = atmos_info.ozone_absorption * 1e-3f;
+    self.atmosphere.base_altitude_km = atmos_info.base_altitude_km;
+    self.atmosphere.rayleigh_layer_0 = to_gpu_layer(atmos_info.rayleigh_layer_0);
+    self.atmosphere.rayleigh_layer_1 = to_gpu_layer(atmos_info.rayleigh_layer_1);
+    self.atmosphere.mie_layer_0 = to_gpu_layer(atmos_info.mie_layer_0);
+    self.atmosphere.mie_layer_1 = to_gpu_layer(atmos_info.mie_layer_1);
+    self.atmosphere.ozone_layer_0 = to_gpu_layer(atmos_info.ozone_layer_0);
+    self.atmosphere.ozone_layer_1 = to_gpu_layer(atmos_info.ozone_layer_1);
+    self.atmosphere.aerial_perspective_start_km = atmos_info.aerial_perspective_start_km;
+    self.atmosphere.aerial_perspective_exposure = atmos_info.aerial_perspective_exposure;
+    self.atmosphere.sky_view_lut_size = to_lut_size(self.sky_view_lut_extent);
+    self.atmosphere.aerial_perspective_lut_size = to_lut_size(self.sky_aerial_perspective_lut_extent);
+    self.atmosphere.transmittance_lut_size = to_lut_size(self.sky_transmittance_lut.get_extent());
+    self.atmosphere.multiscattering_lut_size = to_lut_size(self.sky_multiscatter_lut.get_extent());
+  });
+
+  self.queries->skies.each([&self](flecs::entity e, const SkyComponent& sky_info) {
+    if (!e.enabled()) {
+      return;
+    }
+
+    self.gpu_scene_flags |= GPU::SceneFlags::HasSky;
+
+    self.sky_data.solid_color = sky_info.solid_color;
+    self.sky_data.ambient_color = sky_info.ambient_color;
+    self.sky_data.has_texture = static_cast<bool>(sky_info.texture);
+  });
+
+  self.camera_data.fog = {};
+  self.volumetric_fog_params = {};
+  self.fog_volumes.clear();
+  {
+    auto is_fog_found = false;
+    self.queries->height_fogs.each(
+      [&self, &is_fog_found](flecs::entity e, const TransformComponent&, const HeightFogComponent& c) {
+        // volumetric fog with no height fog of its own still draws its fog volumes
+        if (is_fog_found || !e.enabled() || (c.density <= 0.0f && !c.volumetric)) {
+          return;
+        }
+
+        is_fog_found = true;
+        auto sun_illuminance = glm::vec3(0.0f);
+        if ((self.gpu_scene_flags & GPU::SceneFlags::HasDirectionalLight) != 0) {
+          sun_illuminance = glm::vec3(self.directional_light.intensity);
+          // the lighting passes attenuate the sun the same way, and leave it whole without an atmosphere
+          if ((self.gpu_scene_flags & GPU::SceneFlags::HasAtmosphere) != 0) {
+            const auto sun_cos_theta = glm::clamp(self.directional_light.direction.y, -1.0f, 1.0f);
+            const auto min_radius = self.atmosphere.planet_radius + GPU::PLANET_RADIUS_OFFSET;
+            const auto eye_radius = std::max(
+              self.atmosphere.planet_radius + self.atmosphere.base_altitude_km +
+                self.camera_data.position.y * GPU::CAMERA_SCALE_UNIT,
+              min_radius
+            );
+            sun_illuminance *= sun_transmittance(self.atmosphere, eye_radius, sun_cos_theta) *
+                               glm::smoothstep(-0.1f, 0.3f, sun_cos_theta);
+          }
+        }
+
+        self.camera_data.fog = GPU::HeightFog{
+          .ambient_radiance = c.albedo * std::max(c.ambient_intensity, 0.0f),
+          .density = c.density,
+          .sun_radiance = c.albedo * sun_illuminance * std::max(c.sun_scattering, 0.0f),
+          .height_falloff = std::max(c.height_falloff, 0.0f),
+          .sun_direction = self.directional_light.direction,
+          .base_height = self.scene.get_resolved_world_transform(e)[3].y,
+          .start_distance = std::max(c.start_distance, 0.0f),
+          .max_opacity = std::clamp(c.max_opacity, 0.0f, 1.0f),
+          .anisotropy = std::clamp(c.anisotropy, -0.95f, 0.95f),
+          .sky_distance = std::max(c.sky_distance, 0.0f),
+        };
+
+        constexpr auto VOLUMETRIC_NEAR = 0.25f;
+        if (c.volumetric && c.volumetric_distance > VOLUMETRIC_NEAR * 2.0f) {
+          self.camera_data.fog.volumetric_distance = c.volumetric_distance;
+          self.camera_data.fog.volumetric_near = VOLUMETRIC_NEAR;
+          // a different spot in each froxel every frame, which the history blend averages into a smooth result
+          const auto jitter_index = static_cast<u32>(self.renderer.render_context->num_frames % 64) + 1;
+          self.camera_data.fog.volumetric_jitter = {
+            radical_inverse(jitter_index, 2),
+            radical_inverse(jitter_index, 3),
+            radical_inverse(jitter_index, 5),
+          };
+          self.volumetric_fog_params = GPU::VolumetricFogParams{
+            .height_albedo = c.albedo,
+            .ambient_intensity = std::max(c.ambient_intensity, 0.0f),
+            .sun_illuminance = sun_illuminance * std::max(c.sun_scattering, 0.0f),
+            .local_light_scattering = std::max(c.local_light_scattering, 0.0f),
+            .history_weight = std::clamp(c.volumetric_history_weight, 0.0f, 0.98f),
+            .sky_ambient = (self.gpu_scene_flags & GPU::SceneFlags::HasSky) != 0 ? self.sky_data.ambient_color
+                                                                                 : BASE_AMBIENT_COLOR,
+            .horizon_darkening = glm::smoothstep(-0.1f, 0.3f, self.directional_light.direction.y),
+          };
+        }
+      }
+    );
+
+    ankerl::svector<f32, GPU::MAX_FOG_VOLUMES> fog_volume_distances = {};
+    if (self.camera_data.fog.volumetric_distance > 0.0f) {
+      // the froxels end at volumetric_distance, a volume past it is never drawn
+      auto froxel_camera = cam;
+      froxel_camera.far_clip = std::min(cam.far_clip, self.camera_data.fog.volumetric_distance);
+      const auto frustum = Camera::get_frustum(froxel_camera, cam.position);
+      self.queries->fog_volumes.each([&](flecs::entity e, const TransformComponent&, const FogVolumeComponent& c) {
+        if (!e.enabled() || c.density <= 0.0f) {
+          return;
+        }
+
+        const auto world = self.scene.get_resolved_world_transform(e);
+        if (std::abs(glm::determinant(glm::mat3(world))) < 1e-8f) {
+          return;
+        }
+
+        const auto bounds = AABB(glm::vec3(-0.5f), glm::vec3(0.5f)).get_transformed(world);
+        if (!bounds.is_on_frustum(frustum)) {
+          return;
+        }
+
+        const auto noise_frequency = c.noise_scale > 0.0f ? 1.0f / c.noise_scale : 0.0f;
+        const auto period = static_cast<f64>(GPU::FOG_NOISE_PERIOD);
+        auto noise_offset = glm::vec3(0.0f);
+        for (auto axis = 0; axis < 3; axis++) {
+          const auto cells = static_cast<f64>(c.wind[axis]) * static_cast<f64>(noise_frequency) * self.fog_noise_time;
+          // the noise drifts with the wind, so its lattice moves against it
+          noise_offset[axis] = static_cast<f32>(period - std::fmod(cells, period));
+        }
+
+        self.fog_volumes.push_back({
+          .world_to_volume = glm::inverse(world),
+          .albedo = c.albedo,
+          .density = c.density,
+          .emissive = c.emissive,
+          .edge_fade = std::clamp(c.edge_fade, 0.0f, 1.0f) * 0.5f,
+          .noise_offset = noise_offset,
+          .noise_frequency = noise_frequency,
+          .noise_strength = std::clamp(c.noise_strength, 0.0f, 1.0f),
+        });
+        fog_volume_distances.push_back(glm::distance(glm::clamp(cam.position, bounds.min, bounds.max), cam.position));
+      });
+    }
+
+    if (self.fog_volumes.size() > GPU::MAX_FOG_VOLUMES) {
+      if (!self.has_warned_fog_volume_limit) {
+        OX_LOG_WARN("more than {} fog volumes are visible, the farthest are skipped", GPU::MAX_FOG_VOLUMES);
+        self.has_warned_fog_volume_limit = true;
       }
 
-      self.gpu_scene_flags |= GPU::SceneFlags::HasAtmosphere;
-
-      self.atmosphere.rayleigh_scatter = atmos_info.rayleigh_scattering * 1e-3f;
-      self.atmosphere.rayleigh_density = atmos_info.rayleigh_density;
-      self.atmosphere.mie_scatter = atmos_info.mie_scattering * 1e-3f;
-      self.atmosphere.mie_density = atmos_info.mie_density;
-      self.atmosphere.mie_extinction = atmos_info.mie_extinction * 1e-3f;
-      self.atmosphere.mie_asymmetry = atmos_info.mie_asymmetry;
-      self.atmosphere.mie_haze_amount = atmos_info.mie_haze_amount;
-      self.atmosphere.mie_haze_scale_height = atmos_info.mie_haze_scale_height;
-      self.atmosphere.ozone_absorption = atmos_info.ozone_absorption * 1e-3f;
-      self.atmosphere.ozone_height = atmos_info.ozone_height;
-      self.atmosphere.ozone_thickness = atmos_info.ozone_thickness;
-      self.atmosphere.aerial_perspective_start_km = atmos_info.aerial_perspective_start_km;
-      self.atmosphere.aerial_perspective_exposure = atmos_info.aerial_perspective_exposure;
-      self.atmosphere.sky_view_lut_size = to_lut_size(self.sky_view_lut_extent);
-      self.atmosphere.aerial_perspective_lut_size = to_lut_size(self.sky_aerial_perspective_lut_extent);
-      self.atmosphere.transmittance_lut_size = to_lut_size(self.sky_transmittance_lut.get_extent());
-      self.atmosphere.multiscattering_lut_size = to_lut_size(self.sky_multiscatter_lut.get_extent());
-    });
-
-  self.scene.world
-    .query_builder<const SkyComponent>() //
-    .build()
-    .each([&self](flecs::entity e, const SkyComponent& sky_info) {
-      if (!e.enabled()) {
-        return;
+      memory::ScopedStack stack;
+      auto order = stack.alloc<u32>(self.fog_volumes.size());
+      std::iota(order.begin(), order.end(), 0_u32);
+      const auto kept_end = order.begin() + GPU::MAX_FOG_VOLUMES;
+      std::nth_element(order.begin(), kept_end, order.end(), [&](const u32 a, const u32 b) {
+        return fog_volume_distances[a] < fog_volume_distances[b];
+      });
+      // ascending, so each kept volume moves down onto a slot that is already copied out or discarded
+      std::sort(order.begin(), kept_end);
+      for (auto i = 0_u32; i < GPU::MAX_FOG_VOLUMES; i++) {
+        self.fog_volumes[i] = self.fog_volumes[order[i]];
       }
 
-      self.gpu_scene_flags |= GPU::SceneFlags::HasSky;
+      self.fog_volumes.resize(GPU::MAX_FOG_VOLUMES);
+    }
 
-      self.sky_data.solid_color = sky_info.solid_color;
-      self.sky_data.ambient_color = sky_info.ambient_color;
-      self.sky_data.has_texture = static_cast<bool>(sky_info.texture);
-    });
+    self.volumetric_fog_params.fog_volume_count = static_cast<u32>(self.fog_volumes.size());
+  }
 
   if (
     (self.gpu_scene_flags & GPU::SceneFlags::HasAtmosphere) != 0 &&
@@ -2245,29 +3597,29 @@ auto RendererInstance::update(this RendererInstance& self, RendererInstanceUpdat
     pending_lights,
     GPU::LightKind::Point,
     self.shadow_point_slots,
-    self.prepared_frame.shadow_point_light_count,
-    self.prepared_frame.moved_point_light_mask
+    self.frame_data.shadow_point_light_count,
+    self.frame_data.moved_point_light_mask
   );
   const auto spot_slot_stats = assign_shadow_slots(
     pending_lights,
     GPU::LightKind::Spot,
     self.shadow_spot_slots,
-    self.prepared_frame.shadow_spot_light_count,
-    self.prepared_frame.moved_spot_light_mask
+    self.frame_data.shadow_spot_light_count,
+    self.frame_data.moved_spot_light_mask
   );
 
-  self.prepared_frame.shadow_slots_reassigned = point_slot_stats.reassigned + spot_slot_stats.reassigned;
-  self.prepared_frame.shadow_slots_invalidated = point_slot_stats.invalidated + spot_slot_stats.invalidated;
+  self.frame_data.shadow_slots_reassigned = point_slot_stats.reassigned + spot_slot_stats.reassigned;
+  self.frame_data.shadow_slots_invalidated = point_slot_stats.invalidated + spot_slot_stats.invalidated;
 
   // force worst-case cache rebuilds for profiling
   if (cvar.cvar_vsm_force_invalidate.as_bool()) {
-    self.prepared_frame.moved_point_light_mask = ~0_u64;
-    self.prepared_frame.moved_spot_light_mask = ~0_u64;
+    self.frame_data.moved_point_light_mask = ~0_u64;
+    self.frame_data.moved_spot_light_mask = ~0_u64;
     self.sun_direction_changed = true;
   }
 
-  TracyPlot("vsm shadow slots reassigned", static_cast<i64>(self.prepared_frame.shadow_slots_reassigned));
-  TracyPlot("vsm shadow slots invalidated", static_cast<i64>(self.prepared_frame.shadow_slots_invalidated));
+  TracyPlot("vsm shadow slots reassigned", static_cast<i64>(self.frame_data.shadow_slots_reassigned));
+  TracyPlot("vsm shadow slots invalidated", static_cast<i64>(self.frame_data.shadow_slots_invalidated));
 
   for (auto& pending : pending_lights) {
     self.scene.lights.create_slot(std::move(pending.light));
@@ -2282,65 +3634,62 @@ auto RendererInstance::update(this RendererInstance& self, RendererInstanceUpdat
 
     // Cascades of one set are emitted contiguously, finest first, because the shader walks the array
     // set by set and indexes a set's members by cascade index off its first entry.
-    self.scene.world
-      .query_builder<const TransformComponent, const ProbeVolumeComponent>() //
-      .build()
-      .each(
-        [&self,
-         camera_position = cam.position](flecs::entity e, const TransformComponent&, const ProbeVolumeComponent& c) {
-          if (!e.enabled()) {
-            return;
-          }
-
-          const auto counts = glm::max(c.probe_counts, glm::uvec3(2));
-          const auto base_spacing = glm::max(c.probe_range, glm::vec3(0.01f)) / glm::vec3(counts - 1u);
-          const glm::vec3 anchor = self.scene.get_world_transform(e)[3];
-          const auto center = c.follow_camera ? camera_position : anchor;
-          const auto cascades = std::clamp(c.cascade_count, 1u, GPU::DDGI_MAX_CASCADE_COUNT);
-          const auto probe_count = counts.x * counts.y * counts.z;
-
-          auto set = ankerl::svector<GPU::ProbeVolume, GPU::DDGI_MAX_CASCADE_COUNT>{};
-          for (u32 cascade = 0; cascade < cascades; cascade++) {
-            const auto spacing = base_spacing * static_cast<f32>(1u << cascade);
-            const auto scroll = glm::ivec3(glm::floor((center - anchor) / spacing + 0.5f));
-
-            set.emplace_back(
-              GPU::ProbeVolume{
-                .origin = anchor + glm::vec3(scroll) * spacing,
-                .spacing = spacing,
-                .probe_count = probe_count,
-                .spacing_rcp = 1.0f / spacing,
-                .cascade_index = cascade,
-                .counts = counts,
-                .cascade_count = cascades,
-                .scroll = scroll,
-                .cascade_blend = std::clamp(c.cascade_blend, 0.0f, 1.0f),
-                .center = center,
-                .max_probe_distance = glm::length(spacing) * 1.5f,
-              }
-            );
-          }
-
-          const auto probe_offset = self.probe_volumes.empty()
-                                      ? 0u
-                                      : self.probe_volumes.back().probe_offset + self.probe_volumes.back().probe_count;
-
-          if (probe_offset + probe_count * cascades > GPU::DDGI_MAX_PROBE_COUNT) {
-            OX_LOG_WARN(
-              "Dropped a {} cascade probe volume, the scene is over the {} probe limit.",
-              cascades,
-              GPU::DDGI_MAX_PROBE_COUNT
-            );
-            return;
-          }
-
-          for (u32 cascade = 0; cascade < cascades; cascade++) {
-            set[cascade].probe_offset = probe_offset + cascade * probe_count;
-            self.probe_volumes.emplace_back(set[cascade]);
-            self.probe_volume_keys.emplace_back(ProbeVolumeKey{.entity = e.id(), .cascade_index = cascade});
-          }
+    self.queries->probe_volumes.each(
+      [&self,
+       camera_position = cam.position](flecs::entity e, const TransformComponent&, const ProbeVolumeComponent& c) {
+        if (!e.enabled()) {
+          return;
         }
-      );
+
+        const auto counts = glm::max(c.probe_counts, glm::uvec3(2));
+        const auto base_spacing = glm::max(c.probe_range, glm::vec3(0.01f)) / glm::vec3(counts - 1u);
+        const glm::vec3 anchor = self.scene.get_resolved_world_transform(e)[3];
+        const auto center = c.follow_camera ? camera_position : anchor;
+        const auto cascades = std::clamp(c.cascade_count, 1u, GPU::DDGI_MAX_CASCADE_COUNT);
+        const auto probe_count = counts.x * counts.y * counts.z;
+
+        auto set = ankerl::svector<GPU::ProbeVolume, GPU::DDGI_MAX_CASCADE_COUNT>{};
+        for (u32 cascade = 0; cascade < cascades; cascade++) {
+          const auto spacing = base_spacing * static_cast<f32>(1u << cascade);
+          const auto scroll = glm::ivec3(glm::floor((center - anchor) / spacing + 0.5f));
+
+          set.emplace_back(
+            GPU::ProbeVolume{
+              .origin = anchor + glm::vec3(scroll) * spacing,
+              .spacing = spacing,
+              .probe_count = probe_count,
+              .spacing_rcp = 1.0f / spacing,
+              .cascade_index = cascade,
+              .counts = counts,
+              .cascade_count = cascades,
+              .scroll = scroll,
+              .cascade_blend = std::clamp(c.cascade_blend, 0.0f, 1.0f),
+              .center = center,
+              .max_probe_distance = glm::length(spacing) * 1.5f,
+            }
+          );
+        }
+
+        const auto probe_offset = self.probe_volumes.empty()
+                                    ? 0u
+                                    : self.probe_volumes.back().probe_offset + self.probe_volumes.back().probe_count;
+
+        if (probe_offset + probe_count * cascades > GPU::DDGI_MAX_PROBE_COUNT) {
+          OX_LOG_WARN(
+            "Dropped a {} cascade probe volume, the scene is over the {} probe limit.",
+            cascades,
+            GPU::DDGI_MAX_PROBE_COUNT
+          );
+          return;
+        }
+
+        for (u32 cascade = 0; cascade < cascades; cascade++) {
+          set[cascade].probe_offset = probe_offset + cascade * probe_count;
+          self.probe_volumes.emplace_back(set[cascade]);
+          self.probe_volume_keys.emplace_back(ProbeVolumeKey{.entity = e.id(), .cascade_index = cascade});
+        }
+      }
+    );
 
     if (draw_volume_bounds) {
       for (const auto& volume : self.probe_volumes) {
@@ -2353,19 +3702,95 @@ auto RendererInstance::update(this RendererInstance& self, RendererInstanceUpdat
     }
   }
 
+  self.decals.clear();
+  {
+    struct PendingDecal {
+      i32 sort_order = 0;
+      u64 entity_id = 0;
+      GPU::Decal decal = {};
+    };
+
+    ankerl::svector<PendingDecal, 16> pending_decals = {};
+    const auto frustum = Camera::get_frustum(cam, cam.position);
+    self.queries->decals.each([&](flecs::entity e, const TransformComponent&, const DecalComponent& c) {
+      // the handle only ever points at a material record, so being loaded means a material is there
+      if (!e.enabled() || c.opacity <= 0.0f || c.layer_mask == 0 || !c.material.is_loaded()) {
+        return;
+      }
+
+      const auto material_index = SlotMap_decode_id(static_cast<MaterialID>(c.material.payload_id())).index;
+
+      const auto world = self.scene.get_resolved_world_transform(e);
+      if (std::abs(glm::determinant(glm::mat3(world))) < 1e-8f) {
+        return;
+      }
+
+      const auto bounds = AABB(glm::vec3(-0.5f), glm::vec3(0.5f)).get_transformed(world);
+      if (!bounds.is_on_frustum(frustum)) {
+        return;
+      }
+
+      const auto angle_fade_start = glm::radians(std::clamp(c.angle_fade_start, 0.0f, 180.0f));
+      const auto angle_fade_end = std::max(glm::radians(std::clamp(c.angle_fade_end, 0.0f, 180.0f)), angle_fade_start);
+      auto flags = GPU::DecalFlag::None;
+      if (c.affect_albedo) {
+        flags |= GPU::DecalFlag::AffectAlbedo;
+      }
+
+      if (c.affect_normal) {
+        flags |= GPU::DecalFlag::AffectNormal;
+      }
+
+      if (c.affect_metallic_roughness) {
+        flags |= GPU::DecalFlag::AffectMetallicRoughness;
+      }
+
+      if (c.affect_emissive) {
+        flags |= GPU::DecalFlag::AffectEmissive;
+      }
+
+      pending_decals.push_back({
+        .sort_order = c.sort_order,
+        .entity_id = static_cast<u64>(e.id()),
+        .decal = GPU::Decal{
+          .world_to_decal = glm::inverse(world),
+          .world_axis_z = glm::normalize(glm::vec3(world[2])),
+          .material_index = material_index,
+          .opacity = std::min(c.opacity, 1.0f),
+          .angle_fade_start_cos = std::cos(angle_fade_start),
+          .angle_fade_end_cos = std::cos(angle_fade_end),
+          .depth_fade = std::clamp(c.depth_fade, 0.0f, 0.5f),
+          .flags = flags,
+          .layer_mask = c.layer_mask,
+        },
+      });
+    });
+
+    std::ranges::sort(pending_decals, [](const PendingDecal& a, const PendingDecal& b) {
+      return a.sort_order != b.sort_order ? a.sort_order < b.sort_order : a.entity_id < b.entity_id;
+    });
+
+    if (pending_decals.size() > GPU::MAX_DECALS && !self.has_warned_decal_limit) {
+      OX_LOG_WARN("{} decals are visible, only the {} lowest sorted are drawn", pending_decals.size(), GPU::MAX_DECALS);
+      self.has_warned_decal_limit = true;
+    }
+
+    const auto decal_count = std::min<usize>(pending_decals.size(), GPU::MAX_DECALS);
+    for (const auto& pending : std::span(pending_decals).first(decal_count)) {
+      self.decals.push_back(pending.decal);
+    }
+  }
+
   self.post_proces_settings.exposure = cvar.cvar_exposure.get();
 
   self.render_queue_2d.init();
 
-  self.scene.world
-    .query_builder<const TransformComponent, const SpriteComponent>() //
-    .build()
-    .each([&asset_man,
-           &s = self.scene,
-           &cam,
-           &rq2d = self.render_queue_2d](flecs::entity e, const TransformComponent& tc, const SpriteComponent& comp) {
+  self.queries->sprites.each(
+    [&s = self.scene,
+     &cam,
+     &rq2d = self.render_queue_2d](flecs::entity e, const TransformComponent& tc, const SpriteComponent& comp) {
       const auto distance = glm::distance(glm::vec3(0.f, 0.f, cam.position.z), glm::vec3(0.f, 0.f, tc.position.z));
-      if (auto material = asset_man.get_asset(comp.material)) {
+      if (comp.material.is_loaded()) {
         u16 flags = 0;
         if (comp.sort_y)
           flags |= GPU::RENDER_FLAGS_2D_SORT_Y;
@@ -2373,152 +3798,159 @@ auto RendererInstance::update(this RendererInstance& self, RendererInstanceUpdat
           flags |= GPU::RENDER_FLAGS_2D_FLIP_X;
 
         if (auto transform_id = s.get_entity_transform_id(e)) {
+          const auto* animation = e.try_get<SpriteAnimationComponent>();
           rq2d.add(
             flags,
             tc.position.y,
             SlotMap_decode_id(*transform_id).index,
-            SlotMap_decode_id(material->material_id).index,
-            distance
+            SlotMap_decode_id(static_cast<MaterialID>(comp.material.payload_id())).index,
+            distance,
+            animation != nullptr ? animation->frame_uv_size : glm::vec2(1.0f, 1.0f),
+            animation != nullptr ? animation->frame_uv_offset : glm::vec2(0.0f, 0.0f)
           );
         } else {
           OX_LOG_WARN("No registered transform for sprite entity: {}", e.name().c_str());
         }
       }
-    });
+    }
+  );
 
-  self.scene.world
-    .query_builder<const AutoExposureComponent>() //
-    .build()
-    .each([&self](flecs::entity e, const AutoExposureComponent& c) {
-      self.gpu_scene_flags |= GPU::SceneFlags::HasEyeAdaptation;
-      self.eye_adaptation.max_exposure = c.max_exposure;
-      self.eye_adaptation.min_exposure = c.min_exposure;
-      self.eye_adaptation.adaptation_speed = c.adaptation_speed;
-      self.eye_adaptation.ev100_bias = c.ev100_bias;
-    });
+  self.queries->auto_exposures.each([&self](flecs::entity e, const AutoExposureComponent& c) {
+    self.gpu_scene_flags |= GPU::SceneFlags::HasEyeAdaptation;
+    self.eye_adaptation.max_exposure = c.max_exposure;
+    self.eye_adaptation.min_exposure = c.min_exposure;
+    self.eye_adaptation.adaptation_speed = c.adaptation_speed;
+    self.eye_adaptation.ev100_bias = c.ev100_bias;
+  });
 
-  self.scene.world
-    .query_builder<const TransformComponent, const VignetteComponent>() //
-    .build()
-    .each([&](flecs::entity e, const TransformComponent& tc, const VignetteComponent& c) {
-      self.post_proces_settings.vignette_amount = c.amount;
+  self.queries->vignettes.each([&](flecs::entity e, const TransformComponent& tc, const VignetteComponent& c) {
+    self.post_proces_settings.vignette_amount = c.amount;
 
-      self.gpu_scene_flags |= GPU::SceneFlags::HasVignette;
-    });
+    self.gpu_scene_flags |= GPU::SceneFlags::HasVignette;
+  });
 
-  self.scene.world
-    .query_builder<const TransformComponent, const ChromaticAberrationComponent>() //
-    .build()
-    .each([&](flecs::entity e, const TransformComponent& tc, const ChromaticAberrationComponent& c) {
+  self.queries->chromatic_aberrations.each(
+    [&](flecs::entity e, const TransformComponent& tc, const ChromaticAberrationComponent& c) {
       self.post_proces_settings.chromatic_aberration_amount = c.amount;
 
       self.gpu_scene_flags |= GPU::SceneFlags::HasChromaticAberration;
-    });
+    }
+  );
 
-  self.scene.world
-    .query_builder<const TransformComponent, const FilmGrainComponent>() //
-    .build()
-    .each([&](flecs::entity e, const TransformComponent& tc, const FilmGrainComponent& c) {
-      self.post_proces_settings.film_grain_amount = c.amount;
-      self.post_proces_settings.film_grain_scale = c.scale;
-      self.post_proces_settings.film_grain_seed = render_context.num_frames % 16;
+  self.queries->film_grains.each([&](flecs::entity e, const TransformComponent& tc, const FilmGrainComponent& c) {
+    self.post_proces_settings.film_grain_amount = c.amount;
+    self.post_proces_settings.film_grain_scale = c.scale;
+    self.post_proces_settings.film_grain_seed = render_context.num_frames % 16;
 
-      self.gpu_scene_flags |= GPU::SceneFlags::HasFilmGrain;
-    });
-
-  self.scene.world
-    .query_builder<const TransformComponent, const LetterboxComponent>() //
-    .build()
-    .each([&](flecs::entity e, const TransformComponent& tc, const LetterboxComponent& c) {
-      self.post_proces_settings.letterbox_amount = c.amount;
-      self.post_proces_settings.letterbox_aspect = c.target_aspect;
-      self.post_proces_settings.letterbox_color = c.color;
-
-      self.gpu_scene_flags |= GPU::SceneFlags::HasLetterbox;
-    });
-
-  self.scene.world
-    .query_builder<const TransformComponent, const ScreenFadeComponent>() //
-    .build()
-    .each([&](flecs::entity e, const TransformComponent& tc, const ScreenFadeComponent& c) {
-      self.post_proces_settings.fade_amount = c.amount;
-      self.post_proces_settings.fade_color = c.color;
-
-      self.gpu_scene_flags |= GPU::SceneFlags::HasScreenFade;
-    });
-
-  self.scene.world
-    .query_builder<const TonemappingComponent>() //
-    .build()
-    .each([&](flecs::entity e, const TonemappingComponent& tc) {
-      self.tonemap_type = tc.tonemap_type;
-      //
-    });
-
-  auto zero_fill_pass = vuk::make_pass("zero fill", [](vuk::CommandBuffer& command_buffer, VUK_BA(vuk::eClear) dst) {
-    command_buffer.fill_buffer(dst, 0_u32);
-    return dst;
+    self.gpu_scene_flags |= GPU::SceneFlags::HasFilmGrain;
   });
 
-  update_projected_transform_buffer<GPU::TransformWorld>(
+  self.queries->letterboxes.each([&](flecs::entity e, const TransformComponent& tc, const LetterboxComponent& c) {
+    self.post_proces_settings.letterbox_amount = c.amount;
+    self.post_proces_settings.letterbox_aspect = c.target_aspect;
+    self.post_proces_settings.letterbox_color = c.color;
+
+    self.gpu_scene_flags |= GPU::SceneFlags::HasLetterbox;
+  });
+
+  self.queries->screen_fades.each([&](flecs::entity e, const TransformComponent& tc, const ScreenFadeComponent& c) {
+    self.post_proces_settings.fade_amount = c.amount;
+    self.post_proces_settings.fade_color = c.color;
+
+    self.gpu_scene_flags |= GPU::SceneFlags::HasScreenFade;
+  });
+
+  auto filmic = GPU::FilmicSettings{};
+  self.queries->tonemappings.each([&](flecs::entity e, const TonemappingComponent& tc) {
+    self.tonemap_type = tc.tonemap_type;
+    filmic = {
+      .max_brightness = tc.max_brightness,
+      .contrast = tc.contrast,
+      .linear_start = tc.linear_start,
+      .linear_length = tc.linear_length,
+      .black_tightness = tc.black_tightness,
+      .pedestal = tc.pedestal,
+      .hue_preservation = tc.hue_preservation,
+    };
+  });
+
+  self.queries->color_gradings.each([&](flecs::entity e, const ColorGradingComponent& c) {
+    if (!e.enabled()) {
+      return;
+    }
+
+    self.gpu_scene_flags |= GPU::SceneFlags::HasColorGrading;
+
+    auto user_lut_view_index = ~0u;
+    if (c.lut) {
+      if (const auto texture = c.lut.get()) {
+        user_lut_view_index = texture->get_view_index();
+      }
+    }
+
+    self.color_grading_settings = {
+      .temperature = c.temperature,
+      .tint = c.tint,
+      .saturation = c.saturation,
+      .contrast = c.contrast,
+      .lift = c.lift,
+      .gamma = c.gamma,
+      .gain = c.gain,
+      .lut_contribution = c.lut_contribution,
+      .user_lut_view_index = user_lut_view_index,
+    };
+  });
+
+  self.post_proces_settings.filmic = filmic;
+  self.color_grading_settings.filmic = filmic;
+
+  self.color_grading_dirty = !self.color_grading_is_baked || self.tonemap_type != self.color_grading_baked_tonemap ||
+                             std::memcmp(
+                               &self.color_grading_settings,
+                               &self.color_grading_baked_settings,
+                               sizeof(GPU::ColorGradingSettings)
+                             ) != 0;
+
+  auto& data = self.frame_data;
+  prepare_transforms(
     render_context,
     info.gpu_transforms,
     info.dirty_transform_ids,
     self.transforms_world_buffer,
-    self.prepared_frame.transforms_world_buffer,
-    [](const GPU::Transforms& t) { return GPU::TransformWorld{.world = t.world}; },
-    "transforms_world",
-    "update transform world"
-  );
-  update_projected_transform_buffer<GPU::TransformPrevious>(
-    render_context,
-    info.gpu_transforms,
-    info.dirty_transform_ids,
     self.transforms_previous_buffer,
-    self.prepared_frame.transforms_previous_buffer,
-    [](const GPU::Transforms& t) { return GPU::TransformPrevious{.previous_world = t.previous_world}; },
-    "transforms_previous",
-    "update transform previous"
+    data
   );
   // anything loaded after Renderer::update ran this frame (every later module) would otherwise draw
   // with material indices the gpu buffer does not have yet
   self.renderer.sync_materials();
-  self.prepared_frame.materials_buffer = self.renderer.get_materials_buffer();
 
   {
     const auto lights_span = self.scene.lights.slots_unsafe();
     for (const auto& light : lights_span) {
-      self.prepared_frame.spot_light_count += static_cast<u32>(light.kind == GPU::LightKind::Spot);
-      self.prepared_frame.point_light_count += static_cast<u32>(light.kind == GPU::LightKind::Point);
+      data.spot_light_count += static_cast<u32>(light.kind == GPU::LightKind::Spot);
+      data.point_light_count += static_cast<u32>(light.kind == GPU::LightKind::Point);
     }
-    const auto count = std::min<std::size_t>(lights_span.size(), GPU::MAX_LIGHTS);
-    const auto size_bytes = count * sizeof(GPU::Light);
-    if (count > 0) {
-      auto src_buffer = render_context.alloc_transient_buffer(vuk::MemoryUsage::eCPUtoGPU, size_bytes);
-      std::memcpy(src_buffer->mapped_ptr, lights_span.data(), size_bytes);
-      auto dst_buffer = vuk::acquire_buf("lights", self.lights_buffer->subrange(0, size_bytes), vuk::eMemoryRead);
-      self.prepared_frame.lights_buffer = vuk::copy(std::move(src_buffer), std::move(dst_buffer));
-    } else {
-      self.prepared_frame.lights_buffer = vuk::acquire_buf("lights", *self.lights_buffer, vuk::eMemoryRead);
-    }
-  }
 
-  self.prepared_frame.atmosphere_buffer = self.renderer.render_context->scratch_buffer(self.atmosphere);
+    ensure_buffer(render_context, self.lights_buffer, GPU::MAX_LIGHTS * sizeof(GPU::Light), "lights");
+    const auto count = std::min<usize>(lights_span.size(), GPU::MAX_LIGHTS);
+    const auto lights = lights_span.first(count);
+    data.lights.assign(lights.begin(), lights.end());
+  }
 
   // the arena has to exist before the instance array is patched with pointers into it, and the
   // instance array has to be uploaded after that patch
-  self.prepared_frame.skinned_vertex_total = info.skinned_vertex_total;
-  if (info.skinned_vertex_total > 0) {
+  data.skinned_vertex_total = info.skinned_vertex_total;
+  {
     const auto positions_bytes = static_cast<usize>(info.skinned_vertex_total) * sizeof(glm::u16vec4);
     const auto normals_bytes = static_cast<usize>(info.skinned_vertex_total) * sizeof(u32);
-
-    self.skinned_vertices_buffer = render_context.resize_buffer(
-      std::move(self.skinned_vertices_buffer),
-      vuk::MemoryUsage::eGPUonly,
-      positions_bytes + normals_bytes
+    const auto is_arena_reallocated = ensure_buffer(
+      render_context,
+      self.skinned_vertices_buffer,
+      positions_bytes + normals_bytes,
+      "skinned vertices"
     );
 
-    const auto arena_address = self.skinned_vertices_buffer->device_address;
+    const auto arena_address = render_context.buffer(self.skinned_vertices_buffer).device_address;
     for (const auto& skinned : info.skinned_mesh_instances) {
       if (skinned.gpu_instance_index >= info.gpu_mesh_instances.size()) {
         continue;
@@ -2537,228 +3969,241 @@ auto RendererInstance::update(this RendererInstance& self, RendererInstanceUpdat
       gpu_mesh_instance.skinned_vertex_normals = arena_address + positions_bytes + skinned.vertex_offset * sizeof(u32);
     }
 
-    self.skinning_transforms_buffer = render_context.resize_buffer(
-      std::move(self.skinning_transforms_buffer),
-      vuk::MemoryUsage::eGPUonly,
-      ox::max(info.skinning_transforms.size_bytes(), sizeof(GPU::SkinningTransform))
+    const auto is_skinning_reallocated = ensure_buffer(
+      render_context,
+      self.skinning_transforms_buffer,
+      info.skinning_transforms.size_bytes(),
+      "skinning transforms"
     );
-    self.prepared_frame.skinning_transforms_buffer =
-      info.skinning_transforms.empty()
-        ? vuk::acquire_buf("skinning transforms", *self.skinning_transforms_buffer, vuk::eNone)
-        : render_context.upload_staging(info.skinning_transforms, *self.skinning_transforms_buffer);
 
-    self.prepared_frame.skin_jobs.clear();
-    self.prepared_frame.skin_jobs.reserve(info.skinned_mesh_instances.size());
+    // both buffers persist between frames, so only what moved is uploaded and skinned again. A fresh
+    // buffer holds nothing and a rebuilt instance array may have moved every slice, so those redo it all
+    const auto is_full_skinning = info.meshes_dirty || is_arena_reallocated || is_skinning_reallocated ||
+                                  !self.is_skinning_synced;
+    self.is_skinning_synced = false;
+    if (is_full_skinning) {
+      data.skinning_transforms.assign(info.skinning_transforms.begin(), info.skinning_transforms.end());
+      if (!data.skinning_transforms.empty()) {
+        data.skinning_transform_runs.push_back(
+          {.src = 0, .dst = 0, .count = static_cast<u32>(data.skinning_transforms.size())}
+        );
+      }
+    } else {
+      memory::ScopedStack stack;
+      // meshes under one animator share its bones, so their ranges repeat and are merged here
+      auto ranges = stack.alloc<UploadRun>(info.skinned_mesh_instances.size());
+      auto range_count = 0_sz;
+      for (const auto& skinned : info.skinned_mesh_instances) {
+        const auto is_in_range = static_cast<usize>(skinned.bone_offset) + skinned.bone_count <=
+                                 info.skinning_transforms.size();
+        if (skinned.pose_advanced && skinned.bone_count > 0 && is_in_range) {
+          ranges[range_count++] = {.src = 0, .dst = skinned.bone_offset, .count = skinned.bone_count};
+        }
+      }
+
+      ranges = ranges.first(range_count);
+      std::ranges::sort(ranges, {}, &UploadRun::dst);
+      for (auto i = 0_sz; i < ranges.size();) {
+        const auto start = ranges[i].dst;
+        auto end = start + ranges[i].count;
+        while (++i < ranges.size() && ranges[i].dst <= end) {
+          end = std::max(end, ranges[i].dst + ranges[i].count);
+        }
+
+        const auto bones = info.skinning_transforms.subspan(start, end - start);
+        data.skinning_transform_runs.push_back(
+          {.src = static_cast<u32>(data.skinning_transforms.size()), .dst = start, .count = end - start}
+        );
+        data.skinning_transforms.insert(data.skinning_transforms.end(), bones.begin(), bones.end());
+      }
+    }
+
+    data.skin_jobs.clear();
+    data.skin_jobs.reserve(info.skinned_mesh_instances.size());
+    auto skin_group_count = 0_u32;
     for (const auto& skinned : info.skinned_mesh_instances) {
       if (skinned.vertex_count == 0 || skinned.bone_count == 0) {
         continue;
       }
 
-      self.prepared_frame.skin_jobs.emplace_back(
+      if (!is_full_skinning && !skinned.needs_skinning) {
+        continue;
+      }
+
+      data.skin_jobs.emplace_back(
         GPU::SkinJob{
           .mesh_instance_index = skinned.gpu_instance_index,
           .vertex_offset = skinned.vertex_offset,
           .bone_offset = skinned.bone_offset,
           .vertex_count = skinned.vertex_count,
           .bone_count = skinned.bone_count,
+          .first_group = skin_group_count,
         }
       );
+      skin_group_count += (skinned.vertex_count + GPU::SKIN_GROUP_SIZE - 1) / GPU::SKIN_GROUP_SIZE;
     }
 
-    self.prepared_frame.skinned_vertices_buffer = vuk::acquire_buf(
-      "skinned vertices",
-      *self.skinned_vertices_buffer,
-      // last frame's raster, compute and ray tracing passes read this through device addresses, so
-      // the skinning pass has to wait them out before it overwrites the arena
-      vuk::Access::eMemoryRead
-    );
+    data.skin_group_count = skin_group_count;
 
     // after the arena is final, because an entry's structure is built straight out of its slice.
-    // Same answer `render` builds against, so the pool holds no memory while nothing traces
-    if (self.tlas_has_consumer(cvar)) {
+    // Same answer the frame shape keys on, so the pool holds no memory while nothing traces
+    if (info.skinned_vertex_total > 0 && self.tlas_has_consumer(cvar)) {
       self.skinned_blas_pool.sync(render_context, info.skinned_mesh_instances, arena_address);
     } else {
       self.skinned_blas_pool.reset(render_context);
     }
-  } else {
-    self.skinned_blas_pool.reset(render_context);
   }
 
-  if (info.meshes_dirty && !info.gpu_meshes.empty()) {
-    self.meshes_buffer = render_context.resize_buffer(
-      std::move(self.meshes_buffer),
-      vuk::MemoryUsage::eGPUonly,
-      info.gpu_meshes.size_bytes()
-    );
-    self.prepared_frame.meshes_buffer = render_context.upload_staging(info.gpu_meshes, *self.meshes_buffer);
-  } else if (self.meshes_buffer) {
-    self.prepared_frame.meshes_buffer = vuk::acquire_buf("meshes", *self.meshes_buffer, vuk::Access::eMemoryRead);
+  if (info.meshes_dirty || info.is_gpu_meshes_changed || self.meshes_buffer == BufferID::Invalid) {
+    ensure_buffer(render_context, self.meshes_buffer, info.gpu_meshes.size_bytes(), "meshes");
+    data.meshes.assign(info.gpu_meshes.begin(), info.gpu_meshes.end());
   }
+
+  // the TLAS build is the one reader of both address tables, so nothing is uploaded while nothing
+  // traces. Same answer the scene used to decide whether to refresh them
+  const auto is_tracing = render_context.use_ray_tracing() && self.tlas_has_consumer(cvar);
 
   // uploaded every frame rather than under `meshes_dirty`, matching how the scene refreshes it: the
   // TLAS build dereferences these as raw pointers, and it is 8 bytes per unique mesh
-  if (!info.gpu_mesh_blas_addresses.empty()) {
-    self.blas_addresses_buffer = render_context.resize_buffer(
-      std::move(self.blas_addresses_buffer),
-      vuk::MemoryUsage::eGPUonly,
-      info.gpu_mesh_blas_addresses.size_bytes()
-    );
-    self.prepared_frame.blas_addresses_buffer = render_context.upload_staging(
-      info.gpu_mesh_blas_addresses,
-      *self.blas_addresses_buffer
-    );
-  } else if (self.blas_addresses_buffer) {
-    self.prepared_frame.blas_addresses_buffer = vuk::acquire_buf(
-      "blas addresses",
-      *self.blas_addresses_buffer,
-      vuk::Access::eMemoryRead
-    );
+  ensure_buffer(
+    render_context,
+    self.blas_addresses_buffer,
+    info.gpu_mesh_blas_addresses.size_bytes(),
+    "blas addresses"
+  );
+  if (is_tracing) {
+    data.blas_addresses.assign(info.gpu_mesh_blas_addresses.begin(), info.gpu_mesh_blas_addresses.end());
   }
 
   // an entry the pool has not actually built yet reads back as zero, which drops that instance out
   // of the TLAS rather than pointing the build at memory nothing has written. Since this runs before
-  // the frame records its builds, a freshly pooled structure publishes its address next frame
-  self.prepared_frame.skinned_instance_count = static_cast<u32>(info.skinned_mesh_instances.size());
-  self.skinned_blas_addresses.assign(ox::max(info.skinned_mesh_instances.size(), 1_sz), 0_u64);
-  for (usize i = 0; i < info.skinned_mesh_instances.size(); i++) {
-    self.skinned_blas_addresses[i] = self.skinned_blas_pool.address_of(
-      info.skinned_mesh_instances[i].mesh_instance_slot
-    );
+  // the frame stages its builds, a freshly pooled structure publishes its address next frame
+  data.skinned_instance_count = static_cast<u32>(info.skinned_mesh_instances.size());
+  if (is_tracing) {
+    data.skinned_blas_addresses.assign(ox::max(info.skinned_mesh_instances.size(), 1_sz), 0_u64);
+    for (usize i = 0; i < info.skinned_mesh_instances.size(); i++) {
+      data.skinned_blas_addresses[i] = self.skinned_blas_pool.address_of(
+        info.skinned_mesh_instances[i].mesh_instance_slot
+      );
+    }
   }
-  self.skinned_blas_addresses_buffer = render_context.resize_buffer(
-    std::move(self.skinned_blas_addresses_buffer),
-    vuk::MemoryUsage::eGPUonly,
-    ox::size_bytes(self.skinned_blas_addresses)
-  );
-  self.prepared_frame.skinned_blas_addresses_buffer = render_context.upload_staging(
-    std::span(self.skinned_blas_addresses),
-    *self.skinned_blas_addresses_buffer
+
+  ensure_buffer(
+    render_context,
+    self.skinned_blas_addresses_buffer,
+    ox::max(info.skinned_mesh_instances.size(), 1_sz) * sizeof(u64),
+    "skinned blas addresses"
   );
 
-  if (info.mesh_instances_dirty && !info.gpu_mesh_instances.empty()) {
-    self.mesh_instances_buffer = render_context.resize_buffer(
-      std::move(self.mesh_instances_buffer),
-      vuk::MemoryUsage::eGPUonly,
-      info.gpu_mesh_instances.size_bytes()
+  {
+    memory::ScopedStack stack;
+
+    const auto is_instances_reallocated = ensure_buffer(
+      render_context,
+      self.mesh_instances_buffer,
+      info.gpu_mesh_instances.size_bytes(),
+      "mesh instances"
     );
-    self.prepared_frame.mesh_instances_buffer = render_context.upload_staging(
-      info.gpu_mesh_instances,
-      *self.mesh_instances_buffer
+    const auto visibility_mask_size = (info.max_meshlet_instance_count + 31) / 32 * sizeof(u32);
+    const auto is_mask_reallocated = ensure_buffer(
+      render_context,
+      self.meshlet_instance_visibility_mask_buffer,
+      visibility_mask_size,
+      "meshlet instance visibility mask"
     );
 
-    auto meshlet_instance_visibility_mask_size_bytes = (info.max_meshlet_instance_count + 31) / 32 * sizeof(u32);
+    // the buffer is undefined after a reallocation, so a full upload also covers a fresh buffer
+    const auto is_full_upload = info.meshes_dirty || is_instances_reallocated || !self.is_mesh_instances_synced;
+    self.is_mesh_instances_synced = false;
+    if (is_full_upload) {
+      data.mesh_instances.assign(info.gpu_mesh_instances.begin(), info.gpu_mesh_instances.end());
+      if (!data.mesh_instances.empty()) {
+        data.mesh_instance_runs.push_back({.src = 0, .dst = 0, .count = static_cast<u32>(data.mesh_instances.size())});
+      }
+    } else if (info.skinned_mesh_instances_dirty || !info.changed_mesh_instance_indices.empty()) {
+      const auto skinned_count = info.skinned_mesh_instances_dirty ? info.skinned_mesh_instances.size() : 0_sz;
+      auto indices = stack.alloc<u32>(skinned_count + info.changed_mesh_instance_indices.size());
+      auto index_count = 0_sz;
+      for (const auto& skinned : info.skinned_mesh_instances.first(skinned_count)) {
+        if (skinned.gpu_instance_index < info.gpu_mesh_instances.size()) {
+          indices[index_count++] = skinned.gpu_instance_index;
+        }
+      }
 
-    self.meshlet_instance_visibility_mask_buffer = render_context.resize_buffer(
-      std::move(self.meshlet_instance_visibility_mask_buffer),
-      vuk::MemoryUsage::eGPUonly,
-      meshlet_instance_visibility_mask_size_bytes
-    );
-    auto meshlet_instance_visibility_mask_buffer = vuk::acquire_buf(
-      "meshlet instances visibility mask",
-      *self.meshlet_instance_visibility_mask_buffer,
-      vuk::eNone
-    );
-    self.prepared_frame.meshlet_instance_visibility_mask_buffer = zero_fill_pass(
-      std::move(meshlet_instance_visibility_mask_buffer)
-    );
-  } else if (self.mesh_instances_buffer) {
-    self.prepared_frame.mesh_instances_buffer = vuk::acquire_buf(
-      "mesh instances",
-      *self.mesh_instances_buffer,
-      vuk::Access::eMemoryRead
-    );
-    self.prepared_frame.meshlet_instance_visibility_mask_buffer = vuk::acquire_buf(
-      "meshlet instances visibility mask",
-      *self.meshlet_instance_visibility_mask_buffer,
-      vuk::eMemoryRead
-    );
+      // a later removal may have shrunk the array past an index changed before it
+      for (const auto index : info.changed_mesh_instance_indices) {
+        if (index < info.gpu_mesh_instances.size()) {
+          indices[index_count++] = index;
+        }
+      }
+
+      indices = indices.first(index_count);
+      std::sort(indices.begin(), indices.end());
+      indices = indices.first(static_cast<usize>(std::unique(indices.begin(), indices.end()) - indices.begin()));
+
+      data.mesh_instances.reserve(indices.size());
+      for (const auto index : indices) {
+        data.mesh_instances.push_back(info.gpu_mesh_instances[index]);
+      }
+
+      for (auto i = 0_sz; i < indices.size();) {
+        const auto start_index = indices[i];
+        auto run_length = 1_sz;
+        while (i + run_length < indices.size() && indices[i + run_length] == start_index + run_length) {
+          ++run_length;
+        }
+
+        data.mesh_instance_runs.push_back(
+          {.src = static_cast<u32>(i), .dst = start_index, .count = static_cast<u32>(run_length)}
+        );
+        i += run_length;
+      }
+    }
+
+    // appended instances take ranges past every one in use, whose bits the last reset cleared
+    if (is_full_upload || is_mask_reallocated) {
+      data.is_meshlet_visibility_reset = true;
+    }
   }
 
   if (self.scene.terrain != nullptr && self.scene.terrain->is_baked()) {
     const auto patch_count = self.scene.terrain->patch_count.x * self.scene.terrain->patch_count.y;
-    const auto mask_size_bytes = (patch_count + 31) / 32 * sizeof(u32);
-
-    const auto needs_reset = self.terrain_patch_visibility_patch_count != patch_count;
-    self.terrain_patch_visibility_patch_count = patch_count;
-
-    self.terrain_patch_visibility_mask_buffer = render_context.resize_buffer(
-      std::move(self.terrain_patch_visibility_mask_buffer),
-      vuk::MemoryUsage::eGPUonly,
-      mask_size_bytes
+    const auto is_reallocated = ensure_buffer(
+      render_context,
+      self.terrain_patch_visibility_mask_buffer,
+      (patch_count + 31) / 32 * sizeof(u32),
+      "terrain patch visibility mask"
     );
-    auto mask_buffer = vuk::acquire_buf(
-      "terrain patch visibility mask",
-      *self.terrain_patch_visibility_mask_buffer,
-      needs_reset ? vuk::eNone : vuk::eMemoryRead
-    );
-    self.prepared_frame.terrain_patch_visibility_mask_buffer = needs_reset ? zero_fill_pass(std::move(mask_buffer))
-                                                                           : std::move(mask_buffer);
-  }
-
-  self.prepared_frame.mesh_instance_count = info.mesh_instance_count;
-  self.prepared_frame.max_meshlet_instance_count = info.max_meshlet_instance_count;
-  self.prepared_frame.use_mesh_shaders = render_context.use_mesh_shaders();
-
-  if (!info.dirty_mesh_instance_indices.empty()) {
-    self.prepared_frame.dirty_mesh_instance_count = static_cast<u32>(info.dirty_mesh_instance_indices.size());
-    auto dirty_mesh_instances_buffer = render_context.alloc_transient_buffer(
-      vuk::MemoryUsage::eCPUtoGPU,
-      info.dirty_mesh_instance_indices.size_bytes()
-    );
-    std::memcpy(
-      dirty_mesh_instances_buffer->mapped_ptr,
-      info.dirty_mesh_instance_indices.data(),
-      info.dirty_mesh_instance_indices.size_bytes()
-    );
-    self.prepared_frame.dirty_mesh_instances_buffer = std::move(dirty_mesh_instances_buffer);
-  }
-  if (!info.removed_mesh_bounds.empty()) {
-    self.prepared_frame.removed_mesh_bounds_count = static_cast<u32>(info.removed_mesh_bounds.size());
-    auto removed_mesh_bounds_buffer = render_context.alloc_transient_buffer(
-      vuk::MemoryUsage::eCPUtoGPU,
-      info.removed_mesh_bounds.size_bytes()
-    );
-    std::memcpy(
-      removed_mesh_bounds_buffer->mapped_ptr,
-      info.removed_mesh_bounds.data(),
-      info.removed_mesh_bounds.size_bytes()
-    );
-    self.prepared_frame.removed_mesh_bounds_buffer = std::move(removed_mesh_bounds_buffer);
-  }
-  if (info.max_meshlet_instance_count > 0) {
-    self.prepared_frame.meshlet_instances_buffer = render_context.alloc_transient_buffer(
-      vuk::MemoryUsage::eGPUonly,
-      self.prepared_frame.max_meshlet_instance_count * sizeof(GPU::MeshletInstance)
-    );
-    if (!self.prepared_frame.use_mesh_shaders) {
-      self.prepared_frame.visible_meshlet_instances_indices_buffer = render_context.alloc_transient_buffer(
-        vuk::MemoryUsage::eGPUonly,
-        self.prepared_frame.max_meshlet_instance_count * sizeof(u32)
-      );
-      self.prepared_frame.reordered_indices_buffer = render_context.alloc_transient_buffer(
-        vuk::MemoryUsage::eGPUonly,
-        self.prepared_frame.max_meshlet_instance_count * GPU::Mesh::MAX_MESHLET_PRIMITIVES * 3 * sizeof(u32)
-      );
+    if (is_reallocated || self.terrain_patch_visibility_patch_count != patch_count) {
+      data.is_terrain_visibility_reset = true;
     }
+
+    self.terrain_patch_visibility_patch_count = patch_count;
+    data.terrain_visible_patches_size = static_cast<u64>(patch_count) * sizeof(u32);
   }
 
-  auto debug_renderer_enabled = (bool)cvar.cvar_enable_debug_renderer.get();
+  data.mesh_instance_count = info.mesh_instance_count;
+  data.max_meshlet_instance_count = info.max_meshlet_instance_count;
+  data.use_mesh_shaders = render_context.use_mesh_shaders();
+  data.meshlet_instances_size = static_cast<u64>(data.max_meshlet_instance_count) * sizeof(GPU::MeshletInstance);
+  if (!data.use_mesh_shaders) {
+    data.visible_meshlet_instances_size = static_cast<u64>(data.max_meshlet_instance_count) * sizeof(u32);
+    data.reordered_indices_size = static_cast<u64>(data.max_meshlet_instance_count) *
+                                  GPU::Mesh::MAX_MESHLET_PRIMITIVES * 3 * sizeof(u32);
+  }
+
+  data.dirty_mesh_instances.assign(info.dirty_mesh_instance_indices.begin(), info.dirty_mesh_instance_indices.end());
+  data.removed_mesh_bounds.assign(info.removed_mesh_bounds.begin(), info.removed_mesh_bounds.end());
 
   auto& debug_renderer = self.scene.debug_renderer;
-  if (!debug_renderer_enabled) {
+  if (!cvar.cvar_enable_debug_renderer.as_bool()) {
     debug_renderer.discard();
   } else {
     self.debug_vertices.clear();
-    self.prepared_frame.debug_draw_ranges = debug_renderer.flush(
+    data.debug_draw_ranges = debug_renderer.flush(
       {.position = cam.position, .right = cam.right, .up = cam.up},
       self.debug_vertices
     );
-
-    if (!self.debug_vertices.empty()) {
-      self.prepared_frame.debug_renderer_vertices_buffer = render_context.scratch_buffer_span(
-        std::span(self.debug_vertices)
-      );
-    }
   }
 
   self.update_vbgtao_info(cvar);
@@ -2772,15 +4217,33 @@ auto RendererInstance::update(this RendererInstance& self, RendererInstanceUpdat
     self.prepare_particles(particle_delta_time, cvar.cvar_particle_sort.as_bool());
   }
 
-  if (!self.exposure_buffer) {
-    self.exposure_buffer = render_context.allocate_buffer_super(
-      vuk::MemoryUsage::eGPUonly,
-      sizeof(GPU::HistogramLuminance)
+  if (ensure_buffer(render_context, self.exposure_buffer, sizeof(GPU::HistogramLuminance), "exposure")) {
+    data.is_exposure_reset = true;
+  }
+
+  // stand-in for buffers a frame binds while nothing backs them, like the skinned arena of a scene
+  // without skinned meshes
+  ensure_buffer(render_context, self.placeholder_buffer, 16, "placeholder");
+
+  // the structures are recorded from here so the frame only has to hand them to its program
+  if (
+    render_context.use_ray_tracing() && self.tlas_has_consumer(cvar) && data.mesh_instance_count > 0 &&
+    self.scene_tlas.reserve(render_context, data.mesh_instance_count)
+  ) {
+    data.skinned_blas_builds = std::make_shared<const std::vector<vir::AccelerationStructureBuild>>(
+      stage_skinned_blas_builds(
+        render_context,
+        self.skinned_blas_pool,
+        SkinnedBLASBudget{
+          .rebuild_primitive_budget = static_cast<u32>(ox::max(0, cvar.cvar_rt_skinned_rebuild_budget.get())),
+          .max_refits_before_rebuild = static_cast<u32>(ox::max(0, cvar.cvar_rt_skinned_max_refits.get())),
+        }
+      )
     );
-    self.prepared_frame.exposure_buffer = vuk::acquire_buf("exposure buffer", *self.exposure_buffer, vuk::eMemoryRead);
-    vuk::fill(self.prepared_frame.exposure_buffer, 1.0f);
-  } else {
-    self.prepared_frame.exposure_buffer = vuk::acquire_buf("exposure buffer", *self.exposure_buffer, vuk::eMemoryRead);
+    data.tlas_builds = std::make_shared<const std::vector<vir::AccelerationStructureBuild>>(
+      1,
+      self.scene_tlas.build(render_context, data.mesh_instance_count)
+    );
   }
 }
 } // namespace ox

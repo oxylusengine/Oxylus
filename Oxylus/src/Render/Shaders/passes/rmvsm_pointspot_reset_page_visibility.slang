@@ -53,6 +53,7 @@ func cs_main(
         if (light_moved) {
             page.reset();
         } else {
+            page.advance_age(page.is_visible());
             page.set_visible(false);
             page.set_dirty(false);
             page.set_invalidated(false);

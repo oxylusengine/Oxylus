@@ -5,13 +5,15 @@
 #include "Core/JobManager.hpp"
 #include "Core/ModuleRegistry.hpp"
 #include "Core/VFS.hpp"
-#include "Render/RenderContext.hpp"
+#include "Render/Fwd.hpp"
 #include "Render/Window.hpp"
 #include "Utils/Timestep.hpp"
 
 namespace ox {
 class ImGuiLayer;
 class RenderContext;
+class Scene;
+struct GameFrame;
 
 struct WindowResizeEvent {
   u32 width = 0;
@@ -30,6 +32,8 @@ public:
 
   auto init(this App& self) -> void;
   auto step(this App& self) -> void;
+  auto render_scene(this App& self, Scene& scene, std::function<auto()->void> draw_ui = {})
+    -> std::expected<vir::SubmitTicket, VkResult>;
   auto run(this App& self) -> void;
   auto stop(this App& self) -> void;
   auto should_stop(this App& self) -> void;
@@ -38,6 +42,11 @@ public:
   auto with_window(this App& self, WindowInfo window_info) -> App&;
   auto with_working_directory(this App& self, const std::filesystem::path& dir) -> App&;
   auto with_assets_directory(this App& self, const std::filesystem::path& dir) -> App&;
+  // for headless tools and tests that bring their own device, `init` makes one for a window
+  auto with_render_context(this App& self, std::unique_ptr<RenderContext> context) -> App&;
+  // the game's C# scripts published with NativeAOT, relative to the executable and without the platform's library
+  // extension. DotNetScripting loads them at init
+  auto with_scripts(this App& self, const std::filesystem::path& path) -> App&;
 
   // Sets the number of worker threads for the JobManager, overriding the default hardware-based auto-detection.
   auto with_workers(this App& self, const u32 count) -> App&;
@@ -84,11 +93,14 @@ public:
   }
 
   auto get_command_line_args(this const App& self) -> const AppCommandLineArgs&;
+  auto get_scripts_path(this const App& self) -> const std::filesystem::path&;
 
   static auto get_window() -> const Window&;
+  static auto has_window() -> bool { return instance_ && instance_->window.has_value(); }
   static auto get_rendercontext() -> RenderContext&;
   static auto get_ui_scale() -> f32;
   static auto get_timestep() -> const Timestep&;
+  static auto set_max_step_millis(f64 millis) -> void;
   static auto get_vfs() -> VFS&;
   static auto get_job_manager() -> JobManager&;
   static auto get_event_system() -> EventSystem&;
@@ -103,10 +115,12 @@ private:
   std::string name = "Oxylus App";
   std::filesystem::path assets_path = "Assets";
   std::filesystem::path working_directory = {};
+  std::filesystem::path scripts_path = {};
   AppCommandLineArgs command_line_args = {};
   option<WindowInfo> window_info = nullopt;
 
-  std::unique_ptr<RenderContext> render_context = nullptr;
+  std::unique_ptr<RenderContext> render_context;
+  std::unique_ptr<GameFrame> game_frame;
   option<Window> window = nullopt;
 
   VFS vfs = {};
