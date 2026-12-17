@@ -50,6 +50,7 @@
 #include "Render/AccelerationStructure.hpp"
 #include "Render/Camera.hpp"
 #include "Render/DebugRenderer.hpp"
+#include "Scene/ComponentRegistry.hpp"
 #include "Scene/EntitySerializer.hpp"
 #include "UI/RmlRenderer.hpp"
 #include "UI/RmlUI.hpp"
@@ -60,6 +61,27 @@
 
 namespace ox {
 static SceneScriptHost* scene_script_host = nullptr;
+
+struct GameComponentModule {
+  std::string name = {};
+  void (*bind)(ComponentRegistry& registry) = nullptr;
+};
+
+static auto game_component_modules = std::vector<GameComponentModule>{};
+
+static auto import_game_components(flecs::world& world, ComponentDB& component_db) -> void {
+  ZoneScoped;
+
+  for (const auto& [name, bind] : game_component_modules) {
+    const auto module = world.entity(name.c_str()).add(flecs::Module);
+    const auto previous_scope = world.set_scope(module);
+    auto registry = ComponentRegistry{world};
+    bind(registry);
+    world.set_scope(previous_scope);
+
+    component_db.import_module(module);
+  }
+}
 
 // how a saved MeshComponent's mesh_index counts a model's meshes. 2 counts each glTF primitive once however many nodes
 // use it, a scene without the field predates that and gets remapped through `Model::legacy_mesh_indices`
@@ -1000,6 +1022,7 @@ auto Scene::init(this Scene& self, const std::string& name) -> void {
   self.scene_name = name;
 
   self.component_db.import_module(self.world.import<CoreComponentsModule>());
+  import_game_components(self.world, self.component_db);
 
   if (App::has_mod<Renderer>()) {
     auto& renderer = App::mod<Renderer>();
@@ -2246,6 +2269,12 @@ auto Scene::add_script_type(this Scene& self, std::string_view type_name) -> std
 }
 
 auto Scene::set_script_host(SceneScriptHost* host) -> void { scene_script_host = host; }
+
+auto Scene::add_component_module(std::string name, void (*bind)(ComponentRegistry& registry)) -> void {
+  ZoneScoped;
+
+  game_component_modules.push_back({.name = std::move(name), .bind = bind});
+}
 
 auto Scene::add_script(this Scene& self, ScriptKey key, std::unique_ptr<SceneScript> script) -> SceneScript* {
   ZoneScoped;

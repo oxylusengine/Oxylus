@@ -396,38 +396,6 @@ static auto collect_layered_descendants(flecs::entity entity, ankerl::svector<fl
   });
 }
 
-// Components only carry a UUID, and nothing in the reflection says which kind of asset a field
-// points at, so an empty field is matched by the name the component gave it. A field that already
-// holds something uses the type of what it holds instead.
-static auto expected_asset_type(const std::string_view field_name) -> AssetType {
-  const auto has = [field_name](const std::string_view needle) {
-    return field_name.find(needle) != std::string_view::npos;
-  };
-
-  if (has("skeleton"))
-    return AssetType::Skeleton;
-  if (has("clip") || has("animation"))
-    return AssetType::Animation;
-  if (has("cinematic"))
-    return AssetType::Cinematic;
-  if (has("model"))
-    return AssetType::Model;
-  if (has("material"))
-    return AssetType::Material;
-  if (has("texture") || has("layer_") || has("lut"))
-    return AssetType::Texture;
-  if (has("audio") || has("sound"))
-    return AssetType::Audio;
-  if (has("particle"))
-    return AssetType::ParticleSystem;
-  if (has("terrain"))
-    return AssetType::Terrain;
-  if (has("scene") || has("prefab"))
-    return AssetType::Scene;
-
-  return AssetType::None;
-}
-
 // strip layout the importer and the grading bake share, the entry for (r, g, b) at pixel (b * N + r, g)
 static auto save_neutral_lut() -> void {
   ZoneScoped;
@@ -772,7 +740,7 @@ struct EntityInspector : IEntitySerializer {
   auto on_opaque_value(
     std::string_view name, flecs::entity_t field_type, void* field_ptr, flecs::entity_t opaque_type, const void* value
   ) -> void override {
-    if (flecs::entity(world, field_type).has<AssetRefTag>()) {
+    if (const auto* ref_tag = flecs::entity(world, field_type).try_get<AssetRefTag>()) {
       // every handle type is an AssetRef underneath
       auto* ref = static_cast<AssetRef*>(field_ptr);
       auto uuid = ref->uuid();
@@ -781,7 +749,7 @@ struct EntityInspector : IEntitySerializer {
 
       // the helpers count only what they pick. The ref gives back its own reference, because a ref
       // keeps its uuid without holding one when the load failed
-      auto is_changed = inspector_panel.draw_asset_field(name, uuid, ref, false);
+      auto is_changed = inspector_panel.draw_asset_field(name, uuid, ref_tag->type, ref, false);
       is_changed |= inspector_panel.draw_animation_clip_selector(uuid, is_changed);
       if (is_changed) {
         *ref = AssetRef();
@@ -805,7 +773,7 @@ struct EntityInspector : IEntitySerializer {
     // row, so they go between two property tables rather than inside one.
     UI::end_properties();
 
-    modified |= inspector_panel.draw_asset_field(name, *uuid);
+    modified |= inspector_panel.draw_asset_field(name, *uuid, AssetType::None);
     modified |= inspector_panel.draw_animation_clip_selector(*uuid);
     inspector_panel.draw_asset_contents(*uuid);
 
@@ -1323,6 +1291,7 @@ auto InspectorPanel::draw_asset_field(
   this InspectorPanel& self,
   const std::string_view label,
   UUID& uuid,
+  const AssetType expected_type,
   const void* field_id,
   const bool is_previous_counted
 ) -> bool {
@@ -1338,7 +1307,7 @@ auto InspectorPanel::draw_asset_field(
     type = asset->type;
     registry_path = asset->path;
   }
-  const auto picker_type = type != AssetType::None ? type : expected_asset_type(label);
+  const auto picker_type = expected_type != AssetType::None ? expected_type : type;
   // The same resolution the browser rows get, so a field and the picker it opens call an asset by
   // the same name instead of the field showing the cache pack.
   const auto path = asset_display_path(uuid, registry_path);
@@ -1350,6 +1319,31 @@ auto InspectorPanel::draw_asset_field(
   const auto browse_tooltip = pickable ? "Click to browse, or drop an asset file here"
                                        : "Models are added to the scene from the content browser, not assigned here";
 
+  // a drop brings in any file, and an untyped field's picker lists every asset
+  const auto accepts = [&asset_man, label, expected_type](const UUID& candidate) {
+    auto candidate_type = AssetType::None;
+    if (auto asset = asset_man.get_asset(candidate)) {
+      candidate_type = asset->type;
+    }
+
+    if (candidate_type == AssetType::Model) {
+      OX_LOG_WARN("{} can't hold a model, add models to the scene from the content browser", label);
+      return false;
+    }
+
+    if (expected_type != AssetType::None && candidate_type != expected_type) {
+      OX_LOG_WARN(
+        "{} takes a {} asset, not a {}",
+        label,
+        AssetManager::to_asset_type_sv(expected_type),
+        AssetManager::to_asset_type_sv(candidate_type)
+      );
+      return false;
+    }
+
+    return true;
+  };
+
   auto changed = false;
   // whatever this call picks is counted, so a second change in the same call gives that one back
   auto is_counted = is_previous_counted;
@@ -1360,7 +1354,7 @@ auto InspectorPanel::draw_asset_field(
 
   // Any file dropped here is imported first, so dragging straight from the content browser works
   // even for a file the registry has never seen.
-  const auto accept_drop = [&asset_man, &uuid, &changed, &is_counted, pickable] {
+  const auto accept_drop = [&asset_man, &uuid, &changed, &is_counted, &accepts, pickable] {
     if (!pickable || !ImGui::BeginDragDropTarget()) {
       return;
     }
@@ -1368,7 +1362,8 @@ auto InspectorPanel::draw_asset_field(
     if (const ImGuiPayload* imgui_payload = ImGui::AcceptDragDropPayload(PayloadData::DRAG_DROP_SOURCE)) {
       const auto* payload = PayloadData::from_payload(imgui_payload);
       if (
-        const auto imported = import_asset(asset_man, payload->get_path()); imported && asset_man.load_asset(imported)
+        const auto imported = import_asset(asset_man, payload->get_path());
+        imported && accepts(imported) && asset_man.load_asset(imported)
       ) {
         // Must not hold a registry read guard while unloading: unload_asset() takes the registry
         // write lock. unload_asset() no-ops on missing/unloaded assets.
@@ -1437,7 +1432,7 @@ auto InspectorPanel::draw_asset_field(
     const auto picked = self.asset_browser
                           .render_picker(stack.format_char("Pick {}###AssetPicker", label), &open, picker_type, uuid);
 
-    if (picked && picked->uuid != uuid && asset_man.load_asset(picked->uuid)) {
+    if (picked && picked->uuid != uuid && accepts(picked->uuid) && asset_man.load_asset(picked->uuid)) {
       if (uuid && is_counted) {
         asset_man.unload_asset(uuid);
       }

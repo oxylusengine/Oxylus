@@ -1,0 +1,17 @@
+Errors.hpp:3: error: expected networked or name = "...", found 'replicated'
+Errors.hpp:7: error: expected a struct after OX_COMPONENT, found 'class'
+Errors.hpp:10: error: components can't have base classes
+Errors.hpp:12: error: D has no field to serialize
+Errors.hpp:16: error: declare one field per line
+Errors.hpp:19: error: array fields aren't serialized, wrap the array in a struct or mark it OX_TRANSIENT
+Errors.hpp:22: error: bit-fields aren't serialized, use a plain field or mark it OX_TRANSIENT
+Errors.hpp:25: error: function pointers aren't serialized, mark it OX_TRANSIENT
+Errors.hpp:28: error: components are aggregates, they can't have constructors or destructors
+Errors.hpp:31: error: OX_TRANSIENT only applies to fields
+Errors.hpp:34: error: OX_ENUM only applies to enums
+Errors.hpp:37: error: OX_ENUM takes the enum's name, like OX_ENUM("LightType")
+Errors.hpp:40: error: declare a nested type and the field that uses it separately
+Errors.hpp:43: error: expected ';', found '}'
+Errors.hpp:47: error: preprocessor lines aren't supported between the fields of a component
+Errors.hpp:53: error: OX_TRANSIENT goes in front of the whole declaration
+Errors.hpp:56: error: OX_COMPONENT only works on a struct at namespace scope

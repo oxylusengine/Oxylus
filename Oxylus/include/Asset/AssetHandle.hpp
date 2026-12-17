@@ -7,9 +7,13 @@
 
 namespace ox {
 struct Asset;
+enum class AssetType : u32;
 
-// marks the flecs type of every `AssetHandle<T>`, so reflection can treat them all as an `AssetRef`
-struct AssetRefTag {};
+// on the flecs type of every `AssetHandle<T>`, so reflection can treat them all as an `AssetRef` and tell which
+// type of asset a field takes while it is still empty
+struct AssetRefTag {
+  AssetType type = {};
+};
 
 // one reference on an asset, given back when the ref goes away. It holds a count only while it
 // points at a record, which happens when the asset was loaded or staged at the time the ref was made. It

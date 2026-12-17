@@ -6,6 +6,7 @@
 #include "Asset/AssetHandle.hpp"
 #include "Audio/AudioEngine.hpp"
 #include "Core/UUID.hpp"
+#include "Scene/ComponentReflection.hpp"
 #include "Scene/SceneGPU.hpp"
 #include "Utils/OxMath.hpp"
 
@@ -20,6 +21,7 @@ struct ParticleSystem;
 struct Cinematic;
 struct TerrainEdits;
 
+OX_COMPONENT(networked)
 struct TransformComponent {
   glm::vec3 position = {};
   glm::quat rotation = glm::quat::wxyz(1.0, 0.0, 0.0, 0.0);
@@ -31,27 +33,31 @@ struct TransformComponent {
 };
 
 // a bitmask, bit 0 is the default layer
+OX_COMPONENT()
 struct LayerComponent {
   u16 layer = 1;
 };
 
 // Rendering
+OX_COMPONENT()
 struct MeshComponent {
   AssetHandle<Model> model_uuid = {};
   u32 mesh_index = {};
   AssetHandle<Material> material_uuid = {};
   bool cast_shadows = true;
 
-  AABB baked_aabb = {};
-  AABB world_aabb = {};
+  OX_TRANSIENT AABB baked_aabb = {};
+  OX_TRANSIENT AABB world_aabb = {};
 };
 
 // the pose comes from the nearest ancestor carrying an AnimatorComponent
+OX_COMPONENT()
 struct SkinnedMeshComponent {
   AssetHandle<Skeleton> skeleton_uuid = {};
 };
 
 // assigning a different `clip_uuid` crossfades from whatever is playing
+OX_COMPONENT()
 struct AnimatorComponent {
   AssetHandle<AnimationClip> clip_uuid = {};
   f32 speed = 1.0f;
@@ -61,6 +67,7 @@ struct AnimatorComponent {
 };
 
 // drives a Cinematic asset's camera and property tracks against this scene
+OX_COMPONENT()
 struct CinematicPlayerComponent {
   AssetHandle<Cinematic> cinematic_uuid = {};
   f32 speed = 1.0f;
@@ -71,15 +78,17 @@ struct CinematicPlayerComponent {
   bool restore_on_stop = true;
 };
 
+OX_COMPONENT(networked)
 struct SpriteComponent {
   u32 layer = 0;
   bool sort_y = true;
   bool flip_x = false;
   AssetHandle<Material> material = {};
 
-  AABB rect = {};
+  OX_TRANSIENT AABB rect = {};
 };
 
+OX_COMPONENT()
 struct SpriteAnimationComponent {
   u32 num_frames = 0;
   bool loop = true;
@@ -88,11 +97,11 @@ struct SpriteAnimationComponent {
   u32 columns = 1;
   glm::vec2 frame_size = {};
 
-  float current_time = 0.f;
+  OX_TRANSIENT float current_time = 0.f;
   // the current frame's rect in the albedo texture, as a share of its uv. Written by
   // sprite_animation_update and never saved, so the shared material stays untouched
-  glm::vec2 frame_uv_size = {1.0f, 1.0f};
-  glm::vec2 frame_uv_offset = {0.0f, 0.0f};
+  OX_TRANSIENT glm::vec2 frame_uv_size = {1.0f, 1.0f};
+  OX_TRANSIENT glm::vec2 frame_uv_offset = {0.0f, 0.0f};
 
   void reset() { current_time = 0.f; }
 
@@ -123,6 +132,7 @@ struct SpriteAnimationComponent {
   }
 };
 
+OX_COMPONENT()
 struct CameraComponent {
   enum Projection {
     Perspective = 0,
@@ -146,13 +156,13 @@ struct CameraComponent {
     glm::mat4 projection_matrix = {};
   };
 
-  Matrices matrices = {};
-  Matrices matrices_prev = {};
+  OX_TRANSIENT Matrices matrices = {};
+  OX_TRANSIENT Matrices matrices_prev = {};
 
-  glm::vec3 position = {};
-  glm::vec3 forward = {};
-  glm::vec3 up = {};
-  glm::vec3 right = {};
+  OX_TRANSIENT glm::vec3 position = {};
+  OX_TRANSIENT glm::vec3 forward = {};
+  OX_TRANSIENT glm::vec3 up = {};
+  OX_TRANSIENT glm::vec3 right = {};
 
   glm::mat4 get_projection_matrix() const { return matrices.projection_matrix; }
   glm::mat4 get_inv_projection_matrix() const { return glm::inverse(matrices.projection_matrix); }
@@ -171,6 +181,7 @@ struct CameraComponent {
   }
 };
 
+OX_COMPONENT()
 struct ParticleSystemComponent {
   AssetHandle<ParticleSystem> particle_system = {};
   bool play_on_awake = true;
@@ -197,8 +208,9 @@ struct ParticleSystemComponent {
   }
 };
 
+OX_COMPONENT()
 struct LightComponent {
-  enum LightType : u32 { Directional = 0, Spot, Point };
+  OX_ENUM("LightType") enum LightType : u32 { Directional = 0, Spot, Point };
 
   LightType type = LightType::Point;
   glm::vec3 color = {0.02f, 0.02f, 0.02f};
@@ -215,10 +227,12 @@ struct LightComponent {
 };
 
 // enables screen-space contact shadows for the light on this entity
+OX_COMPONENT(name = "ContactShadows")
 struct ContactShadowsComponent {
   f32 strength = 1.0f;
 };
 
+OX_COMPONENT()
 struct ProbeVolumeComponent {
   glm::uvec3 probe_counts = {32, 32, 32};
   glm::vec3 probe_range = {64.0f, 64.0f, 64.0f};
@@ -228,6 +242,7 @@ struct ProbeVolumeComponent {
 };
 
 // projects `material` along the entity's -Z through a unit box scaled by its transform
+OX_COMPONENT()
 struct DecalComponent {
   AssetHandle<Material> material = {};
   f32 opacity = 1.0f;
@@ -247,6 +262,7 @@ struct DecalComponent {
 };
 
 // the first enabled one in the scene applies, its densest point is the entity's world height
+OX_COMPONENT()
 struct HeightFogComponent {
   // extinction per meter at the base height
   f32 density = 0.02f;
@@ -273,6 +289,7 @@ struct HeightFogComponent {
 };
 
 // more fog inside the entity's unit box scaled by its transform, drawn only by volumetric HeightFogComponent fog
+OX_COMPONENT()
 struct FogVolumeComponent {
   // extinction per meter
   f32 density = 0.1f;
@@ -289,12 +306,14 @@ struct FogVolumeComponent {
   glm::vec3 wind = {0.5f, 0.0f, 0.2f};
 };
 
+OX_COMPONENT()
 struct SkyComponent {
   glm::vec4 solid_color = glm::vec4{0.f, 0.f, 0.f, 1.0f};
   glm::vec3 ambient_color = glm::vec3{0.03f};
   AssetHandle<Texture> texture = {};
 };
 
+OX_COMPONENT()
 struct TerrainComponent {
   glm::vec2 world_size = {1024.0f, 1024.0f};
   glm::vec2 height_range = {0.0f, 400.0f};
@@ -351,6 +370,7 @@ struct DensityProfileLayer {
   f32 constant_term = 0.0f;
 };
 
+OX_COMPONENT()
 struct AtmosphereComponent {
   glm::vec3 rayleigh_scattering = {6.604931f, 12.344918f, 39.412623f};
   glm::vec3 mie_scattering = {3.996f, 3.996f, 3.996f};
@@ -368,6 +388,7 @@ struct AtmosphereComponent {
   DensityProfileLayer ozone_layer_1 = {52.2f, 20.6245170027f, -0.06666666666f, 0.0f, 0.0f};
 };
 
+OX_COMPONENT()
 struct AutoExposureComponent {
   f32 min_exposure = -11.5f;
   f32 max_exposure = 18.f;
@@ -375,19 +396,23 @@ struct AutoExposureComponent {
   f32 ev100_bias = 1.f;
 };
 
+OX_COMPONENT()
 struct VignetteComponent {
   f32 amount = 0.5f;
 };
 
+OX_COMPONENT()
 struct ChromaticAberrationComponent {
   f32 amount = 0.5f;
 };
 
+OX_COMPONENT()
 struct FilmGrainComponent {
   f32 amount = 0.6f;
   f32 scale = 0.7f;
 };
 
+OX_COMPONENT()
 struct LetterboxComponent {
   // fraction of screen height covered by each bar, and the scale applied to the aspect-derived size
   f32 amount = 1.0f;
@@ -396,11 +421,13 @@ struct LetterboxComponent {
   glm::vec3 color = {0.0f, 0.0f, 0.0f};
 };
 
+OX_COMPONENT()
 struct ScreenFadeComponent {
   glm::vec3 color = {0.0f, 0.0f, 0.0f};
   f32 amount = 0.0f;
 };
 
+OX_COMPONENT()
 struct TonemappingComponent {
   GPU::TonemapType tonemap_type = GPU::TonemapType::AgX;
   f32 max_brightness = 1.0f;
@@ -412,6 +439,7 @@ struct TonemappingComponent {
   f32 hue_preservation = 0.0f;
 };
 
+OX_COMPONENT()
 struct ColorGradingComponent {
   f32 temperature = 6500.0f;
   f32 tint = 0.0f;
@@ -425,8 +453,9 @@ struct ColorGradingComponent {
 };
 
 // Physics
+OX_COMPONENT()
 struct RigidBodyComponent {
-  enum BodyType { Static = 0, Kinematic, Dynamic };
+  OX_ENUM("RigidBodyType") enum BodyType { Static = 0, Kinematic, Dynamic };
   enum AllowedDOFs : u32 {
     None = 0b000000, ///< No degrees of freedom are allowed. Note that this is not valid and will crash. Use a static
                      ///< body instead.
@@ -455,15 +484,16 @@ struct RigidBodyComponent {
   bool is_sensor = false;
 
   // Stored as JPH::Body
-  void* runtime_body = nullptr;
+  OX_TRANSIENT void* runtime_body = nullptr;
 
   // For interpolation/extrapolation
-  glm::vec3 previous_translation = glm::vec3(0.0f);
-  glm::quat previous_rotation = glm::quat::wxyz(1.0f, 0.0f, 0.0f, 0.0f);
-  glm::vec3 translation = glm::vec3(0.0f);
-  glm::quat rotation = glm::quat::wxyz(1.0f, 0.0f, 0.0f, 0.0f);
+  OX_TRANSIENT glm::vec3 previous_translation = glm::vec3(0.0f);
+  OX_TRANSIENT glm::quat previous_rotation = glm::quat::wxyz(1.0f, 0.0f, 0.0f, 0.0f);
+  OX_TRANSIENT glm::vec3 translation = glm::vec3(0.0f);
+  OX_TRANSIENT glm::quat rotation = glm::quat::wxyz(1.0f, 0.0f, 0.0f, 0.0f);
 };
 
+OX_COMPONENT()
 struct BoxColliderComponent {
   glm::vec3 size = {0.5f, 0.5f, 0.5f};
   glm::vec3 offset = {0.f, 0.f, 0.f};
@@ -472,6 +502,7 @@ struct BoxColliderComponent {
   f32 restitution = 0.0f;
 };
 
+OX_COMPONENT()
 struct SphereColliderComponent {
   f32 radius = .5f;
   glm::vec3 offset = {0.f, 0.f, 0.f};
@@ -480,6 +511,7 @@ struct SphereColliderComponent {
   f32 restitution = 0.0f;
 };
 
+OX_COMPONENT()
 struct CapsuleColliderComponent {
   f32 height = 1.f;
   f32 radius = .5f;
@@ -489,6 +521,7 @@ struct CapsuleColliderComponent {
   f32 restitution = 0.0f;
 };
 
+OX_COMPONENT()
 struct TaperedCapsuleColliderComponent {
   f32 height = 1.f;
   f32 top_radius = .5f;
@@ -499,6 +532,7 @@ struct TaperedCapsuleColliderComponent {
   f32 restitution = 0.0f;
 };
 
+OX_COMPONENT()
 struct CylinderColliderComponent {
   f32 height = 1.f;
   f32 radius = .5f;
@@ -512,6 +546,7 @@ struct CylinderColliderComponent {
 // model's root), of the MeshComponents of its children. Jolt's triangle mesh shape has no
 // inertia, so it only works on a Static or Kinematic body: set `convex` for a Dynamic one and the
 // mesh is replaced by its convex hull.
+OX_COMPONENT()
 struct MeshColliderComponent {
   glm::vec3 offset = {0.f, 0.f, 0.f};
   f32 friction = 0.5f;
@@ -523,6 +558,7 @@ struct MeshColliderComponent {
 // Goes on the chassis entity, which must also carry a dynamic RigidBodyComponent and a collider.
 // Wheels are child entities carrying VehicleWheelComponent: their local transform gives the
 // suspension attachment point, and the constraint drives it back so a wheel mesh animates for free.
+OX_COMPONENT()
 struct VehicleComponent {
   enum DriveMode : u32 { FrontWheelDrive = 0, RearWheelDrive, AllWheelDrive };
   // How each wheel probes the ground. Ray is cheapest, cylinder is most accurate over rough terrain.
@@ -557,9 +593,10 @@ struct VehicleComponent {
   f32 input_hand_brake = 0.f;
 
   // Stored as JPH::VehicleConstraint. Owned by the physics system once added, not by this component.
-  void* runtime_constraint = nullptr;
+  OX_TRANSIENT void* runtime_constraint = nullptr;
 };
 
+OX_COMPONENT()
 struct VehicleWheelComponent {
   glm::vec3 attachment = {0.f, 0.f, 0.f};
 
@@ -581,9 +618,10 @@ struct VehicleWheelComponent {
   bool driven = true;
 
   // Index into the constraint's wheel array, assigned when the vehicle is created.
-  u32 runtime_wheel_index = 0;
+  OX_TRANSIENT u32 runtime_wheel_index = 0;
 };
 
+OX_COMPONENT()
 struct CharacterControllerComponent {
   // Size
   f32 character_height_standing = 1.35f;
@@ -614,16 +652,17 @@ struct CharacterControllerComponent {
   f32 gravity = 20.f;
   f32 collision_tolerance = 0.05f;
 
-  void* character = nullptr; // Stored as JPHCharacter
+  OX_TRANSIENT void* character = nullptr; // Stored as JPHCharacter
 
   // For interpolation/extrapolation
-  glm::vec3 previous_translation = glm::vec3(0.0f);
-  glm::quat previous_rotation = glm::quat::wxyz(1.0f, 0.0f, 0.0f, 0.0f);
-  glm::vec3 translation = glm::vec3(0.0f);
-  glm::quat rotation = glm::quat::wxyz(1.0f, 0.0f, 0.0f, 0.0f);
+  OX_TRANSIENT glm::vec3 previous_translation = glm::vec3(0.0f);
+  OX_TRANSIENT glm::quat previous_rotation = glm::quat::wxyz(1.0f, 0.0f, 0.0f, 0.0f);
+  OX_TRANSIENT glm::vec3 translation = glm::vec3(0.0f);
+  OX_TRANSIENT glm::quat rotation = glm::quat::wxyz(1.0f, 0.0f, 0.0f, 0.0f);
 };
 
 // Audio
+OX_COMPONENT()
 struct AudioSourceComponent {
   // read only from C#, `Audio.SetSound` is what swaps it
   AssetHandle<AudioSource> audio_source = {};
@@ -648,6 +687,7 @@ struct AudioSourceComponent {
   f32 doppler_factor = 1.0f;
 };
 
+OX_COMPONENT()
 struct AudioListenerComponent {
   bool active = true;
   u32 listener_index = 0;
@@ -657,6 +697,7 @@ struct AudioListenerComponent {
 };
 
 // a C# behaviour, `type_name` is the class's full name, like "Game.Spinner"
+OX_COMPONENT()
 struct ScriptComponent {
   std::string type_name = {};
 };

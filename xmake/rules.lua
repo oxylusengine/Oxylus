@@ -107,6 +107,39 @@ on_buildcmd_file(function(target, batchcmds, sourcefile, opt)
   batchcmds:set_depcache(target:dependfile(abs_output))
 end)
 
+-- Runs ecsgen over headers with OX_COMPONENT structs, the engine's own or a game's. `headers` pairs each one, relative
+-- to the target's script dir, with the function its generated `<Name>.gen.inl` defines in namespace ox, which binds
+-- those components to a `ComponentRegistry`: { { "include/Scene/Components.hpp", "bind_core_components" } }
+-- A game built against the oxylus package uses that package's `@oxylus/components` the same way
+rule("ox.components")
+on_load(function(target)
+  target:add("deps", "ecsgen")
+end)
+on_config(function(target)
+  target:add("includedirs", path.join(target:autogendir(), "components"))
+end)
+before_build(function(target)
+  import("core.project.depend")
+
+  local ecsgen = target:dep("ecsgen"):targetfile()
+  local outputs = {}
+  for _, entry in ipairs(target:extraconf("rules", "ox.components", "headers") or {}) do
+    local header = path.absolute(path.join(target:scriptdir(), entry[1]))
+    local output = path.join(target:autogendir(), "components", path.basename(header) .. ".gen.inl")
+    assert(not outputs[output], "ox.components: two headers named %s, their generated files would collide", entry[1])
+    outputs[output] = true
+
+    depend.on_changed(function()
+      os.vrunv(ecsgen, { header, entry[2], output })
+    end, {
+      dependfile = target:dependfile(output),
+      files = { header, ecsgen },
+      values = { entry[2] },
+      changed = target:is_rebuilt() or not os.isfile(output),
+    })
+  end
+end)
+
 -- Cooks a game's assets at build time into `<targetdir>/<output_dir>`: the compiled packs plus the manifest
 -- `AssetManager` registers them from, so a game ships without the editor ever running. `root_dir` is the asset
 -- directory the game's `install_resources` copies, and `output_dir` must land where the game mounts
