@@ -4,7 +4,6 @@
 #include <ankerl/unordered_dense.h>
 #include <atomic>
 #include <cmath>
-#include <cstdio>
 #include <fastgltf/core.hpp>
 #include <fastgltf/tools.hpp>
 #include <fastgltf/types.hpp>
@@ -729,20 +728,7 @@ static auto shrink_mesh_charge(Session& session, u64& charge, u64 bytes) -> void
 }
 
 // a mesh that is built and compressed and waits for its turn to be written
-// TEMP-PROBE
-static auto probe_hash(const CompressedMesh& chunks) -> u64 {
-  auto hash = 1469598103934665603_u64;
-  for (const auto* chunk : {&chunks.blob, &chunks.lod0_indices, &chunks.collision_positions}) {
-    for (const auto byte : chunk->stored) {
-      hash = (hash ^ byte) * 1099511628211_u64;
-    }
-  }
-
-  return hash;
-}
-
 struct MeshStreamSlot {
-  u64 probe = 0;
   CompressedMesh chunks = {};
   u32 mesh_index = 0;
   // what the mesh still holds of the budget, its chunks by the time it is ready
@@ -801,27 +787,12 @@ static auto drain_mesh_stream(MeshStream& stream) -> void {
 
     if (slot.has_chunks && !stream.has_failed.load(std::memory_order_relaxed)) {
       auto& mesh = stream.model.meshes[slot.mesh_index];
-      if (probe_hash(slot.chunks) != slot.probe) {
-        std::fprintf(stderr, "PROBE: chunks of mesh %u changed while they waited\n", slot.mesh_index);
-        std::fflush(stderr);
-      }
-      static auto probe_stream = 0_u64;
-      probe_stream = (probe_stream ^ slot.probe) * 1099511628211_u64 + 1;
-      if (stream.next == stream.slots.size()) {
-        std::fprintf(stderr, "PROBE: stream hash %016llx\n", static_cast<unsigned long long>(probe_stream));
-        std::fflush(stderr);
-      }
-
       if (auto appended = stream.writer.append_compressed_mesh(slot.chunks, mesh); !appended) {
         stream.session.push_error(fmt::format("Failed to write mesh '{}': {}", mesh.name, appended.error()));
         stream.has_failed.store(true, std::memory_order_relaxed);
       }
     }
 
-    if (slot.has_chunks && probe_hash(slot.chunks) != slot.probe) {
-      std::fprintf(stderr, "PROBE: chunks of mesh %u changed while they were written\n", slot.mesh_index);
-      std::fflush(stderr);
-    }
     // the mesh is written and its chunks are gone, which were the last of its share of the budget
     slot.chunks = {};
     shrink_mesh_charge(stream.session, slot.charge, 0);
@@ -874,7 +845,6 @@ static auto stream_pending_mesh(
   {
     auto lock = std::unique_lock(stream.mutex);
     auto& slot = stream.slots[slot_index];
-    slot.probe = probe_hash(chunks);
     slot.chunks = std::move(chunks);
     slot.charge = charge;
     slot.has_chunks = has_chunks;

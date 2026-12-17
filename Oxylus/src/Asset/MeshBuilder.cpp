@@ -4,8 +4,6 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
-#include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <glm/common.hpp>
 #include <glm/ext/vector_int3_sized.hpp>
@@ -363,57 +361,6 @@ auto estimate_mesh_build_memory(const MeshBuildShape& shape, u32 max_lod_count) 
   return std::max<u64>(weld, welded_stages_bytes(shape, lod_limit));
 }
 
-// TEMP-PROBE begin
-extern "C" {
-__declspec(dllimport) void* __stdcall VirtualAlloc(void*, unsigned long long, unsigned long, unsigned long);
-__declspec(dllimport) int __stdcall VirtualFree(void*, unsigned long long, unsigned long);
-__declspec(dllimport) int __stdcall VirtualProtect(void*, unsigned long long, unsigned long, unsigned long*);
-}
-static void* probe_alloc(size_t size) {
-  constexpr auto PAGE = 4096_sz;
-  const auto body = (size + PAGE - 1) / PAGE * PAGE;
-  // a 16 byte header page in front keeps the base, a no-access page sits right after the last byte
-  auto* base = static_cast<u8*>(VirtualAlloc(nullptr, PAGE + body + PAGE, 0x3000, 0x04));
-  if (base == nullptr) {
-    std::abort();
-  }
-  auto old = 0ul;
-  VirtualProtect(base + PAGE + body, PAGE, 0x01, &old);
-  auto* user = base + PAGE + body - size;
-  std::memcpy(base, &user, sizeof(user));
-  // the slack in front of the block, checked on free
-  std::memset(base + PAGE, 0xA5, body - size);
-  std::memcpy(base + 8, &size, sizeof(size));
-  return user;
-}
-static void probe_free(void* pointer) {
-  if (pointer == nullptr) {
-    return;
-  }
-  constexpr auto PAGE = 4096_sz;
-  auto* user = static_cast<u8*>(pointer);
-  auto* first = reinterpret_cast<u8*>(reinterpret_cast<usize>(user) / PAGE * PAGE);
-  // the base is the page before the first body page, walk back until the header names this block
-  auto* base = first - PAGE;
-  auto size = 0_sz;
-  std::memcpy(&size, base + 8, sizeof(size));
-  const auto body = (size + PAGE - 1) / PAGE * PAGE;
-  for (auto* slack = base + PAGE; slack < user; slack++) {
-    if (*slack != 0xA5) {
-      std::fprintf(stderr, "PROBE: underflow before a meshopt block of %zu bytes\n", size);
-      std::fflush(stderr);
-      std::abort();
-    }
-  }
-  (void)body;
-  VirtualFree(base, 0, 0x8000);
-}
-struct ProbeInstall {
-  ProbeInstall() { meshopt_setAllocator(probe_alloc, probe_free); }
-};
-static ProbeInstall probe_install;
-// TEMP-PROBE end
-
 // how many of `vertex_count` vertices a triangle list touches
 static auto count_used_vertices(std::span<const u32> indices, usize vertex_count) -> u64 {
   ZoneScoped;
@@ -725,15 +672,6 @@ static auto build_mesh_from(
     const auto is_sparse = lod_index >= FIRST_SPARSE_LOD;
     const auto simplify_options = static_cast<u32>(meshopt_SimplifyLockBorder) |
                                   (is_sparse ? meshopt_SimplifySparse | meshopt_SimplifyErrorAbsolute : 0_u32);
-
-    // TEMP-PROBE
-    for (const auto probe_index : lod_source) {
-      if (probe_index >= vertex_count) {
-        std::fprintf(stderr, "PROBE: index %u of %zu vertices at lod %u\n", probe_index, vertex_count, lod_index);
-        std::fflush(stderr);
-        std::abort();
-      }
-    }
 
     auto result_error = 0.0f;
     const auto result_index_count = meshopt_simplifyWithAttributes(
