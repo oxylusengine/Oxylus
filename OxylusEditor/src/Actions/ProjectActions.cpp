@@ -10,6 +10,7 @@
 #include "Editor.hpp"
 #include "Panels/ContentPanel.hpp"
 #include "Panels/LoadingPanel.hpp"
+#include "Panels/ProjectPanel.hpp"
 #include "Project/Project.hpp"
 
 namespace ox {
@@ -126,6 +127,8 @@ auto new_project(
   editor.reset_current_docking_layout();
   editor.editor_cvar.add_recent_project(active_project.get());
   editor.editor_panel_registry.get<ContentPanel>().init();
+  editor.editor_panel_registry.get<ProjectPanel>().close_launcher();
+  editor.rml_live_reload.open(project_dir / asset_dir);
 #ifdef OX_DOTNET
   if (auto created = CSharpScripts::create_project(*active_project); !created) {
     OX_LOG_ERROR("Couldn't create the project's C# scripts: {}", created.error());

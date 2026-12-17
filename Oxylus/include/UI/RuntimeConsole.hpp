@@ -3,13 +3,20 @@
 #include <ankerl/unordered_dense.h>
 #include <charconv>
 #include <functional>
-#include <imgui.h>
-#include <mutex>
+#include <optional>
+#include <shared_mutex>
+#include <string>
+#include <string_view>
+#include <vector>
 
-#include "Utils/CVars.hpp"
+#include "Core/Types.hpp"
 #include "Utils/Log.hpp"
 
+struct ImGuiInputTextCallbackData;
+
 namespace ox {
+class CVarSystem;
+
 class RuntimeConsole {
 public:
   struct ParsedCommandValue {
@@ -58,11 +65,15 @@ public:
   auto register_command(
     const std::string& command,
     const std::string& on_succes_log,
-    const std::function<void(const ParsedCommandValue& value)>& action
+    const std::function<void(const ParsedCommandValue& value)>& action,
+    const std::string& description = {}
   ) -> void;
   auto register_command(const std::string& command, const std::string& on_succes_log, i32* value) -> void;
   auto register_command(const std::string& command, const std::string& on_succes_log, std::string* value) -> void;
   auto register_command(const std::string& command, const std::string& on_succes_log, bool* value) -> void;
+
+  auto unregister_command(const std::string& command) -> void;
+  auto has_command(const std::string& command) const -> bool;
 
   auto add_log(const char* fmt, loguru::Verbosity verb) -> void;
   auto clear_log() -> void;
@@ -70,12 +81,12 @@ public:
   // writer of `text_buffer`, and `render` calls it.
   auto drain_pending(this RuntimeConsole& self) -> void;
 
-  auto set_scene_cvar_system(this RuntimeConsole& self, CVarSystem* system) -> void { self.scene_cvar_system = system; }
-
-  auto render(this RuntimeConsole& self) -> void;
+  auto toggle(this RuntimeConsole& self) -> void;
+  auto render(this RuntimeConsole& self, CVarSystem* scene_cvars = nullptr) -> void;
 
   // runs one command and returns the lines it logged, errors and warnings prefixed
-  auto execute(this RuntimeConsole& self, std::string_view command) -> std::vector<std::string>;
+  auto execute(this RuntimeConsole& self, std::string_view command, CVarSystem* scene_cvars = nullptr)
+    -> std::vector<std::string>;
 
 private:
   struct ConsoleText {
@@ -91,6 +102,7 @@ private:
     bool* bool_value = nullptr;
     std::function<void(const ParsedCommandValue& value)> action = nullptr;
     std::string on_succes_log = {};
+    std::string description = {};
   };
 
   CVarSystem* scene_cvar_system = nullptr;
@@ -109,9 +121,10 @@ private:
   static constexpr uint32_t MAX_TEXT_BUFFER_SIZE = 32;
   i32 history_position = -1;
   std::vector<ConsoleText> text_buffer = {};
-  std::mutex pending_mutex = {};
+  std::shared_mutex pending_mutex = {};
   std::vector<ConsoleText> pending = {};
   std::vector<std::string> input_log = {};
+  std::string input_buffer;
   bool request_scroll_to_bottom = true;
   bool request_keyboard_focus = true;
   bool auto_scroll = true;

@@ -12,6 +12,7 @@
 #include "Asset/AssetManager.hpp"
 #include "Asset/AssetMeta.hpp"
 #include "Asset/ParticleSystem.hpp"
+#include "Cinematic/Cinematic.hpp"
 #include "Core/App.hpp"
 #include "Core/VFS.hpp"
 #include "Editor.hpp"
@@ -86,7 +87,7 @@ static auto destination_taken(
          !std::filesystem::equivalent(source_path, destination_path, error);
 }
 
-static auto relocate_content_entry(
+static auto move_on_disk(
   Editor& editor,
   const std::filesystem::path& source_path,
   const std::filesystem::path& destination_path,
@@ -173,7 +174,7 @@ auto entry_name_error(const std::string_view name) -> std::string_view {
   return {};
 }
 
-auto move_content_entry(Editor& editor, const std::filesystem::path& from, const std::filesystem::path& to_dir)
+auto relocate_content_entry(Editor& editor, const std::filesystem::path& from, const std::filesystem::path& to)
   -> std::expected<std::filesystem::path, std::string> {
   ZoneScoped;
 
@@ -183,20 +184,15 @@ auto move_content_entry(Editor& editor, const std::filesystem::path& from, const
   }
 
   const auto normalized_from = from.lexically_normal();
-  const auto normalized_to_dir = to_dir.lexically_normal();
+  auto destination_path = to.lexically_normal();
 
   std::error_code error;
   if (
-    !is_in_directory(normalized_from, *assets_directory) || !is_in_directory(normalized_to_dir, *assets_directory) ||
-    !std::filesystem::exists(normalized_from, error) || error ||
-    !std::filesystem::is_directory(normalized_to_dir, error) || error
+    !is_in_directory(normalized_from, *assets_directory) || !is_in_directory(destination_path, *assets_directory) ||
+    !std::filesystem::exists(normalized_from, error) || error
   ) {
     return std::unexpected(
-      fmt::format(
-        "Couldn't move {} into {}: source or target is outside the asset directory or unavailable.",
-        from,
-        to_dir
-      )
+      fmt::format("Couldn't move {} to {}: source or target is outside the asset directory or unavailable.", from, to)
     );
   }
 
@@ -210,42 +206,61 @@ auto move_content_entry(Editor& editor, const std::filesystem::path& from, const
     return std::unexpected(fmt::format("Couldn't inspect {} before moving it: {}", source_path, error.message()));
   }
 
-  if (source_path.parent_path().lexically_normal() == normalized_to_dir) {
+  // whatever sits behind an `.oxasset` stays one, whether or not the new name keeps the extension
+  const bool is_requested_meta_file = normalized_from.extension() == ".oxasset";
+  if (is_requested_meta_file && source_path != normalized_from && destination_path.extension() == ".oxasset") {
+    destination_path.replace_extension();
+  } else if (is_requested_meta_file && source_path == normalized_from && destination_path.extension() != ".oxasset") {
+    destination_path += ".oxasset";
+  }
+
+  auto base_name = destination_path.filename().string();
+  if (is_requested_meta_file && source_path == normalized_from && base_name.ends_with(".oxasset")) {
+    base_name.resize(base_name.size() - std::string_view(".oxasset").size());
+  }
+
+  if (const auto name_error = entry_name_error(base_name); !name_error.empty()) {
+    return std::unexpected(std::string(name_error));
+  }
+
+  if (destination_path == source_path) {
     return source_path;
   }
 
+  if (!std::filesystem::is_directory(destination_path.parent_path(), error) || error) {
+    return std::unexpected(fmt::format("{} is not an existing folder.", destination_path.parent_path()));
+  }
+
   // moving a directory into itself (or any child) would create an invalid recursive move
-  if (is_directory && remap_path(normalized_to_dir, source_path, source_path)) {
+  if (is_directory && remap_path(destination_path, source_path, source_path)) {
     return std::unexpected(fmt::format("Can't move directory {} into itself.", source_path));
   }
 
-  const auto destination_path = normalized_to_dir / source_path.filename();
-  if (const auto moved = relocate_content_entry(editor, source_path, destination_path, is_directory); !moved) {
-    return std::unexpected(fmt::format("Couldn't move {} into {}: {}", source_path, normalized_to_dir, moved.error()));
+  if (const auto moved = move_on_disk(editor, source_path, destination_path, is_directory); !moved) {
+    return std::unexpected(moved.error());
   }
 
   return destination_path;
+}
+
+auto move_content_entry(Editor& editor, const std::filesystem::path& from, const std::filesystem::path& to_dir)
+  -> std::expected<std::filesystem::path, std::string> {
+  ZoneScoped;
+
+  std::error_code error;
+  if (!std::filesystem::is_directory(to_dir, error) || error) {
+    return std::unexpected(fmt::format("Couldn't move {} into {}: it is not a folder.", from, to_dir));
+  }
+
+  return relocate_content_entry(editor, from, to_dir / from.filename());
 }
 
 auto rename_content_entry(Editor& editor, const std::filesystem::path& path, const std::string_view new_name)
   -> std::expected<std::filesystem::path, std::string> {
   ZoneScoped;
 
-  const auto assets_directory = asset_directory_of(editor);
-  if (!assets_directory) {
-    return std::unexpected(assets_directory.error());
-  }
-
-  const auto normalized_requested_path = path.lexically_normal();
-  if (!is_in_directory(normalized_requested_path, *assets_directory)) {
-    return std::unexpected(fmt::format("{} is outside the asset directory.", path));
-  }
-
-  const bool is_requested_meta_file = normalized_requested_path.extension() == ".oxasset";
-
-  // whatever sits behind an `.oxasset` stays one, whether or not the typed name keeps the extension
   auto base_name = new_name;
-  if (is_requested_meta_file && base_name.ends_with(".oxasset")) {
+  if (path.extension() == ".oxasset" && base_name.ends_with(".oxasset")) {
     base_name.remove_suffix(std::string_view(".oxasset").size());
   }
 
@@ -253,31 +268,7 @@ auto rename_content_entry(Editor& editor, const std::filesystem::path& path, con
     return std::unexpected(std::string(name_error));
   }
 
-  std::error_code error;
-  const auto source_path = content_entry_source(normalized_requested_path, error);
-  if (error) {
-    return std::unexpected(fmt::format("Couldn't inspect {}: {}", path, error.message()));
-  }
-
-  const bool is_directory = std::filesystem::is_directory(source_path, error);
-  if (error) {
-    return std::unexpected(fmt::format("Couldn't inspect {}: {}", source_path, error.message()));
-  }
-
-  auto destination_path = source_path.parent_path() / base_name;
-  if (is_requested_meta_file && source_path == normalized_requested_path) {
-    destination_path += ".oxasset";
-  }
-
-  if (destination_path == source_path) {
-    return source_path;
-  }
-
-  if (const auto renamed = relocate_content_entry(editor, source_path, destination_path, is_directory); !renamed) {
-    return std::unexpected(renamed.error());
-  }
-
-  return destination_path;
+  return relocate_content_entry(editor, path, path.parent_path() / new_name);
 }
 
 auto delete_content_entry(Editor& editor, const std::filesystem::path& path, const bool is_forced)
@@ -501,11 +492,11 @@ auto create_asset_file(Editor& editor, const std::filesystem::path& dir, const A
   auto& asset_man = App::mod<AssetManager>();
   const auto type_name = AssetManager::to_asset_type_sv(type);
 
-  if (type == AssetType::ParticleSystem) {
-    // loading reads the file, and a new system has nothing on disk yet
-    if (!ParticleSystem::make_default().write(asset_path)) {
-      return std::unexpected(fmt::format("Couldn't create {} asset {}", type_name, asset_path.filename()));
-    }
+  // loading reads the file, and a new document has nothing on disk yet
+  const auto is_written = (type != AssetType::ParticleSystem || ParticleSystem::make_default().write(asset_path)) &&
+                          (type != AssetType::Cinematic || Cinematic::make_default().write(asset_path));
+  if (!is_written) {
+    return std::unexpected(fmt::format("Couldn't create {} asset {}", type_name, asset_path.filename()));
   }
 
   const auto uuid = asset_man.create_asset(type, asset_path);
@@ -513,7 +504,7 @@ auto create_asset_file(Editor& editor, const std::filesystem::path& dir, const A
   if (!export_asset(asset_man, uuid, asset_path)) {
     asset_man.unload_asset(uuid);
     asset_man.delete_asset(uuid);
-    if (type == AssetType::ParticleSystem) {
+    if (type != AssetType::Material) {
       std::filesystem::remove(asset_path, error);
     }
 

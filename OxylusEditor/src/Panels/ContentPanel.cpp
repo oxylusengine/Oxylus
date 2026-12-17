@@ -173,7 +173,8 @@ static const ankerl::unordered_dense::map<std::string, FileType> FILE_TYPES = {
   {".gif", FileType::Texture},
   {".ktx", FileType::Texture},  //
   {".ktx2", FileType::Texture},
-  {".tiff", FileType::Texture}, //
+  {".tiff", FileType::Texture},
+  {".dds", FileType::Texture},  //
 
   {".gltf", FileType::Model},
   {".glb", FileType::Model},    //
@@ -1092,6 +1093,7 @@ void ContentPanel::render_body(this ContentPanel& self, bool grid) {
 
           // Background button
           const bool clicked = UI::toggle_button("##ContentEntry", highlight, background_thumbnail_size, 0.1f);
+          editor.agent_cursor.mark_item(path);
           if (clicked) {
             editor_context.reset(EditorContext::Type::File, file_path_str);
           }
@@ -1247,6 +1249,7 @@ void ContentPanel::render_body(this ContentPanel& self, bool grid) {
             selectable_flags,
             ImVec2(0.0f, line_height + ImGui::GetStyle().FramePadding.y * 2.0f)
           );
+          editor.agent_cursor.mark_item(path);
           const bool hovered = ImGui::IsItemHovered();
           if (clicked)
             editor_context.reset(EditorContext::Type::File, file_path_str);

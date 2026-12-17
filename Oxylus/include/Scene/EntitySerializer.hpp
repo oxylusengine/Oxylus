@@ -1,12 +1,10 @@
 #pragma once
 
-#include <ankerl/svector.h>
 #include <flecs.h>
 #include <string_view>
 #include <variant>
 
 #include "Core/Types.hpp"
-#include "Core/UUID.hpp"
 #include "Utils/JsonWriter.hpp"
 
 namespace ox {
@@ -47,12 +45,4 @@ struct JsonEntitySerializer : IEntitySerializer {
     std::string_view name, flecs::entity_t field_type, void* field_ptr, flecs::entity_t opaque_type, const void* value
   ) -> void override;
 };
-
-struct UuidField {
-  usize offset = 0;
-  UUID uuid = {};
-};
-
-// nested structs included
-auto collect_uuid_fields(flecs::world& world, flecs::entity type, const void* value) -> ankerl::svector<UuidField, 4>;
 } // namespace ox

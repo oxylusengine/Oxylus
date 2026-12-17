@@ -1,74 +1,263 @@
 #include <algorithm>
-#include <array>
-#include <cmath>
 #include <fmt/format.h>
 #include <memory>
 #include <simdjson.h>
+#include <span>
 #include <string>
 #include <tracy/Tracy.hpp>
+#include <utility>
+#include <variant>
+#include <vector>
 
 #include "Actions/AssetActions.hpp"
 #include "Actions/FileActions.hpp"
+#include "Asset/AssetHandle.hpp"
 #include "Asset/AssetImporter.hpp"
 #include "Asset/AssetManager.hpp"
+#include "Asset/Material.hpp"
+#include "Asset/Model.hpp"
+#include "Asset/Texture.hpp"
 #include "Cinematic/Cinematic.hpp"
 #include "Core/App.hpp"
 #include "Core/VFS.hpp"
 #include "Editor.hpp"
 #include "Mcp/McpArgs.hpp"
 #include "Mcp/McpRefs.hpp"
-#include "Mcp/McpSchema.hpp"
 #include "Mcp/McpServer.hpp"
 #include "Mcp/McpTools.hpp"
+#include "Panels/ContentPanel.hpp"
 #include "Render/Utils/TextureFormat.hpp"
 #include "Utils/JsonWriter.hpp"
-#include "Utils/StringUtils.hpp"
 
 namespace ox {
-constexpr static i64 LIST_DEFAULT_LIMIT = 200;
-constexpr static i64 LIST_MAX_LIMIT = 5000;
-constexpr static i64 THUMBNAIL_DEFAULT_SIZE = 256;
-constexpr static i64 THUMBNAIL_MAX_SIZE = 1024;
 constexpr static u32 THUMBNAIL_TIMEOUT_MS = 30000;
 constexpr static u32 IMPORT_TIMEOUT_MS = 300000;
 constexpr static u32 LOAD_TIMEOUT_MS = 120000;
 
-enum class PatchKind : u8 { Number, Bool, Vec2, Vec3, Vec4, Enum, Texture };
-
-struct PatchField {
-  std::string_view name = {};
-  PatchKind kind = PatchKind::Number;
-  i64 enum_max = 0;
+// the types asset_create makes, valued as their `AssetType`
+enum class NewAssetType : u32 {
+  Material = std::to_underlying(AssetType::Material),
+  ParticleSystem = std::to_underlying(AssetType::ParticleSystem),
+  Cinematic = std::to_underlying(AssetType::Cinematic),
 };
 
-constexpr static std::array<PatchField, 17> MATERIAL_FIELDS = {{
-  {"albedo_color", PatchKind::Vec4, 0},
-  {"uv_size", PatchKind::Vec2, 0},
-  {"uv_offset", PatchKind::Vec2, 0},
-  {"emissive_color", PatchKind::Vec3, 0},
-  {"roughness_factor", PatchKind::Number, 0},
-  {"metallic_factor", PatchKind::Number, 0},
-  {"normal_scale", PatchKind::Number, 0},
-  {"occlusion_strength", PatchKind::Number, 0},
-  {"alpha_mode", PatchKind::Enum, 2},
-  {"alpha_cutoff", PatchKind::Number, 0},
-  {"sampling_mode", PatchKind::Enum, 4},
-  {"flip_normal_y", PatchKind::Bool, 0},
-  {"albedo_texture", PatchKind::Texture, 0},
-  {"normal_texture", PatchKind::Texture, 0},
-  {"emissive_texture", PatchKind::Texture, 0},
-  {"metallic_roughness_texture", PatchKind::Texture, 0},
-  {"occlusion_texture", PatchKind::Texture, 0},
-}};
+template <>
+struct ArgEnum<AssetType> {
+  constexpr static std::pair<std::string_view, AssetType> VALUES[] = {
+    {"Shader", AssetType::Shader},
+    {"Model", AssetType::Model},
+    {"Texture", AssetType::Texture},
+    {"Material", AssetType::Material},
+    {"Font", AssetType::Font},
+    {"Scene", AssetType::Scene},
+    {"Audio", AssetType::Audio},
+    {"Script", AssetType::Script},
+    {"Terrain", AssetType::Terrain},
+    {"ParticleSystem", AssetType::ParticleSystem},
+    {"Skeleton", AssetType::Skeleton},
+    {"Animation", AssetType::Animation},
+    {"Cinematic", AssetType::Cinematic},
+    {"UI", AssetType::UI},
+  };
+};
 
-static auto asset_type_names() -> std::vector<std::string> {
-  std::vector<std::string> names;
-  for (u32 i = 0; i < ASSET_TYPE_COUNT; i++) {
-    names.emplace_back(AssetManager::to_asset_type_sv(static_cast<AssetType>(i)));
+template <>
+struct ArgEnum<NewAssetType> {
+  constexpr static std::pair<std::string_view, NewAssetType> VALUES[] = {
+    {"Material", NewAssetType::Material},
+    {"ParticleSystem", NewAssetType::ParticleSystem},
+    {"Cinematic", NewAssetType::Cinematic},
+  };
+};
+
+template <>
+struct ArgEnum<AlphaMode> {
+  constexpr static std::pair<std::string_view, AlphaMode> VALUES[] = {
+    {"Opaque", AlphaMode::Opaque},
+    {"Mask", AlphaMode::Mask},
+    {"Blend", AlphaMode::Blend},
+  };
+};
+
+template <>
+struct ArgEnum<SamplingMode> {
+  constexpr static std::pair<std::string_view, SamplingMode> VALUES[] = {
+    {"LinearRepeated", SamplingMode::LinearRepeated},
+    {"LinearClamped", SamplingMode::LinearClamped},
+    {"NearestRepeated", SamplingMode::NearestRepeated},
+    {"NearestClamped", SamplingMode::NearestClamped},
+    {"LinearRepeatedAnisotropy", SamplingMode::LinearRepeatedAnisotropy},
+  };
+};
+
+template <>
+struct ArgEnum<ShadingModel> {
+  constexpr static std::pair<std::string_view, ShadingModel> VALUES[] = {
+    {"Standard", ShadingModel::Standard},
+    {"Water", ShadingModel::Water},
+  };
+};
+
+static auto asset_type_of(const UUID& uuid) -> AssetType {
+  const auto asset = App::mod<AssetManager>().get_asset(uuid);
+
+  return asset ? asset->type : AssetType::None;
+}
+
+// a material's texture slot, `U` is `const UUID` when it is only written
+template <typename U>
+struct TextureSlot {
+  U& uuid;
+};
+
+template <typename U>
+struct ArgType<TextureSlot<U>> {
+  constexpr static bool TAKES_NULL = true;
+
+  static auto schema(JsonWriter& writer) -> void {
+    writer.key("type");
+    writer.raw(R"(["string","null"])");
   }
 
-  return names;
-}
+  static auto write(JsonWriter& writer, const TextureSlot<U>& slot) -> void {
+    if (slot.uuid) {
+      writer.str(slot.uuid.str());
+    } else {
+      writer.raw("null");
+    }
+  }
+
+  static auto read(ArgContext&, std::string_view path, simdjson::dom::element value, TextureSlot<U>& out) -> ArgStatus {
+    if (value.is_null()) {
+      out.uuid = UUID(nullptr);
+
+      return {};
+    }
+
+    auto text = std::string_view();
+    if (value.get(text)) {
+      return type_error(path, "a texture uuid or path, or null", value);
+    }
+
+    const auto uuid = resolve_asset(text);
+    if (!uuid) {
+      return std::unexpected(fmt::format("argument '{}': {}", path, uuid.error()));
+    }
+
+    if (const auto type = asset_type_of(*uuid); type != AssetType::Texture) {
+      return std::unexpected(
+        fmt::format(
+          "argument '{}': '{}' is a {} asset, a texture is needed",
+          path,
+          text,
+          AssetManager::to_asset_type_sv(type)
+        )
+      );
+    }
+
+    out.uuid = *uuid;
+
+    return {};
+  }
+};
+
+struct MaterialArgs {
+  Material value = {};
+
+  auto declare(this auto& self, auto& args) -> void {
+    auto& material = self.value;
+    args.optional("albedo_color", material.albedo_color, "rgba, multiplies the albedo texture");
+    args.optional("uv_size", material.uv_size, "uv scale");
+    args.optional("uv_offset", material.uv_offset, "uv offset");
+    args.optional("emissive_color", material.emissive_color, "rgb, multiplies the emissive texture");
+    args.optional(
+      "roughness_factor",
+      material.roughness_factor,
+      "multiplies the G channel of metallic_roughness_texture",
+      {.min = 0.0, .max = 1.0}
+    );
+    args.optional(
+      "metallic_factor",
+      material.metallic_factor,
+      "multiplies the B channel of metallic_roughness_texture",
+      {.min = 0.0, .max = 1.0}
+    );
+    args.optional("normal_scale", material.normal_scale, "normal map strength", {.min = 0.0, .max = 4.0});
+    args
+      .optional("occlusion_strength", material.occlusion_strength, "occlusion map strength", {.min = 0.0, .max = 1.0});
+    args.optional("alpha_mode", material.alpha_mode, "how alpha is used");
+    args.optional("alpha_cutoff", material.alpha_cutoff, "for alpha_mode Mask", {.min = 0.0, .max = 1.0});
+    args.optional("sampling_mode", material.sampling_mode, "texture filtering and wrapping");
+    args.optional("flip_normal_y", material.flip_normal_y, "for DirectX style normal maps");
+    args.optional("double_sided", material.double_sided, "render back faces");
+    args.optional(
+      "transmission_factor",
+      material.transmission_factor,
+      "light passing through, glass and water",
+      {.min = 0.0, .max = 1.0}
+    );
+    args.optional("ior", material.ior, "index of refraction", {.min = 1.0, .max = 3.0});
+    args.optional(
+      "thickness_factor",
+      material.thickness_factor,
+      "volume thickness for refraction and attenuation",
+      {.min = 0.0, .max = 1000.0}
+    );
+    args.optional("attenuation_color", material.attenuation_color, "rgb");
+    args.optional("attenuation_distance", material.attenuation_distance, "0 is none", {.min = 0.0, .max = 1000.0});
+    args.optional("shading_model", material.shading_model, "Water adds the water_ fields");
+    args.optional("water_scatter_color", material.water_scatter_color, "rgb, for shading_model Water");
+    args.optional("water_flow", material.water_flow, "uv per second, for shading_model Water");
+    args.optional(
+      "water_detail_scale",
+      material.water_detail_scale,
+      "detail normal tiling, for shading_model Water",
+      {.min = 0.0, .max = 100.0}
+    );
+    args.optional(
+      "water_shore_fade",
+      material.water_shore_fade,
+      "depth over which the shore fades, for shading_model Water",
+      {.min = 0.0, .max = 100.0}
+    );
+    texture(args, "albedo_texture", material.albedo_texture, "srgb");
+    texture(args, "normal_texture", material.normal_texture, "tangent space normal map");
+    texture(args, "emissive_texture", material.emissive_texture, "srgb");
+    texture(args, "metallic_roughness_texture", material.metallic_roughness_texture, "roughness in G, metallic in B");
+    texture(args, "occlusion_texture", material.occlusion_texture, "ambient occlusion in R");
+    texture(args, "transmission_texture", material.transmission_texture, "factor times R");
+    texture(args, "thickness_texture", material.thickness_texture, "factor times G");
+  }
+
+  template <typename U>
+  static auto texture(auto& args, std::string_view name, U& uuid, std::string_view description) -> void {
+    auto slot = TextureSlot<U>{.uuid = uuid};
+    args.optional(name, slot, description);
+  }
+};
+
+// material fields in the shape asset_get shows, read onto the live material by asset_update
+struct MaterialPatch {
+  simdjson::dom::element value = {};
+};
+
+template <>
+struct ArgType<MaterialPatch> {
+  static auto schema(JsonWriter& writer) -> void { write_arg_schema<MaterialArgs>(writer); }
+
+  static auto read(ArgContext& context, std::string_view path, simdjson::dom::element value, MaterialPatch& out)
+    -> ArgStatus {
+    // checked here on a default material, so a bad field fails the call before anything loads
+    auto checked = MaterialArgs{};
+    if (auto status = ArgType<MaterialArgs>::read(context, path, value, checked); !status) {
+      return status;
+    }
+
+    out.value = value;
+
+    return {};
+  }
+};
 
 static auto asset_path_text(Editor& editor, const Asset& asset) -> std::string {
   const auto& vfs = App::get_vfs();
@@ -83,94 +272,71 @@ static auto asset_path_text(Editor& editor, const Asset& asset) -> std::string {
   return project_relative_text(editor, vfs.to_physical(asset.path));
 }
 
-static auto resolve_target(Editor& editor, const McpArgs& args) -> std::expected<UUID, std::string> {
-  const auto ref = args.str("asset");
-  if (!ref) {
-    return std::unexpected(ref.error());
-  }
-
-  const auto uuid = resolve_asset(*ref);
-  if (!uuid) {
-    return std::unexpected(fmt::format("argument 'asset': {}", uuid.error()));
-  }
-
-  return *uuid;
+static auto is_held(Editor& editor, const UUID& uuid) -> bool {
+  return std::ranges::contains(editor.mcp_server.held_assets, uuid, &AssetRef::uuid);
 }
 
-static auto asset_type_of(const UUID& uuid) -> AssetType {
-  const auto asset = App::mod<AssetManager>().get_asset(uuid);
-  return asset ? asset->type : AssetType::None;
-}
-
-// holds one ref for MCP when nothing has the asset loaded, so an edit has something to land on
-static auto ensure_loaded(Editor& editor, const UUID& uuid) -> std::expected<void, std::string> {
-  auto& asset_man = App::mod<AssetManager>();
-  if (asset_man.is_loaded(uuid)) {
+// keeps one reference for MCP, at most one per asset
+static auto hold_asset(Editor& editor, const UUID& uuid) -> std::expected<void, std::string> {
+  if (is_held(editor, uuid)) {
     return {};
   }
 
-  if (!asset_man.load_asset(uuid)) {
+  auto ref = AssetRef::acquire(uuid);
+  if (!ref.is_loaded()) {
     return std::unexpected(fmt::format("asset {} could not be loaded, log_read has the reason", uuid.str()));
   }
 
-  editor.mcp_server.held_assets[uuid] += 1;
+  editor.mcp_server.held_assets.push_back(std::move(ref));
+
   return {};
 }
 
-static auto asset_list(Editor& editor, const McpArgs& args) -> McpResult {
+// an edit needs something loaded to land on
+static auto ensure_loaded(Editor& editor, const UUID& uuid) -> std::expected<void, std::string> {
+  if (App::mod<AssetManager>().is_loaded(uuid)) {
+    return {};
+  }
+
+  return hold_asset(editor, uuid);
+}
+
+struct AssetListArgs {
+  option<AssetType> type = nullopt;
+  option<ProjectPath> path_prefix = nullopt;
+  bool loaded_only = false;
+  PageArgs page = {};
+
+  auto declare(this auto& self, auto& args) -> void {
+    args.optional("type", self.type, "only assets of this type");
+    args.optional("path_prefix", self.path_prefix, "only this file or folder and what is inside it");
+    args.optional("loaded_only", self.loaded_only, "only assets that are loaded right now");
+    self.page.declare(args);
+  }
+
+  auto aim(this const AssetListArgs&, Editor& editor) -> AgentAim {
+    return {.spot = PanelSpot{.window_id = editor.editor_panel_registry.get<ContentPanel>().get_id()}};
+  }
+};
+
+static auto asset_list(Editor& editor, const AssetListArgs& args) -> ToolResult {
   ZoneScoped;
 
-  const auto type_arg = args.opt_str("type");
-  const auto prefix_arg = args.opt_str("path_prefix");
-  const auto loaded_arg = args.opt_boolean("loaded_only");
-  const auto limit_arg = args.opt_integer("limit");
-  if (!type_arg || !prefix_arg || !loaded_arg || !limit_arg) {
-    return McpResult::error(
-      !type_arg     ? type_arg.error()
-      : !prefix_arg ? prefix_arg.error()
-      : !loaded_arg ? loaded_arg.error()
-                    : limit_arg.error()
-    );
-  }
-
-  const auto cursor = args.cursor();
-  if (!cursor) {
-    return McpResult::error(cursor.error());
-  }
-
-  auto type_filter = option<AssetType>(nullopt);
-  if (type_arg->has_value()) {
-    type_filter = AssetManager::from_asset_type_sv(type_arg->value());
-    if (!type_filter) {
-      return McpResult::error(fmt::format("argument 'type': unknown asset type '{}'", type_arg->value()));
-    }
-  }
-
-  auto prefix = std::string{};
-  if (prefix_arg->has_value()) {
-    const auto resolved = resolve_content_path(editor, prefix_arg->value(), false);
-    if (!resolved) {
-      return McpResult::error(fmt::format("argument 'path_prefix': {}", resolved.error()));
-    }
-
-    prefix = project_relative_text(editor, *resolved);
-  }
-
-  const auto limit = static_cast<usize>(std::clamp<i64>(limit_arg->value_or(LIST_DEFAULT_LIMIT), 1, LIST_MAX_LIMIT));
-  const auto is_loaded_only = loaded_arg->value_or(false);
+  const auto prefix = args.path_prefix.has_value() ? project_relative_text(editor, args.path_prefix->path)
+                                                   : std::string();
 
   struct Row {
     std::string path = {};
     std::string line = {};
   };
 
-  std::vector<Row> rows;
+  auto rows = std::vector<Row>();
   for (const auto& asset : App::mod<AssetManager>().get_registry_snapshot()) {
-    if (type_filter && asset.type != *type_filter) {
+    if (args.type.has_value() && asset.type != *args.type) {
       continue;
     }
 
-    if (is_loaded_only && !asset.is_loaded()) {
+    if (args.loaded_only && !asset.is_loaded()) {
       continue;
     }
 
@@ -191,500 +357,355 @@ static auto asset_list(Editor& editor, const McpArgs& args) -> McpResult {
     return lhs.path != rhs.path ? lhs.path < rhs.path : lhs.line < rhs.line;
   });
 
-  const auto first = std::min(*cursor, rows.size());
-  const auto last = std::min(first + limit, rows.size());
-  auto out = fmt::format("assets {}-{} of {}\n", rows.empty() ? 0 : first + 1, last, rows.size());
-  for (usize i = first; i < last; i++) {
-    out += rows[i].line;
-    out += '\n';
+  auto lines = std::vector<std::string>();
+  lines.reserve(rows.size());
+  for (auto& row : rows) {
+    lines.push_back(std::move(row.line));
   }
 
-  if (last < rows.size()) {
-    out += fmt::format("next_cursor {}", last);
-  } else {
-    out.pop_back();
-  }
-
-  return McpResult::ok(std::move(out));
+  return page_text(lines, args.page);
 }
 
-static auto write_uuid_list(JsonWriter& writer, std::string_view key, std::span<const UUID> uuids) -> void {
-  writer[key].begin_array();
-  for (const auto& uuid : uuids) {
-    writer = uuid.str();
+struct AssetArgs {
+  UUID asset = UUID(nullptr);
+
+  auto declare(this auto& self, auto& args) -> void {
+    args.required("asset", self.asset, "asset uuid or the path of its file");
   }
 
+  auto aim(this const AssetArgs& self, Editor&) -> AgentAim { return aim_at(self.asset); }
+};
+
+static auto write_uuid_list(JsonWriter& writer, std::string_view key, std::span<const UUID> uuids) -> void {
+  writer.key(key);
+  writer.begin_array();
+  for (const auto& uuid : uuids) {
+    writer.str(uuid.str());
+  }
   writer.end_array();
 }
 
-static auto asset_get(Editor& editor, const McpArgs& args) -> McpResult {
+static auto write_material(JsonWriter& writer, const Material& material) -> void {
+  const auto args = MaterialArgs{.value = material};
+  auto out = ArgWriter{.writer = writer};
+  writer.begin_obj();
+  args.declare(out);
+  writer.end_obj();
+}
+
+static auto write_asset_details(JsonWriter& writer, const UUID& uuid, const AssetType type, const bool is_loaded)
+  -> void {
+  auto& asset_man = App::mod<AssetManager>();
+  switch (type) {
+    case AssetType::Material: {
+      if (is_loaded) {
+        if (const auto material = asset_man.get_material(uuid)) {
+          writer.key("material");
+          write_material(writer, *material);
+        }
+      } else if (
+        const auto pending = asset_man.get_pending_load_info(uuid); std::holds_alternative<Material>(pending)
+      ) {
+        writer.key("material");
+        write_material(writer, std::get<Material>(pending));
+      }
+    } break;
+    case AssetType::ParticleSystem: {
+      if (const auto system = asset_man.get_particle_system(uuid)) {
+        writer.key("document");
+        system->to_json(writer);
+      }
+    } break;
+    case AssetType::Cinematic: {
+      if (const auto cinematic = asset_man.get_cinematic(uuid)) {
+        writer.key("document");
+        cinematic->to_json(writer);
+      }
+    } break;
+    case AssetType::Model: {
+      const auto model = asset_man.get_model(uuid);
+      if (!model) {
+        break;
+      }
+
+      writer["mesh_count"] = static_cast<u64>(model->gpu_meshes.size());
+      write_uuid_list(writer, "materials", model->materials);
+      write_uuid_list(writer, "textures", model->textures);
+      write_uuid_list(writer, "animations", model->animations);
+      if (model->skeleton_uuid) {
+        writer["skeleton"] = model->skeleton_uuid.str();
+      }
+    } break;
+    case AssetType::Texture: {
+      const auto texture = asset_man.get_texture(uuid);
+      if (!texture) {
+        break;
+      }
+
+      const auto extent = texture->get_extent();
+      writer["width"] = extent.width;
+      writer["height"] = extent.height;
+      writer["mip_levels"] = texture->get_level_count();
+      writer["format"] = format_name(texture->get_format());
+    } break;
+    default: break;
+  }
+}
+
+static auto asset_get(Editor& editor, const AssetArgs& args) -> ToolResult {
   ZoneScoped;
 
-  const auto uuid = resolve_target(editor, args);
-  if (!uuid) {
-    return McpResult::error(uuid.error());
-  }
-
-  auto& asset_man = App::mod<AssetManager>();
   auto asset = Asset{};
   {
-    const auto guard = asset_man.get_asset(*uuid);
+    const auto guard = App::mod<AssetManager>().get_asset(args.asset);
     if (!guard) {
-      return McpResult::error(fmt::format("asset {} is not registered anymore", uuid->str()));
+      return std::unexpected(fmt::format("asset {} is not registered anymore", args.asset.str()));
     }
 
     asset = *guard.value;
   }
 
   const auto is_loaded = asset.is_loaded();
-  const auto& vfs = App::get_vfs();
-
-  JsonWriter writer{};
-  writer.is_pretty = false;
+  auto writer = JsonWriter::compact();
   writer.begin_obj();
-  writer["uuid"] = uuid->str();
+  writer["uuid"] = args.asset.str();
   writer["type"] = AssetManager::to_asset_type_sv(asset.type);
   writer["path"] = asset_path_text(editor, asset);
-  writer["pack"] = project_relative_text(editor, vfs.to_physical(asset.path));
+  writer["pack"] = project_relative_text(editor, App::get_vfs().to_physical(asset.path));
   writer["ref_count"] = asset.ref_count;
   writer["loaded"] = is_loaded;
-  if (const auto held = editor.mcp_server.held_assets.find(*uuid); held != editor.mcp_server.held_assets.end()) {
-    writer["held_by_mcp"] = static_cast<u64>(held->second);
+  if (is_held(editor, args.asset)) {
+    writer["held_by_mcp"] = true;
   }
 
-  switch (asset.type) {
-    case AssetType::Material: {
-      auto material = Material{};
-      auto is_known = false;
-      if (is_loaded) {
-        if (const auto guard = asset_man.get_material(*uuid)) {
-          material = *guard.value;
-          is_known = true;
-        }
-      } else if (
-        const auto pending = asset_man.get_pending_load_info(*uuid); std::holds_alternative<Material>(pending)
-      ) {
-        material = std::get<Material>(pending);
-        is_known = true;
-      }
-
-      if (is_known) {
-        writer.key("material");
-        rc::write_material_asset_meta(writer, *uuid, material);
-      }
-    } break;
-    case AssetType::ParticleSystem:
-    case AssetType::Cinematic     : {
-      if (!is_loaded) {
-        break;
-      }
-
-      if (asset.type == AssetType::ParticleSystem) {
-        if (const auto system = asset_man.get_particle_system(*uuid)) {
-          writer.key("document");
-          system->to_json(writer);
-        }
-      } else if (const auto cinematic = asset_man.get_cinematic(*uuid)) {
-        writer.key("document");
-        cinematic->to_json(writer);
-      }
-    } break;
-    case AssetType::Model: {
-      if (!is_loaded) {
-        break;
-      }
-
-      const auto guard = asset_man.get_model(*uuid);
-      if (!guard) {
-        break;
-      }
-
-      writer["mesh_count"] = static_cast<u64>(guard->gpu_meshes.size());
-      writer["material_count"] = static_cast<u64>(guard->materials.size());
-      writer["texture_count"] = static_cast<u64>(guard->textures.size());
-      writer["animation_count"] = static_cast<u64>(guard->animations.size());
-      write_uuid_list(writer, "materials", guard->materials);
-      write_uuid_list(writer, "textures", guard->textures);
-      write_uuid_list(writer, "animations", guard->animations);
-      if (guard->skeleton_uuid) {
-        writer["skeleton"] = guard->skeleton_uuid.str();
-      }
-    } break;
-    case AssetType::Texture: {
-      if (!is_loaded) {
-        break;
-      }
-
-      const auto guard = asset_man.get_texture(*uuid);
-      if (!guard) {
-        break;
-      }
-
-      const auto extent = guard->get_extent();
-      writer["width"] = extent.width;
-      writer["height"] = extent.height;
-      writer["mip_levels"] = guard->get_level_count();
-      writer["format"] = format_name(guard->get_format());
-    } break;
-    default: break;
-  }
-
+  write_asset_details(writer, args.asset, asset.type, is_loaded);
   writer.end_obj();
-  return McpResult::ok(writer.stream.str());
+
+  return writer.stream.str();
 }
 
-static auto asset_import(Editor& editor, const McpArgs& args) -> McpResult {
+struct AssetImportArgs {
+  ExistingPath path = {};
+
+  auto declare(this auto& self, auto& args) -> void {
+    args.required("path", self.path, "source file inside the asset directory");
+  }
+
+  auto aim(this const AssetImportArgs& self, Editor&) -> AgentAim { return aim_at(self.path.path); }
+};
+
+static auto asset_import(Editor& editor, const AssetImportArgs& args) -> ToolResult {
   ZoneScoped;
 
-  const auto path_arg = args.str("path");
-  if (!path_arg) {
-    return McpResult::error(path_arg.error());
-  }
-
-  const auto path = resolve_content_path(editor, *path_arg, true);
-  if (!path) {
-    return McpResult::error(fmt::format("argument 'path': {}", path.error()));
-  }
-
-  const auto uuid = import_file(editor, *path);
+  const auto uuid = import_file(editor, args.path.path);
   if (!uuid) {
-    return McpResult::error(uuid.error());
+    return std::unexpected(uuid.error());
   }
 
-  return McpResult::ok(
-    fmt::format(
-      "{} {} {}",
-      uuid->str(),
-      AssetManager::to_asset_type_sv(asset_type_of(*uuid)),
-      project_relative_text(editor, *path)
-    )
+  return fmt::format(
+    "{} {} {}",
+    uuid->str(),
+    AssetManager::to_asset_type_sv(asset_type_of(*uuid)),
+    project_relative_text(editor, args.path.path)
   );
 }
 
-static auto asset_create(Editor& editor, const McpArgs& args) -> McpResult {
+struct AssetCreateArgs {
+  NewAssetType type = NewAssetType::Material;
+  ProjectPath path = {};
+
+  auto declare(this auto& self, auto& args) -> void {
+    args.required("type", self.type, "what to create");
+    args.required("path", self.path, "file to create, inside the asset directory");
+  }
+
+  auto aim(this const AssetCreateArgs& self, Editor&) -> AgentAim { return aim_at(self.path.path); }
+};
+
+static auto asset_create(Editor& editor, const AssetCreateArgs& args) -> ToolResult {
   ZoneScoped;
 
-  const auto type_arg = args.str("type");
-  const auto path_arg = args.str("path");
-  if (!type_arg || !path_arg) {
-    return McpResult::error(!type_arg ? type_arg.error() : path_arg.error());
-  }
-
-  const auto type = AssetManager::from_asset_type_sv(*type_arg);
-  if (!type) {
-    return McpResult::error(fmt::format("argument 'type': unknown asset type '{}'", *type_arg));
-  }
-
-  const auto path = resolve_content_path(editor, *path_arg, false);
-  if (!path) {
-    return McpResult::error(fmt::format("argument 'path': {}", path.error()));
-  }
-
-  const auto created = create_asset_file(editor, path->parent_path(), *type, path->filename().string());
+  const auto type = static_cast<AssetType>(std::to_underlying(args.type));
+  const auto& path = args.path.path;
+  const auto created = create_asset_file(editor, path.parent_path(), type, path.filename().string());
   if (!created) {
-    return McpResult::error(created.error());
+    return std::unexpected(created.error());
   }
 
-  return McpResult::ok(
-    fmt::format(
-      "{} {} {}",
-      created->uuid.str(),
-      AssetManager::to_asset_type_sv(*type),
-      project_relative_text(editor, created->path)
-    )
+  editor.agent_cursor.visit({aim_at(created->path)});
+
+  return fmt::format(
+    "{} {} {}",
+    created->uuid.str(),
+    AssetManager::to_asset_type_sv(type),
+    project_relative_text(editor, created->path)
   );
 }
 
-static auto read_number(simdjson::dom::element value, std::string_view key) -> std::expected<f64, std::string> {
-  f64 number = 0.0;
-  if (value.get(number) || !std::isfinite(number)) {
-    return std::unexpected(fmt::format("material.{}: expected a finite number", key));
+struct AssetUpdateArgs : AssetArgs {
+  option<MaterialPatch> material = nullopt;
+  option<simdjson::dom::element> document = nullopt;
+
+  auto declare(this auto& self, auto& args) -> void {
+    self.AssetArgs::declare(args);
+    args.optional("material", self.material, "material fields to change, the others keep their value");
+    args.optional(
+      "document",
+      self.document,
+      "whole json document of a particle system or cinematic, as asset_get shows it, as an object or a string"
+    );
   }
+};
 
-  return number;
-}
-
-static auto check_material_patch(simdjson::dom::object patch) -> std::expected<void, std::string> {
-  for (const auto& [key, value] : patch) {
-    const auto field = std::ranges::find(MATERIAL_FIELDS, key, &PatchField::name);
-    if (field == MATERIAL_FIELDS.end()) {
-      std::string valid;
-      for (const auto& candidate : MATERIAL_FIELDS) {
-        valid += valid.empty() ? "" : ", ";
-        valid += candidate.name;
-      }
-
-      return std::unexpected(fmt::format("material.{}: unknown field, valid: {}", key, valid));
-    }
-
-    switch (field->kind) {
-      case PatchKind::Number: {
-        if (const auto number = read_number(value, key); !number) {
-          return std::unexpected(number.error());
-        }
-      } break;
-      case PatchKind::Bool: {
-        if (!value.is_bool()) {
-          return std::unexpected(fmt::format("material.{}: expected true or false", key));
-        }
-      } break;
-      case PatchKind::Vec2:
-      case PatchKind::Vec3:
-      case PatchKind::Vec4: {
-        simdjson::dom::object vec;
-        if (value.get(vec)) {
-          return std::unexpected(fmt::format("material.{}: expected an object like {{\"x\":1,\"y\":1}}", key));
-        }
-
-        const auto axis_count = field->kind == PatchKind::Vec2 ? 2 : field->kind == PatchKind::Vec3 ? 3 : 4;
-        constexpr std::array<std::string_view, 4> axes = {"x", "y", "z", "w"};
-        for (const auto& [axis, component] : vec) {
-          const auto* const end = axes.begin() + axis_count;
-          if (std::find(axes.begin(), end, axis) == end) {
-            return std::unexpected(fmt::format("material.{}.{}: not an axis of this vector", key, axis));
-          }
-
-          if (const auto number = read_number(component, fmt::format("{}.{}", key, axis)); !number) {
-            return std::unexpected(number.error());
-          }
-        }
-      } break;
-      case PatchKind::Enum: {
-        i64 number = 0;
-        if (value.get(number) || number < 0 || number > field->enum_max) {
-          return std::unexpected(fmt::format("material.{}: expected an integer from 0 to {}", key, field->enum_max));
-        }
-      } break;
-      case PatchKind::Texture: {
-        if (!value.is_string() && !value.is_null()) {
-          return std::unexpected(fmt::format("material.{}: expected an asset path or uuid, or null to clear", key));
-        }
-      } break;
-    }
-  }
-
-  return {};
-}
-
-static auto patch_material(Editor& editor, const UUID& uuid, const McpArgs& patch_args) -> McpResult {
-  simdjson::dom::object patch;
-  if (patch_args.raw().get(patch)) {
-    return McpResult::error("argument 'material': expected an object");
-  }
-
-  if (const auto checked = check_material_patch(patch); !checked) {
-    return McpResult::error(checked.error());
-  }
-
+static auto update_material_fields(Editor& editor, const UUID& uuid, const simdjson::dom::element patch) -> ToolResult {
   if (const auto loaded = ensure_loaded(editor, uuid); !loaded) {
-    return McpResult::error(loaded.error());
+    return std::unexpected(loaded.error());
   }
 
-  auto& asset_man = App::mod<AssetManager>();
-  auto material = Material{};
+  auto args = MaterialArgs{};
   {
-    const auto guard = asset_man.get_material(uuid);
-    if (!guard) {
-      return McpResult::error("the asset is not a loaded material");
+    const auto material = App::mod<AssetManager>().get_material(uuid);
+    if (!material) {
+      return std::unexpected("the asset is not a loaded material");
     }
 
-    material = *guard.value;
+    args.value = material.copy();
   }
 
-  if (const auto read = rc::read_material_asset_json(simdjson::minify(patch_args.raw()), material); !read) {
-    return McpResult::error(fmt::format("argument 'material': {}", read.error()));
+  auto context = ArgContext{.editor = editor};
+  if (auto status = ArgType<MaterialArgs>::read(context, "material", patch, args); !status) {
+    return std::unexpected(std::move(status.error()));
   }
 
-  std::string applied;
-  for (const auto& [key, value] : patch) {
-    applied += applied.empty() ? "" : ", ";
-    applied += key;
-
-    const auto field = std::ranges::find(MATERIAL_FIELDS, key, &PatchField::name);
-    if (field->kind != PatchKind::Texture) {
-      continue;
-    }
-
-    auto texture = UUID(nullptr);
-    std::string_view ref;
-    if (!value.get(ref) && !ref.empty()) {
-      const auto resolved = resolve_asset(ref);
-      if (!resolved) {
-        return McpResult::error(fmt::format("material.{}: {}", key, resolved.error()));
-      }
-
-      if (asset_type_of(*resolved) != AssetType::Texture) {
-        return McpResult::error(
-          fmt::format(
-            "material.{}: '{}' is a {} asset, a texture is needed",
-            key,
-            ref,
-            AssetManager::to_asset_type_sv(asset_type_of(*resolved))
-          )
-        );
-      }
-
-      texture = *resolved;
-    }
-
-    if (key == "albedo_texture") {
-      material.albedo_texture = texture;
-    } else if (key == "normal_texture") {
-      material.normal_texture = texture;
-    } else if (key == "emissive_texture") {
-      material.emissive_texture = texture;
-    } else if (key == "metallic_roughness_texture") {
-      material.metallic_roughness_texture = texture;
-    } else {
-      material.occlusion_texture = texture;
-    }
+  if (const auto updated = update_material(editor, uuid, args.value); !updated) {
+    return std::unexpected(updated.error());
   }
 
-  if (const auto updated = update_material(editor, uuid, material); !updated) {
-    return McpResult::error(updated.error());
+  auto object = simdjson::dom::object();
+  (void)patch.get(object);
+  auto keys = std::string();
+  for (const auto& [key, _] : object) {
+    keys += fmt::format("{}{}", keys.empty() ? "" : ", ", key);
   }
 
-  JsonWriter writer{};
-  writer.is_pretty = false;
-  rc::write_material_asset_meta(writer, uuid, material);
+  auto writer = JsonWriter::compact();
+  write_material(writer, args.value);
 
-  return McpResult::ok(
-    fmt::format(
-      "updated {}: {}\nnot saved to disk yet, asset_save writes it\n{}",
-      uuid.str(),
-      applied,
-      writer.stream.view()
-    )
+  return fmt::format(
+    "updated {}: {}\nnot saved to disk yet, asset_save writes it\n{}",
+    uuid.str(),
+    keys,
+    writer.stream.view()
   );
 }
 
-static auto asset_update(Editor& editor, const McpArgs& args) -> McpResult {
+static auto replace_document(Editor& editor, const UUID& uuid, const AssetType type, const simdjson::dom::element value)
+  -> ToolResult {
+  if (const auto loaded = ensure_loaded(editor, uuid); !loaded) {
+    return std::unexpected(loaded.error());
+  }
+
+  auto text = std::string_view();
+  const auto document = value.get(text) ? simdjson::minify(value) : std::string(text);
+  if (const auto set = set_asset_document(uuid, document); !set) {
+    return std::unexpected(set.error());
+  }
+
+  return fmt::format(
+    "replaced the {} document of {}, not saved to disk yet, asset_save writes it",
+    AssetManager::to_asset_type_sv(type),
+    uuid.str()
+  );
+}
+
+static auto asset_update(Editor& editor, const AssetUpdateArgs& args) -> ToolResult {
   ZoneScoped;
 
-  const auto uuid = resolve_target(editor, args);
-  if (!uuid) {
-    return McpResult::error(uuid.error());
+  if (args.material.has_value() == args.document.has_value()) {
+    return std::unexpected("give exactly one of 'material' or 'document'");
   }
 
-  const auto document_arg = args.opt_str("document");
-  if (!document_arg) {
-    return McpResult::error(document_arg.error());
-  }
-
-  const auto has_material = args.has("material");
-  if (has_material == document_arg->has_value()) {
-    return McpResult::error("give exactly one of 'material' (a patch) or 'document' (the whole json)");
-  }
-
-  const auto type = asset_type_of(*uuid);
-  if (has_material) {
+  const auto type = asset_type_of(args.asset);
+  if (args.material.has_value()) {
     if (type != AssetType::Material) {
-      return McpResult::error(
+      return std::unexpected(
         fmt::format("'material' needs a material asset, this is a {}", AssetManager::to_asset_type_sv(type))
       );
     }
 
-    const auto patch = args.object("material");
-    if (!patch) {
-      return McpResult::error(patch.error());
-    }
-
-    return patch_material(editor, *uuid, *patch);
+    return update_material_fields(editor, args.asset, args.material->value);
   }
 
   if (type != AssetType::ParticleSystem && type != AssetType::Cinematic) {
-    return McpResult::error(
+    return std::unexpected(
       fmt::format("'document' needs a particle system or cinematic, this is a {}", AssetManager::to_asset_type_sv(type))
     );
   }
 
-  if (const auto loaded = ensure_loaded(editor, *uuid); !loaded) {
-    return McpResult::error(loaded.error());
-  }
-
-  if (const auto set = set_asset_document(*uuid, document_arg->value()); !set) {
-    return McpResult::error(set.error());
-  }
-
-  return McpResult::ok(
-    fmt::format(
-      "replaced the {} document of {}, not saved to disk yet, asset_save writes it",
-      AssetManager::to_asset_type_sv(type),
-      uuid->str()
-    )
-  );
+  return replace_document(editor, args.asset, type, *args.document);
 }
 
-static auto asset_save(Editor& editor, const McpArgs& args) -> McpResult {
+static auto asset_save(Editor& editor, const AssetArgs& args) -> ToolResult {
   ZoneScoped;
 
-  const auto uuid = resolve_target(editor, args);
-  if (!uuid) {
-    return McpResult::error(uuid.error());
-  }
-
-  const auto path = save_asset(editor, *uuid);
+  const auto path = save_asset(editor, args.asset);
   if (!path) {
-    return McpResult::error(path.error());
+    return std::unexpected(path.error());
   }
 
-  return McpResult::ok(fmt::format("saved {} to {}", uuid->str(), project_relative_text(editor, *path)));
+  return fmt::format("saved {} to {}", args.asset.str(), project_relative_text(editor, *path));
 }
 
-static auto asset_load(Editor& editor, const McpArgs& args) -> McpResult {
+struct AssetLoadArgs : AssetArgs {
+  bool unload = false;
+
+  auto declare(this auto& self, auto& args) -> void {
+    self.AssetArgs::declare(args);
+    args.optional("unload", self.unload, "let go of MCP's reference instead of taking one");
+  }
+};
+
+static auto asset_load(Editor& editor, const AssetLoadArgs& args) -> ToolResult {
   ZoneScoped;
 
-  const auto uuid = resolve_target(editor, args);
-  const auto unload_arg = args.opt_boolean("unload");
-  if (!uuid || !unload_arg) {
-    return McpResult::error(!uuid ? uuid.error() : unload_arg.error());
-  }
-
-  auto& asset_man = App::mod<AssetManager>();
   auto& held = editor.mcp_server.held_assets;
-  if (unload_arg->value_or(false)) {
-    const auto entry = held.find(*uuid);
-    if (entry == held.end()) {
-      return McpResult::error(
-        "MCP holds no reference to this asset, only references taken with asset_load can be released"
-      );
+  if (!args.unload) {
+    const auto was_held = is_held(editor, args.asset);
+    if (const auto loaded = hold_asset(editor, args.asset); !loaded) {
+      return std::unexpected(loaded.error());
     }
 
-    if (--entry->second == 0) {
-      held.erase(entry);
-    }
-
-    asset_man.unload_asset(*uuid);
-    return McpResult::ok(
-      fmt::format(
-        "released one MCP reference to {}, {} left, asset is {}",
-        uuid->str(),
-        held.contains(*uuid) ? held.at(*uuid) : 0,
-        asset_man.is_loaded(*uuid) ? "still loaded by other holders" : "unloaded"
-      )
-    );
+    return fmt::format("{} {}, MCP holds it", was_held ? "already loaded" : "loaded", args.asset.str());
   }
 
-  if (!asset_man.load_asset(*uuid)) {
-    return McpResult::error(fmt::format("asset {} could not be loaded, log_read has the reason", uuid->str()));
+  const auto entry = std::ranges::find(held, args.asset, &AssetRef::uuid);
+  if (entry == held.end()) {
+    return std::unexpected("MCP holds no reference to this asset, only what asset_load loaded can be released");
   }
 
-  held[*uuid] += 1;
-  return McpResult::ok(fmt::format("loaded {}, MCP now holds {} reference(s) to it", uuid->str(), held[*uuid]));
+  held.erase(entry);
+  const auto asset = App::mod<AssetManager>().get_asset(args.asset);
+  const auto others = asset ? asset->ref_count : 0;
+
+  return others == 0 ? fmt::format("released {}, it unloads at the end of the frame", args.asset.str())
+                     : fmt::format("released {}, {} other reference(s) keep it loaded", args.asset.str(), others);
 }
 
-static auto asset_thumbnail(Editor& editor, const McpArgs& args) -> McpResult {
+struct AssetThumbnailArgs : AssetArgs {
+  u32 size = 256;
+
+  auto declare(this auto& self, auto& args) -> void {
+    self.AssetArgs::declare(args);
+    args.optional("size", self.size, "edge length in pixels", {.min = 16, .max = 1024});
+  }
+};
+
+static auto asset_thumbnail(Editor& editor, const AssetThumbnailArgs& args) -> ToolResult {
   ZoneScoped;
 
-  const auto uuid = resolve_target(editor, args);
-  const auto size_arg = args.opt_integer("size");
-  if (!uuid || !size_arg) {
-    return McpResult::error(!uuid ? uuid.error() : size_arg.error());
-  }
-
-  const auto type = asset_type_of(*uuid);
+  const auto type = asset_type_of(args.asset);
   if (type != AssetType::Model && type != AssetType::Material && type != AssetType::Texture) {
-    return McpResult::error(
+    return std::unexpected(
       fmt::format(
         "{} assets have no thumbnail, models, materials and textures do",
         AssetManager::to_asset_type_sv(type)
@@ -692,165 +713,128 @@ static auto asset_thumbnail(Editor& editor, const McpArgs& args) -> McpResult {
     );
   }
 
-  const auto size = static_cast<u32>(
-    std::clamp<i64>(size_arg->value_or(THUMBNAIL_DEFAULT_SIZE), 16, THUMBNAIL_MAX_SIZE)
+  const auto capture = editor.thumbnail_manager.capture_png(args.asset, args.size);
+  auto caption = fmt::format(
+    "{} {} at up to {}x{}",
+    args.asset.str(),
+    AssetManager::to_asset_type_sv(type),
+    args.size,
+    args.size
   );
-  const auto capture = editor.thumbnail_manager.capture_png(*uuid, size);
-  const auto
-    caption = fmt::format("{} {} at up to {}x{}", uuid->str(), AssetManager::to_asset_type_sv(type), size, size);
-  return McpResult::pending([capture, caption]() -> option<McpResult> {
+
+  return McpResult::pending([capture, caption]() -> option<ToolAnswer> {
     if (!capture->is_ready()) {
       return nullopt;
     }
 
     if (!capture->result) {
-      return McpResult::error(capture->result.error());
+      return ToolAnswer(std::unexpected(capture->result.error()));
     }
 
-    return McpResult::image(std::move(*capture->result), caption);
+    return ToolAnswer(McpContent(caption, std::move(*capture->result)));
   });
 }
 
 auto register_asset_tools(McpServer& server) -> void {
   ZoneScoped;
 
-  const auto types = asset_type_names();
-
-  server.add_tool(
-    McpTool{
+  add_tool(
+    server,
+    {
       .name = "asset_list",
       .title = "List assets",
-      .description = "One line per registered asset: 'uuid Type path', with 'loaded refs=N' when it is loaded. Paths "
-                     "are project-relative, a model's materials and textures show as 'model path#slot name'. Sorted "
-                     "by path. 'next_cursor N' ends a truncated listing.",
-      .input_schema = SchemaBuilder{}
-                        .string("type", "only assets of this type", false, types)
-                        .string("path_prefix", "only this file or folder and what is inside it", false)
-                        .boolean("loaded_only", "only assets that are loaded right now", false)
-                        .integer("limit", "lines per page, default 200", false, 1, LIST_MAX_LIMIT)
-                        .string("cursor", "next_cursor from the previous call", false)
-                        .build(),
+      .description = "One line per registered asset sorted by path: 'uuid Type path', with 'loaded refs=N' when it is "
+                     "loaded. A model's materials and textures show as 'model path#slot name'.",
       .is_read_only = true,
       .is_idempotent = true,
-      .handler = asset_list,
-    }
+    },
+    asset_list
   );
 
-  server.add_tool(
-    McpTool{
+  add_tool(
+    server,
+    {
       .name = "asset_get",
       .title = "Get asset",
-      .description = "Compact json about one asset: type, path, pack, ref_count, loaded. Loaded materials add the "
-                     "material json (the shape asset_update patches), particle systems and cinematics add their "
-                     "document, models add mesh counts and the uuids of the materials, textures and animations they "
-                     "own, textures add size and format. Unloaded assets only show the registry facts, asset_load "
-                     "them for the rest.",
-      .input_schema = SchemaBuilder{}.string("asset", "asset uuid or the path of its file", true).build(),
+      .description = "JSON about one asset: type, path, pack, ref_count, loaded. Materials add their fields in the "
+                     "shape asset_update takes, loaded particle systems and cinematics their document, models their "
+                     "mesh count and child uuids, textures size and format.",
       .is_read_only = true,
       .is_idempotent = true,
-      .handler = asset_get,
-    }
+    },
+    asset_get
   );
 
-  server.add_tool(
-    McpTool{
+  add_tool(
+    server,
+    {
       .name = "asset_import",
       .title = "Import file",
-      .description = "Imports a model, texture, audio or other source file inside the asset directory and registers "
-                     "everything it produces, then returns 'uuid Type path'. It runs on the editor's main thread, so "
-                     "a large model freezes the editor until it is done. Importing again updates the same asset.",
-      .input_schema = SchemaBuilder{}.string("path", "project-relative file", true).build(),
+      .description = "Imports a model, texture, audio or other source file and registers everything it produces, "
+                     "returns 'uuid Type path'. Blocks the editor until done, importing again updates the same asset.",
       .is_idempotent = true,
       .timeout_ms = IMPORT_TIMEOUT_MS,
-      .handler = asset_import,
-    }
+    },
+    asset_import
   );
 
-  server.add_tool(
-    McpTool{
+  add_tool(
+    server,
+    {
       .name = "asset_create",
       .title = "Create asset",
-      .description = "Creates a new asset file with its sidecar and returns 'uuid Type path'. Materials and particle "
-                     "systems start with default values, a cinematic with an empty timeline. A particle system gets "
-                     ".oxparticle and a cinematic .oxcine appended when the name lacks it. Use scene_new and "
-                     "scene_save for scenes.",
-      .input_schema = SchemaBuilder{}
-                        .string("type", "what to create", true, {"Material", "ParticleSystem", "Cinematic"})
-                        .string("path", "project-relative file to create, inside the asset directory", true)
-                        .build(),
-      .handler = asset_create,
-    }
+      .description = "Creates an asset file with default values and its sidecar, returns 'uuid Type path'. The type's "
+                     "extension is appended when the name lacks it.",
+    },
+    asset_create
   );
 
-  server.add_tool(
-    McpTool{
+  add_tool(
+    server,
+    {
       .name = "asset_update",
       .title = "Update asset",
-      .description = "Edits a loaded asset in memory (an unloaded one is loaded and kept by MCP, see asset_load). "
-                     "'material' patches a material, only the keys you give change: albedo_color, uv_size, uv_offset, "
-                     "emissive_color (objects of x y z w), roughness_factor, metallic_factor, normal_scale, "
-                     "occlusion_strength, alpha_cutoff (numbers), alpha_mode (0 Opaque, 1 Mask, 2 Blend), "
-                     "sampling_mode (0 LinearRepeated, 1 LinearClamped, 2 NearestRepeated, 3 NearestClamped, "
-                     "4 LinearRepeatedAnisotropy), flip_normal_y (boolean), and albedo_texture, normal_texture, "
-                     "emissive_texture, metallic_roughness_texture, occlusion_texture (texture asset path or uuid, "
-                     "null clears). 'document' replaces the whole json of a particle system or cinematic, as asset_get "
-                     "shows it. Returns what changed. Not undoable, the editor's undo only covers scenes, and "
-                     "nothing reaches disk until asset_save. A particle or cinematic editor panel that has the asset "
-                     "open keeps its own working copy and can overwrite the change.",
-      .input_schema =
-        SchemaBuilder{}
-          .string("asset", "asset uuid or the path of its file", true)
-          .object("material", "material fields to change", R"({"type":"object","additionalProperties":true})", false)
-          .string("document", "complete json document for a particle system or cinematic", false)
-          .build(),
-      .handler = asset_update,
-    }
+      .description = "Edits a material's fields, or replaces a particle system's or cinematic's whole document, in "
+                     "memory and loading it if needed. Not undoable, nothing reaches disk until asset_save, and an "
+                     "editor panel with the asset open can overwrite the change.",
+    },
+    asset_update
   );
 
-  server.add_tool(
-    McpTool{
+  add_tool(
+    server,
+    {
       .name = "asset_save",
       .title = "Save asset",
       .description = "Writes a loaded material, particle system, cinematic, scene or terrain asset and its sidecar to "
                      "its file. Materials of an imported model have no file of their own.",
-      .input_schema = SchemaBuilder{}.string("asset", "asset uuid or the path of its file", true).build(),
       .is_idempotent = true,
-      .handler = asset_save,
-    }
+    },
+    asset_save
   );
 
-  server.add_tool(
-    McpTool{
+  add_tool(
+    server,
+    {
       .name = "asset_load",
       .title = "Load or unload asset",
-      .description = "Loads an asset and keeps one reference to it for MCP, so it stays loaded while you work on it. "
-                     "Each call takes another reference. With unload=true it releases one of the references MCP took, "
-                     "never one that belongs to the editor or a scene, and the asset only unloads when nothing else "
-                     "holds it. MCP's references are released when the server stops.",
-      .input_schema = SchemaBuilder{}
-                        .string("asset", "asset uuid or the path of its file", true)
-                        .boolean("unload", "release one MCP reference instead of taking one", false)
-                        .build(),
+      .description = "Loads an asset and keeps it loaded for MCP until unload=true or the server stops. Unloading only "
+                     "lets go of MCP's reference, the asset stays while anything else holds it.",
       .timeout_ms = LOAD_TIMEOUT_MS,
-      .handler = asset_load,
-    }
+    },
+    asset_load
   );
 
-  server.add_tool(
-    McpTool{
+  add_tool(
+    server,
+    {
       .name = "asset_thumbnail",
       .title = "Asset thumbnail",
-      .description = "Renders a PNG preview of a model, material (on a sphere) or texture and returns it as an "
-                     "image. Models and materials are rendered by the editor and are loaded for it, textures are "
-                     "decoded from their source file (PNG, JPEG, BMP, TGA) and fit inside size.",
-      .input_schema = SchemaBuilder{}
-                        .string("asset", "asset uuid or the path of its file", true)
-                        .integer("size", "edge length in pixels, default 256", false, 16, THUMBNAIL_MAX_SIZE)
-                        .build(),
+      .description = "Renders a PNG preview of a model, material (on a sphere) or texture, returns it as an image.",
       .is_read_only = true,
       .timeout_ms = THUMBNAIL_TIMEOUT_MS,
-      .handler = asset_thumbnail,
-    }
+    },
+    asset_thumbnail
   );
 }
 } // namespace ox

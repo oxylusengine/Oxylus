@@ -3,18 +3,21 @@
 #include <ctime>
 #include <fmt/chrono.h>
 #include <fmt/format.h>
+#include <memory>
+#include <ranges>
+#include <span>
 #include <string>
 #include <tracy/Tracy.hpp>
+#include <vector>
 
 #include "Actions/SceneActions.hpp"
+#include "Asset/AssetManager.hpp"
 #include "Core/App.hpp"
 #include "Core/JobManager.hpp"
 #include "Core/VFS.hpp"
 #include "Editor.hpp"
 #include "Mcp/McpArgs.hpp"
 #include "Mcp/McpRefs.hpp"
-#include "Mcp/McpSchema.hpp"
-#include "Mcp/McpServer.hpp"
 #include "Mcp/McpTools.hpp"
 #include "OS/File.hpp"
 #include "OS/OS.hpp"
@@ -22,250 +25,344 @@
 #include "Panels/SceneHierarchyPanel.hpp"
 #include "Panels/ViewportPanel.hpp"
 #include "Project/Project.hpp"
+#include "UI/ImGuiRenderer.hpp"
+#include "UI/RuntimeConsole.hpp"
 #include "Utils/StringUtils.hpp"
 
 namespace ox {
-constexpr static usize STATE_LOG_ENTRIES = 5;
 constexpr static usize STATE_JOB_NAMES = 8;
+constexpr static usize STATE_PROBLEMS = 5;
 constexpr static usize STATE_TITLE_CHARS = 200;
-constexpr static i64 LOG_DEFAULT_LIMIT = 100;
-constexpr static i64 LOG_MAX_LIMIT = 1000;
+
+enum class LogSeverity : u8 { Info, Warn, Error };
+
+template <>
+struct ArgEnum<LogSeverity> {
+  constexpr static std::pair<std::string_view, LogSeverity> VALUES[] = {
+    {"info", LogSeverity::Info},
+    {"warn", LogSeverity::Warn},
+    {"error", LogSeverity::Error},
+  };
+};
+
+template <>
+struct ArgEnum<Editor::EditorLayout> {
+  constexpr static std::pair<std::string_view, Editor::EditorLayout> VALUES[] = {
+    {"classic", Editor::EditorLayout::Classic},
+    {"big_viewport", Editor::EditorLayout::BigViewport},
+  };
+};
+
+template <>
+struct ArgEnum<ViewGizmoMode> {
+  constexpr static std::pair<std::string_view, ViewGizmoMode> VALUES[] = {
+    {"none", ViewGizmoMode::None},
+    {"translate", ViewGizmoMode::Translate},
+    {"rotate", ViewGizmoMode::Rotate},
+    {"scale", ViewGizmoMode::Scale},
+    {"universal", ViewGizmoMode::Universal},
+  };
+};
+
+template <>
+struct ArgEnum<ViewGizmoSpace> {
+  constexpr static std::pair<std::string_view, ViewGizmoSpace> VALUES[] = {
+    {"local", ViewGizmoSpace::Local},
+    {"world", ViewGizmoSpace::World},
+  };
+};
 
 static auto one_line(std::string_view text, usize max_chars) -> std::string {
-  std::string out(text.substr(0, max_chars));
+  auto out = std::string(text.substr(0, max_chars));
   std::ranges::replace(out, '\n', ' ');
   std::ranges::replace(out, '\r', ' ');
+
   return out;
 }
 
-static auto severity_rank(Notification::Type type) -> i32 {
+static auto severity_of(Notification::Type type) -> LogSeverity {
   switch (type) {
-    case Notification::Info   : return 0;
-    case Notification::Loading: return 0;
-    case Notification::Warn   : return 1;
-    case Notification::Error  : return 2;
+    case Notification::Warn : return LogSeverity::Warn;
+    case Notification::Error: return LogSeverity::Error;
+    default                 : return LogSeverity::Info;
   }
-
-  return 0;
 }
 
-static auto severity_letter(Notification::Type type) -> char {
-  switch (type) {
-    case Notification::Warn : return 'W';
-    case Notification::Error: return 'E';
-    default                 : return 'I';
+static auto severity_letter(Notification::Type type) -> c8 {
+  switch (severity_of(type)) {
+    case LogSeverity::Warn : return 'W';
+    case LogSeverity::Error: return 'E';
+    default                : return 'I';
   }
 }
 
 static auto local_time_text(std::chrono::system_clock::time_point time) -> std::string {
   const auto local = os::local_time(std::chrono::system_clock::to_time_t(time));
+
   return local.has_value() ? fmt::format("{:%H:%M:%S}", local.value()) : std::string("--:--:--");
 }
 
-static auto editor_state(Editor& editor, const McpServer& server) -> std::string {
-  ZoneScoped;
-
-  editor.notification_system.drain_pending();
-
-  std::string out;
-
-  auto& project = *editor.active_project;
-  const auto& project_dir = project.get_project_directory();
-  if (project_dir.empty()) {
-    out += "project: no project\n";
-  } else {
-    out += fmt::format("project: {} ({})\n", project.get_config().name, project_dir.string());
-  }
-
-  out += fmt::format("mcp: http://127.0.0.1:{}/mcp\n", server.bound_port);
-
-  auto& hierarchy = editor.editor_panel_registry.get<SceneHierarchyPanel>();
-  const auto* active_scene = hierarchy.get_scene();
-  const auto active_id = active_scene != nullptr ? active_scene->get_id() : SceneID::Invalid;
-
-  usize scene_count = 0;
-  std::string scenes;
-  editor.scene_manager.for_each_scene([&](SceneID id, EditorScene& scene) {
-    scene_count += 1;
-    const auto& path = scene.get_path();
-    scenes += fmt::format(
-      "  scene {} {} {}{}\n",
-      std::to_underlying(id),
-      path.empty() ? "unsaved" : path.string(),
-      scene.is_playing() ? "Play" : "Edit",
-      id == active_id ? " active" : ""
-    );
-  });
-  out += fmt::format("scenes: {}\n{}", scene_count, scenes);
-
-  const auto& context = editor.get_context();
-  switch (context.type) {
-    case EditorContext::Type::None  : out += "selection: none\n"; break;
-    case EditorContext::Type::Entity: {
-      if (context.entity.has_value() && context.entity->is_alive()) {
-        out += fmt::format("selection: entity #{} {}\n", context.entity->id(), entity_path(context.entity.value()));
-      } else {
-        out += "selection: entity (gone)\n";
+static auto entity_count(Scene& scene) -> usize {
+  auto count = 0_sz;
+  scene.world.query_builder<TransformComponent>()
+    .with(flecs::Disabled)
+    .optional()
+    .build()
+    .each([&count](flecs::entity entity, TransformComponent&) {
+      if (!entity.has<Hidden>()) {
+        count += 1;
       }
-      break;
-    }
-    case EditorContext::Type::File  : out += fmt::format("selection: file {}\n", context.str.value_or("")); break;
-    case EditorContext::Type::Script: out += fmt::format("selection: script {}\n", context.str.value_or("")); break;
+    });
+
+  return count;
+}
+
+static auto write_project(JsonWriter& writer, Editor& editor) -> void {
+  auto& project = *editor.active_project;
+
+  writer.key("project");
+  if (project.get_project_file_path().empty()) {
+    writer = nullptr;
+
+    return;
   }
 
-  std::string panels;
-  for (const auto& panel : editor.editor_panel_registry.panel_metadata) {
-    if (panel.visible != nullptr && *panel.visible) {
-      panels += panels.empty() ? panel.name : fmt::format(", {}", panel.name);
-    }
+  const auto& config = project.get_config();
+  writer.begin_obj();
+  writer["name"] = config.name;
+  writer["dir"] = project.get_project_directory().generic_string();
+  writer["assets"] = config.asset_directory.generic_string();
+  if (!config.start_scene.empty()) {
+    writer["start_scene"] = config.start_scene;
   }
-  out += fmt::format("panels: {}\n", panels.empty() ? "none" : panels);
 
-  usize running_jobs = 0;
-  std::string job_names;
-  for (const auto& [name, is_running] : App::get_job_manager().get_tracker().get_status()) {
-    if (!is_running) {
-      continue;
-    }
-
-    running_jobs += 1;
-    if (running_jobs <= STATE_JOB_NAMES) {
-      job_names += fmt::format("{}{}", job_names.empty() ? "" : ", ", name);
-    }
-  }
-  out += fmt::format("jobs: {} running{}{}\n", running_jobs, job_names.empty() ? "" : ": ", job_names);
-
-  if (asset_scan_active()) {
-    const auto progress = asset_scan_progress();
-    out += fmt::format(
-      "asset scan: active, compiled {}/{}, registered {}/{}, {}\n",
-      progress.compiled_completed,
-      progress.compiled_total,
-      progress.registered_completed,
-      progress.registered_total,
-      progress.current_file
-    );
-  } else {
-    out += "asset scan: idle\n";
+  if (!config.scripts_project.empty()) {
+    writer["scripts_project"] = config.scripts_project.generic_string();
   }
 
 #ifdef OX_DOTNET
-  out += fmt::format(
-    "scripts: {}{}{}\n",
-    editor.csharp_scripts.is_open() ? "open" : "closed",
-    editor.csharp_scripts.is_building() ? ", building" : "",
-    editor.csharp_scripts.is_loading() ? ", loading" : ""
-  );
+  writer["csharp"] = true;
+#else
+  writer["csharp"] = false;
 #endif
-
-  const auto& undo_stack = editor.undo_redo_system->get_undo_stack();
-  const auto& redo_stack = editor.undo_redo_system->get_redo_stack();
-  out += fmt::format(
-    "undo: {}{}\n",
-    undo_stack.size(),
-    undo_stack.empty() ? "" : fmt::format(", top '{}'", undo_stack.back()->get_id())
-  );
-  out += fmt::format(
-    "redo: {}{}\n",
-    redo_stack.size(),
-    redo_stack.empty() ? "" : fmt::format(", top '{}'", redo_stack.back()->get_id())
-  );
-
-  std::string problems;
-  usize problem_count = 0;
-  const auto& history = editor.notification_system.notification_history;
-  for (auto it = history.rbegin(); it != history.rend() && problem_count < STATE_LOG_ENTRIES; ++it) {
-    if (severity_rank(it->type) >= 1) {
-      problems = fmt::format(
-                   "  {} {} {}\n",
-                   it->id,
-                   severity_letter(it->type),
-                   one_line(it->title, STATE_TITLE_CHARS)
-                 ) +
-                 problems;
-      problem_count += 1;
-    }
-  }
-  out += fmt::format("recent problems: {}\n{}", problem_count == 0 ? "none" : std::to_string(problem_count), problems);
-
-  return out;
+  writer.end_obj();
 }
 
-static auto log_read(Editor& editor, const McpArgs& args) -> McpResult {
+static auto write_scenes(JsonWriter& writer, Editor& editor) -> void {
+  const auto* active = active_scene(editor);
+  const auto* focused_viewport = editor.main_viewport_panel.get_focused_viewport();
+  const auto* focused = focused_viewport != nullptr ? focused_viewport->get_scene() : nullptr;
+
+  writer.key("scenes");
+  writer.begin_array();
+  editor.scene_manager.for_each_scene([&](SceneID id, EditorScene& scene) {
+    writer.begin_obj();
+    writer["id"] = std::to_underlying(id);
+    if (scene.is_valid()) {
+      writer["name"] = scene.get_scene()->scene_name;
+    }
+
+    if (!scene.get_path().empty()) {
+      writer["path"] = project_relative_text(editor, scene.get_path());
+    }
+
+    writer["state"] = scene.is_playing() ? "Play" : "Edit";
+    if (&scene == active) {
+      writer["active"] = true;
+    }
+
+    if (&scene == focused) {
+      writer["focused"] = true;
+    }
+
+    if (scene.is_playing() && scene.source != SceneID::Invalid) {
+      writer["source"] = std::to_underlying(scene.source);
+    }
+
+    writer["entities"] = static_cast<u64>(scene.is_valid() ? entity_count(*scene.get_scene()) : 0);
+    writer.end_obj();
+  });
+  writer.end_array();
+}
+
+static auto write_selection(JsonWriter& writer, Editor& editor) -> void {
+  const auto& context = editor.get_context();
+
+  writer.key("selection");
+  if (context.type == EditorContext::Type::None) {
+    writer = nullptr;
+
+    return;
+  }
+
+  writer.begin_obj();
+  switch (context.type) {
+    case EditorContext::Type::Entity: {
+      const auto is_alive = context.entity.has_value() && context.entity->is_alive();
+      writer["entity"] = is_alive ? entity_ref_text(*context.entity) : std::string("gone");
+      break;
+    }
+    case EditorContext::Type::File  : writer["file"] = context.str.value_or(""); break;
+    case EditorContext::Type::Script: writer["script"] = context.str.value_or(""); break;
+    default                         : break;
+  }
+  writer.end_obj();
+}
+
+static auto write_panels(JsonWriter& writer, Editor& editor) -> void {
+  writer.key("panels");
+  writer.begin_array();
+  for (const auto& panel : editor.editor_panel_registry.panel_metadata) {
+    if (*panel.visible) {
+      writer.str(panel.name);
+    }
+  }
+  writer.end_array();
+}
+
+static auto write_activity(JsonWriter& writer, Editor& editor) -> void {
+  auto names = std::vector<std::string>();
+  App::get_job_manager().get_tracker().active_names(names);
+
+  writer.key("jobs");
+  writer.begin_obj();
+  writer["running"] = static_cast<u64>(names.size());
+  if (!names.empty()) {
+    writer.key("names");
+    writer.begin_array();
+    for (const auto& name : std::span(names).first(std::min(names.size(), STATE_JOB_NAMES))) {
+      writer.str(name);
+    }
+    writer.end_array();
+  }
+  writer.end_obj();
+
+  writer.key("asset_scan");
+  if (asset_scan_active()) {
+    const auto progress = asset_scan_progress();
+    writer.begin_obj();
+    writer["compiled"] = fmt::format("{}/{}", progress.compiled_completed, progress.compiled_total);
+    writer["registered"] = fmt::format("{}/{}", progress.registered_completed, progress.registered_total);
+    writer["file"] = progress.current_file;
+    writer.end_obj();
+  } else {
+    writer = "idle";
+  }
+
+#ifdef OX_DOTNET
+  writer.key("scripts");
+  writer.begin_obj();
+  writer["open"] = editor.csharp_scripts.is_open();
+  writer["building"] = editor.csharp_scripts.is_building();
+  writer["loading"] = editor.csharp_scripts.is_loading();
+  writer.end_obj();
+#else
+  std::ignore = editor;
+#endif
+}
+
+static auto write_stack(JsonWriter& writer, std::string_view name, const std::vector<std::unique_ptr<Command>>& stack)
+  -> void {
+  writer.key(name);
+  writer.begin_obj();
+  writer["count"] = static_cast<u64>(stack.size());
+  if (!stack.empty()) {
+    writer["top"] = stack.back()->get_id();
+  }
+  writer.end_obj();
+}
+
+static auto write_problems(JsonWriter& writer, Editor& editor) -> void {
+  const auto& history = editor.notification_system.notification_history;
+  auto problems = std::vector<const Notification*>();
+  for (auto it = history.rbegin(); it != history.rend() && problems.size() < STATE_PROBLEMS; ++it) {
+    if (severity_of(it->type) != LogSeverity::Info) {
+      problems.push_back(&*it);
+    }
+  }
+
+  writer.key("problems");
+  writer.begin_array();
+  for (const auto* problem : std::views::reverse(problems)) {
+    writer.begin_obj();
+    writer["id"] = problem->id;
+    writer["level"] = std::string(1, severity_letter(problem->type));
+    writer["text"] = one_line(problem->title, STATE_TITLE_CHARS);
+    writer.end_obj();
+  }
+  writer.end_array();
+}
+
+static auto editor_state(Editor& editor, const NoArgs&) -> ToolResult {
   ZoneScoped;
 
-  const auto since_id = args.opt_integer("since_id");
-  if (!since_id) {
-    return McpResult::error(since_id.error());
-  }
+  editor.notification_system.drain_pending();
 
-  const auto min_severity_arg = args.opt_str("min_severity");
-  if (!min_severity_arg) {
-    return McpResult::error(min_severity_arg.error());
-  }
+  auto writer = JsonWriter::compact();
+  writer.begin_obj();
+  write_project(writer, editor);
+  write_scenes(writer, editor);
+  write_selection(writer, editor);
+  write_panels(writer, editor);
+  write_activity(writer, editor);
+  write_stack(writer, "undo", editor.undo_redo_system->get_undo_stack());
+  write_stack(writer, "redo", editor.undo_redo_system->get_redo_stack());
+  write_problems(writer, editor);
+  writer.end_obj();
 
-  const auto filter_arg = args.opt_str("filter");
-  if (!filter_arg) {
-    return McpResult::error(filter_arg.error());
-  }
+  return writer.stream.str();
+}
 
-  const auto limit_arg = args.opt_integer("limit");
-  if (!limit_arg) {
-    return McpResult::error(limit_arg.error());
-  }
+struct LogReadArgs {
+  u64 since_id = 0;
+  LogSeverity min_severity = LogSeverity::Info;
+  std::string filter = {};
+  u32 limit = 100;
 
-  i32 min_rank = 0;
-  const auto min_severity = min_severity_arg->value_or("info");
-  if (min_severity == "warn") {
-    min_rank = 1;
-  } else if (min_severity == "error") {
-    min_rank = 2;
-  } else if (min_severity != "info") {
-    return McpResult::error("argument 'min_severity': expected info, warn or error");
+  auto declare(this auto& self, auto& args) -> void {
+    args.optional("since_id", self.since_id, "only entries with an id greater than this");
+    args.optional("min_severity", self.min_severity, "lowest severity to include");
+    args.optional("filter", self.filter, "case-insensitive substring the text must contain");
+    args.optional("limit", self.limit, "newest entries to return", {.min = 1, .max = 1000});
   }
+};
 
-  const auto limit = std::clamp<i64>(limit_arg->value_or(LOG_DEFAULT_LIMIT), 1, LOG_MAX_LIMIT);
-  const auto after_id = static_cast<u64>(std::max<i64>(since_id->value_or(0), 0));
-  const auto filter = filter_arg->value_or("");
+static auto log_read(Editor& editor, const LogReadArgs& args) -> ToolResult {
+  ZoneScoped;
 
   editor.notification_system.drain_pending();
   const auto& history = editor.notification_system.notification_history;
 
-  std::vector<const Notification*> matches;
+  auto matches = std::vector<const Notification*>();
   for (const auto& entry : history) {
-    if (entry.id <= after_id || severity_rank(entry.type) < min_rank) {
-      continue;
+    const auto is_shown = entry.id > args.since_id && severity_of(entry.type) >= args.min_severity &&
+                          StringUtils::icontains(entry.title, args.filter);
+    if (is_shown) {
+      matches.push_back(&entry);
     }
-
-    if (!StringUtils::icontains(entry.title, filter)) {
-      continue;
-    }
-
-    matches.push_back(&entry);
   }
 
-  const auto first = matches.size() > static_cast<usize>(limit) ? matches.size() - static_cast<usize>(limit) : 0;
-
-  std::string out;
-  for (usize i = first; i < matches.size(); i++) {
-    const auto& entry = *matches[i];
+  const auto first = matches.size() > args.limit ? matches.size() - args.limit : 0_sz;
+  auto out = std::string();
+  for (const auto* entry : std::span(matches).subspan(first)) {
     out += fmt::format(
       "{} {} {} {}",
-      entry.id,
-      local_time_text(entry.wall_time),
-      severity_letter(entry.type),
-      one_line(entry.title, entry.title.size())
+      entry->id,
+      local_time_text(entry->wall_time),
+      severity_letter(entry->type),
+      one_line(entry->title, entry->title.size())
     );
-    if (entry.repeat_count > 1) {
-      out += fmt::format(" (x{})", entry.repeat_count);
+    if (entry->repeat_count > 1) {
+      out += fmt::format(" (x{})", entry->repeat_count);
     }
+
     out += '\n';
   }
 
-  const auto last_id = history.empty() ? after_id : std::max(after_id, history.back().id);
+  const auto last_id = history.empty() ? args.since_id : std::max(args.since_id, history.back().id);
   out += fmt::format("last_id {}", last_id);
 
-  return McpResult::ok(std::move(out));
+  return out;
 }
 
 static auto guide_dir() -> std::filesystem::path {
@@ -273,31 +370,29 @@ static auto guide_dir() -> std::filesystem::path {
 }
 
 static auto guide_topics() -> std::vector<std::pair<std::string, std::string>> {
-  std::vector<std::pair<std::string, std::string>> topics;
+  auto topics = std::vector<std::pair<std::string, std::string>>();
 
-  std::error_code error;
+  auto error = std::error_code();
   for (const auto& entry : std::filesystem::directory_iterator(guide_dir(), error)) {
     if (!entry.is_regular_file() || entry.path().extension() != ".md") {
       continue;
     }
 
-    std::string heading;
     const auto content = File::to_string(entry.path());
-    const auto line_end = content.find('\n');
-    heading = content.substr(0, line_end);
-    while (!heading.empty() && (heading.front() == '#' || heading.front() == ' ')) {
-      heading.erase(heading.begin());
-    }
-
-    topics.emplace_back(entry.path().stem().string(), heading);
+    const auto heading = std::string_view(content).substr(0, content.find_first_of("\r\n"));
+    topics.emplace_back(
+      entry.path().stem().string(),
+      heading.substr(std::min(heading.find_first_not_of("# "), heading.size()))
+    );
   }
 
   std::ranges::sort(topics);
+
   return topics;
 }
 
 static auto topic_list(std::span<const std::pair<std::string, std::string>> topics) -> std::string {
-  std::string out;
+  auto out = std::string();
   for (const auto& [name, heading] : topics) {
     out += fmt::format("{}: {}\n", name, heading);
   }
@@ -305,38 +400,154 @@ static auto topic_list(std::span<const std::pair<std::string, std::string>> topi
   return out;
 }
 
-static auto editor_guide(Editor&, const McpArgs& args) -> McpResult {
+struct EditorGuideArgs {
+  std::string topic = {};
+
+  auto declare(this auto& self, auto& args) -> void {
+    args.optional("topic", self.topic, "guide topic, omit to list all");
+  }
+};
+
+static auto editor_guide(Editor&, const EditorGuideArgs& args) -> ToolResult {
   ZoneScoped;
 
-  const auto topic = args.opt_str("topic");
-  if (!topic) {
-    return McpResult::error(topic.error());
-  }
-
   const auto topics = guide_topics();
-  if (!topic->has_value()) {
-    return McpResult::ok("guide topics:\n" + topic_list(topics));
+  if (args.topic.empty()) {
+    return "guide topics:\n" + topic_list(topics);
   }
 
-  const auto name = topic->value();
-  const auto is_valid_name = !name.empty() && std::ranges::all_of(name, [](char c) {
-    return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-';
-  });
-
-  const auto is_known = is_valid_name &&
-                        std::ranges::any_of(topics, [&](const auto& item) { return item.first == name; });
+  const auto is_known = std::ranges::any_of(topics, [&args](const auto& item) { return item.first == args.topic; });
   if (!is_known) {
-    return McpResult::error(fmt::format("unknown topic '{}', valid topics:\n{}", name, topic_list(topics)));
+    return std::unexpected(fmt::format("unknown topic '{}', valid topics:\n{}", args.topic, topic_list(topics)));
   }
 
-  const auto path = guide_dir() / fmt::format("{}.md", name);
-  const auto content = File::try_to_string(path);
+  const auto content = File::try_to_string(guide_dir() / fmt::format("{}.md", args.topic));
   if (!content) {
-    return McpResult::error(fmt::format("could not read the guide '{}'", name));
+    return std::unexpected(fmt::format("could not read the guide '{}'", args.topic));
   }
 
-  return McpResult::ok(content.value());
+  return *content;
 }
+
+struct EditorSelectArgs : SceneArgs {
+  option<flecs::entity> entity = nullopt;
+  option<UUID> asset = nullopt;
+  option<ExistingPath> path = nullopt;
+
+  auto declare(this auto& self, auto& args) -> void {
+    self.SceneArgs::declare(args);
+    args.optional("entity", self.entity, "entity path or #id, in the scene argument's scene");
+    args.optional("asset", self.asset, "asset uuid or path, selects the file it was imported from");
+    args.optional("path", self.path, "project file or folder");
+  }
+
+  auto aim(this const EditorSelectArgs& self, Editor&) -> AgentAim {
+    if (self.entity.has_value()) {
+      return aim_at(*self.scene.editor_scene, *self.entity);
+    }
+
+    if (self.asset.has_value()) {
+      return aim_at(*self.asset);
+    }
+
+    return self.path.has_value() ? aim_at(self.path->path) : AgentAim{};
+  }
+};
+
+static auto select_file(Editor& editor, const std::filesystem::path& path) -> std::string {
+  editor.get_context().reset(EditorContext::Type::File, path.string());
+
+  return fmt::format("selected file {}", project_relative_text(editor, path));
+}
+
+static auto select_asset(Editor& editor, const UUID& uuid) -> ToolResult {
+  auto source = std::filesystem::path();
+  if (const auto asset = App::mod<AssetManager>().get_asset(uuid)) {
+    source = asset->source_path;
+  }
+
+  if (source.empty()) {
+    return std::unexpected("the asset has no file of its own to select");
+  }
+
+  return select_file(editor, App::get_vfs().to_physical(source));
+}
+
+static auto editor_select(Editor& editor, const EditorSelectArgs& args) -> ToolResult {
+  ZoneScoped;
+
+  const auto given = args.entity.has_value() + args.asset.has_value() + args.path.has_value();
+  if (given > 1) {
+    return std::unexpected("give an entity, an asset or a path, not several");
+  }
+
+  if (args.path.has_value()) {
+    return select_file(editor, args.path->path);
+  }
+
+  if (args.asset.has_value()) {
+    return select_asset(editor, *args.asset);
+  }
+
+  if (args.entity.has_value()) {
+    std::ignore = focus_scene(editor, *args.scene.editor_scene);
+    editor.get_context().reset(EditorContext::Type::Entity, nullopt, *args.entity);
+
+    return fmt::format("selected {}", entity_ref_text(*args.entity));
+  }
+
+  editor.get_context().reset();
+
+  return std::string("selection cleared");
+}
+
+struct GizmoArgs {
+  option<ViewGizmoMode> mode = nullopt;
+  option<ViewGizmoSpace> space = nullopt;
+  option<bool> snap = nullopt;
+  option<f32> snap_amount = nullopt;
+  option<f32> rotate_snap_amount = nullopt;
+
+  auto declare(this auto& self, auto& args) -> void {
+    args.optional("mode", self.mode, "gizmo mode");
+    args.optional("space", self.space, "gizmo space");
+    args.optional("snap", self.snap, "snap to the step sizes");
+    args.optional("snap_amount", self.snap_amount, "translate and scale step", {.min = 0.0001});
+    args.optional("rotate_snap_amount", self.rotate_snap_amount, "rotation step in degrees", {.min = 0.0001});
+  }
+};
+
+static auto gizmo_text(const ViewGizmoState& state) -> std::string {
+  auto mode_name = std::string_view("bounds");
+  for (const auto& [name, candidate] : ArgEnum<ViewGizmoMode>::VALUES) {
+    if (candidate == state.mode) {
+      mode_name = name;
+    }
+  }
+
+  return fmt::format(
+    "gizmo mode {} space {} snap {} snap_amount {} rotate_snap_amount {}",
+    mode_name,
+    state.space == ViewGizmoSpace::World ? "world" : "local",
+    state.use_snap ? "on" : "off",
+    state.snap_amount,
+    state.rotate_snap_amount
+  );
+}
+
+struct EditorUiArgs {
+  NamedArgs<bool> panels = {};
+  option<Editor::EditorLayout> layout = nullopt;
+  option<bool> fullscreen = nullopt;
+  option<GizmoArgs> gizmo = nullopt;
+
+  auto declare(this auto& self, auto& args) -> void {
+    args.optional("panels", self.panels, "panel name to true or false, names match case-insensitively");
+    args.optional("layout", self.layout, "dock layout, applies on the next frame");
+    args.optional("fullscreen", self.fullscreen, "make the viewport fill the window");
+    args.optional("gizmo", self.gizmo, "transform gizmo of the focused viewport");
+  }
+};
 
 static auto find_panel(Editor& editor, std::string_view name) -> PanelMetadata* {
   for (auto& panel : editor.editor_panel_registry.panel_metadata) {
@@ -349,7 +560,7 @@ static auto find_panel(Editor& editor, std::string_view name) -> PanelMetadata* 
 }
 
 static auto panel_names(Editor& editor) -> std::string {
-  std::string names;
+  auto names = std::string();
   for (const auto& panel : editor.editor_panel_registry.panel_metadata) {
     names += fmt::format("{}{}", names.empty() ? "" : ", ", panel.name);
   }
@@ -358,9 +569,9 @@ static auto panel_names(Editor& editor) -> std::string {
 }
 
 static auto visible_panels(Editor& editor) -> std::string {
-  std::string panels;
+  auto panels = std::string();
   for (const auto& panel : editor.editor_panel_registry.panel_metadata) {
-    if (panel.visible != nullptr && *panel.visible) {
+    if (*panel.visible) {
       panels += fmt::format("{}{}", panels.empty() ? "" : ", ", panel.name);
     }
   }
@@ -368,165 +579,123 @@ static auto visible_panels(Editor& editor) -> std::string {
   return panels.empty() ? "none" : panels;
 }
 
-static auto editor_select(Editor& editor, const McpArgs& args) -> McpResult {
+static auto editor_ui(Editor& editor, const EditorUiArgs& args) -> ToolResult {
   ZoneScoped;
 
-  const auto entity_arg = args.opt_str("entity");
-  if (!entity_arg) {
-    return McpResult::error(entity_arg.error());
-  }
-
-  const auto file_arg = args.opt_str("file");
-  if (!file_arg) {
-    return McpResult::error(file_arg.error());
-  }
-
-  if (entity_arg->has_value() && file_arg->has_value()) {
-    return McpResult::error("give an entity or a file, not both");
-  }
-
-  if (file_arg->has_value()) {
-    const auto path = resolve_project_path(editor, file_arg->value(), true);
-    if (!path) {
-      return McpResult::error(path.error());
-    }
-
-    editor.get_context().reset(EditorContext::Type::File, path->string());
-    return McpResult::ok(fmt::format("selected file {}", project_relative_text(editor, *path)));
-  }
-
-  if (!entity_arg->has_value()) {
-    editor.get_context().reset();
-    return McpResult::ok("selection cleared");
-  }
-
-  const auto target = resolve_scene(editor, args);
-  if (!target) {
-    return McpResult::error(target.error());
-  }
-
-  const auto scene = (*target)->get_scene();
-  const auto entity = resolve_entity(*scene, entity_arg->value());
-  if (!entity) {
-    return McpResult::error(entity.error());
-  }
-
-  std::ignore = focus_scene(editor, **target);
-  editor.get_context().reset(EditorContext::Type::Entity, nullopt, entity.value());
-  return McpResult::ok(fmt::format("selected {}", entity_ref_text(entity.value())));
-}
-
-static auto editor_ui(Editor& editor, const McpArgs& args) -> McpResult {
-  ZoneScoped;
-
-  const auto layout = args.opt_str("layout");
-  if (!layout) {
-    return McpResult::error(layout.error());
-  }
-
-  const auto fullscreen = args.opt_boolean("fullscreen");
-  if (!fullscreen) {
-    return McpResult::error(fullscreen.error());
-  }
-
-  if (layout->has_value() && layout->value() != "classic" && layout->value() != "big_viewport") {
-    return McpResult::error("argument 'layout': expected classic or big_viewport");
-  }
-
-  std::vector<std::pair<PanelMetadata*, bool>> changes;
-  if (args.has("panels")) {
-    const auto panels = args.object("panels");
-    if (!panels) {
-      return McpResult::error(panels.error());
-    }
-
-    simdjson::dom::object object;
-    if (panels->raw().get(object)) {
-      return McpResult::error("argument 'panels': expected an object");
-    }
-
-    for (const auto& field : object) {
-      auto* panel = find_panel(editor, field.key);
-      if (panel == nullptr) {
-        return McpResult::error(fmt::format("no panel '{}', valid panels: {}", field.key, panel_names(editor)));
-      }
-
-      if (field.value.type() != simdjson::dom::element_type::BOOL) {
-        return McpResult::error(fmt::format("panel '{}': expected true or false", field.key));
-      }
-
-      changes.emplace_back(panel, bool(field.value));
+  for (const auto& item : args.panels.items) {
+    if (find_panel(editor, item.first) == nullptr) {
+      return std::unexpected(fmt::format("no panel '{}', valid panels: {}", item.first, panel_names(editor)));
     }
   }
 
-  for (const auto& [panel, is_visible] : changes) {
-    *panel->visible = is_visible;
+  auto* viewport = editor.main_viewport_panel.preferred_viewport();
+  if (args.gizmo.has_value() && viewport == nullptr) {
+    return std::unexpected("no viewport shows a scene, open one with scene_open or scene_focus");
   }
 
-  if (fullscreen->has_value() && fullscreen->value() != editor.main_viewport_panel.is_fullscreen()) {
+  for (const auto& [name, is_visible] : args.panels.items) {
+    *find_panel(editor, name)->visible = is_visible;
+  }
+
+  if (args.fullscreen.has_value() && *args.fullscreen != editor.main_viewport_panel.is_fullscreen()) {
     editor.main_viewport_panel.toggle_fullscreen();
   }
 
-  if (layout->has_value()) {
-    editor.pending_layout = layout->value() == "classic" ? Editor::EditorLayout::Classic
-                                                         : Editor::EditorLayout::BigViewport;
+  if (args.layout.has_value()) {
+    editor.pending_layout = *args.layout;
   }
 
-  return McpResult::ok(
-    fmt::format(
-      "visible panels: {}\nfullscreen viewport: {}{}",
-      visible_panels(editor),
-      editor.main_viewport_panel.is_fullscreen() ? "on" : "off",
-      layout->has_value() ? fmt::format("\nlayout {} applies on the next frame", layout->value()) : std::string()
-    )
+  auto out = fmt::format(
+    "visible panels: {}\nfullscreen viewport: {}",
+    visible_panels(editor),
+    editor.main_viewport_panel.is_fullscreen() ? "on" : "off"
   );
+  if (args.gizmo.has_value()) {
+    const auto& gizmo = *args.gizmo;
+    out += "\n" +
+           gizmo_text(
+             viewport->set_gizmo(gizmo.mode, gizmo.space, gizmo.snap, gizmo.snap_amount, gizmo.rotate_snap_amount)
+           );
+  }
+
+  return out;
 }
 
-static auto step_history(Editor& editor, const McpArgs& args, bool is_undo) -> McpResult {
+enum class HistoryAction : u8 { Undo, Redo };
+
+template <>
+struct ArgEnum<HistoryAction> {
+  constexpr static std::pair<std::string_view, HistoryAction> VALUES[] = {
+    {"undo", HistoryAction::Undo},
+    {"redo", HistoryAction::Redo},
+  };
+};
+
+struct EditorHistoryArgs {
+  HistoryAction action = HistoryAction::Undo;
+  u32 count = 1;
+
+  auto declare(this auto& self, auto& args) -> void {
+    args.required("action", self.action, "step back or forward through the edit history");
+    args.optional("count", self.count, "how many edits to step", {.min = 1, .max = 100});
+  }
+};
+
+static auto editor_history(Editor& editor, const EditorHistoryArgs& args) -> ToolResult {
   ZoneScoped;
 
-  const auto count_arg = args.opt_integer("count");
-  if (!count_arg) {
-    return McpResult::error(count_arg.error());
-  }
-
-  const auto count = std::clamp<i64>(count_arg->value_or(1), 1, 100);
-  auto& history = *editor.undo_redo_system;
-  std::string out;
-  for (i64 i = 0; i < count; i++) {
+  const auto is_undo = args.action == HistoryAction::Undo;
+  const auto& history = *editor.undo_redo_system;
+  auto out = std::string();
+  auto steps = 0_u32;
+  while (steps < args.count) {
     const auto& stack = is_undo ? history.get_undo_stack() : history.get_redo_stack();
     if (stack.empty()) {
       break;
     }
 
-    const auto id = stack.back()->get_id();
-    if (!(is_undo ? history.undo() : history.redo())) {
+    const auto label = std::string(stack.back()->get_id());
+    if (!(is_undo ? editor.undo() : editor.redo())) {
       break;
     }
 
-    out += fmt::format("{} {}\n", is_undo ? "undid" : "redid", id);
+    out += fmt::format("{} {}\n", is_undo ? "undid" : "redid", label);
+    steps += 1;
   }
 
-  if (out.empty()) {
-    return McpResult::ok(is_undo ? "nothing to undo" : "nothing to redo");
+  if (steps < args.count) {
+    out += fmt::format("nothing more to {}\n", is_undo ? "undo" : "redo");
   }
 
-  out.pop_back();
-  return McpResult::ok(std::move(out));
+  return out;
 }
 
-static auto wait_text(std::string_view what, i64 elapsed_ms) -> std::string {
-  return fmt::format("idle after {} ms: {}", elapsed_ms, what);
-}
+enum class WaitTarget : u8 { Jobs, Assets, Scripts };
+
+template <>
+struct ArgEnum<WaitTarget> {
+  constexpr static std::pair<std::string_view, WaitTarget> VALUES[] = {
+    {"jobs", WaitTarget::Jobs},
+    {"assets", WaitTarget::Assets},
+    {"scripts", WaitTarget::Scripts},
+  };
+};
+
+struct EditorWaitArgs {
+  std::vector<WaitTarget> targets = {};
+  u32 timeout_ms = 30000;
+
+  auto declare(this auto& self, auto& args) -> void {
+    args.optional("for", self.targets, "what to wait for, default all of them");
+    args.optional("timeout_ms", self.timeout_ms, "give up after this long", {.min = 1, .max = 600000});
+  }
+};
 
 static auto is_jobs_idle() -> bool {
-  for (const auto& [name, is_running] : App::get_job_manager().get_tracker().get_status()) {
-    if (is_running && name != "Completion callback") {
-      return false;
-    }
-  }
+  auto names = std::vector<std::string>();
+  App::get_job_manager().get_tracker().active_names(names);
 
-  return true;
+  return std::ranges::all_of(names, [](const std::string& name) { return name == "Completion callback"; });
 }
 
 static auto is_assets_idle(Editor& editor) -> bool {
@@ -539,265 +708,190 @@ static auto is_scripts_idle(Editor& editor) -> bool {
   return !editor.csharp_scripts.is_building() && !editor.csharp_scripts.is_loading();
 #else
   std::ignore = editor;
+
   return true;
 #endif
 }
 
-static auto editor_wait(Editor& editor, const McpArgs& args) -> McpResult {
-  ZoneScoped;
+// names the targets that are still busy
+static auto busy_targets(Editor& editor, const EditorWaitArgs& args) -> std::string {
+  const auto is_waited_for = [&args](const WaitTarget target) {
+    return args.targets.empty() || std::ranges::contains(args.targets, target);
+  };
 
-  const auto timeout_arg = args.opt_integer("timeout_ms");
-  if (!timeout_arg) {
-    return McpResult::error(timeout_arg.error());
+  auto names = std::string();
+  if (is_waited_for(WaitTarget::Jobs) && !is_jobs_idle()) {
+    names += " jobs";
   }
 
-  bool is_jobs = false;
-  bool is_assets = false;
-  bool is_scripts = false;
-  if (args.has("for")) {
-    const auto list = args.array("for");
-    if (!list) {
-      return McpResult::error(list.error());
-    }
-
-    for (const auto& item : *list) {
-      std::string_view name;
-      if (item.get(name)) {
-        return McpResult::error("argument 'for': expected strings");
-      }
-
-      if (name == "jobs") {
-        is_jobs = true;
-      } else if (name == "assets") {
-        is_assets = true;
-      } else if (name == "scripts") {
-        is_scripts = true;
-      } else if (name == "all") {
-        is_jobs = is_assets = is_scripts = true;
-      } else {
-        return McpResult::error("argument 'for': expected jobs, assets, scripts or all");
-      }
-    }
+  if (is_waited_for(WaitTarget::Assets) && !is_assets_idle(editor)) {
+    names += " assets";
   }
 
-  if (!is_jobs && !is_assets && !is_scripts) {
-    is_jobs = is_assets = is_scripts = true;
+  if (is_waited_for(WaitTarget::Scripts) && !is_scripts_idle(editor)) {
+    names += " scripts";
   }
 
-  const auto timeout_ms = std::clamp<i64>(timeout_arg->value_or(30000), 1, 600000);
-  const auto started = std::chrono::steady_clock::now();
-  std::string what;
-  what += is_jobs ? "jobs " : "";
-  what += is_assets ? "assets " : "";
-  what += is_scripts ? "scripts " : "";
-  what.pop_back();
-
-  return McpResult::pending(
-    [&editor, is_jobs, is_assets, is_scripts, timeout_ms, started, what]() -> option<McpResult> {
-      editor.notification_system.drain_pending();
-      const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                             std::chrono::steady_clock::now() - started
-      )
-                             .count();
-
-      std::string busy;
-      busy += is_jobs && !is_jobs_idle() ? "jobs " : "";
-      busy += is_assets && !is_assets_idle(editor) ? "assets " : "";
-      busy += is_scripts && !is_scripts_idle(editor) ? "scripts " : "";
-      if (busy.empty()) {
-        return McpResult::ok(wait_text(what, elapsed));
-      }
-
-      if (elapsed >= timeout_ms) {
-        busy.pop_back();
-        return McpResult::error(fmt::format("still busy after {} ms: {}", elapsed, busy));
-      }
-
-      return nullopt;
-    }
-  );
+  return names;
 }
 
-static auto console_exec(Editor& editor, const McpArgs& args) -> McpResult {
+static auto editor_wait(Editor& editor, const EditorWaitArgs& args) -> ToolResult {
   ZoneScoped;
 
-  const auto command = args.str("command");
-  if (!command) {
-    return McpResult::error(command.error());
-  }
+  const auto started = std::chrono::steady_clock::now();
 
-  if (command->empty()) {
-    return McpResult::error("the command is empty");
-  }
+  return McpResult::pending([&editor, args, started]() -> option<ToolAnswer> {
+    editor.notification_system.drain_pending();
 
-  auto* viewport = editor.main_viewport_panel.get_focused_viewport();
-  if (viewport == nullptr) {
-    const auto visible = editor.main_viewport_panel.get_visible_viwports();
-    for (auto* candidate : visible) {
-      if (candidate->get_scene() != nullptr) {
-        viewport = candidate;
-        break;
-      }
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now() - started
+    );
+    const auto busy = busy_targets(editor, args);
+    if (busy.empty()) {
+      return ToolAnswer(McpContent(fmt::format("idle after {} ms", elapsed.count())));
     }
+
+    if (elapsed.count() >= args.timeout_ms) {
+      return std::unexpected(fmt::format("still busy after {} ms:{}", elapsed.count(), busy));
+    }
+
+    return nullopt;
+  });
+}
+
+struct ConsoleExecArgs {
+  std::string command = {};
+
+  auto declare(this auto& self, auto& args) -> void { args.required("command", self.command, "console command line"); }
+
+  auto aim(this const ConsoleExecArgs& self, Editor&) -> AgentAim { return {.subject = self.command}; }
+};
+
+static auto console_exec(Editor& editor, const ConsoleExecArgs& args) -> ToolResult {
+  ZoneScoped;
+
+  if (args.command.empty()) {
+    return std::unexpected("the command is empty");
   }
 
-  if (viewport == nullptr) {
-    return McpResult::error("no viewport is open, the console lives in a viewport");
+  auto* console = App::mod<ImGuiRenderer>().get_console();
+  if (console == nullptr) {
+    return std::unexpected("the console is not available");
   }
 
-  const auto lines = viewport->execute_console(*command);
-  if (lines.empty()) {
-    return McpResult::ok("ok, the command logged nothing");
-  }
+  const auto* scene = active_scene(editor);
+  auto* scene_cvars = scene != nullptr && scene->is_valid() ? &scene->get_scene()->renderer_cvar.system : nullptr;
 
-  std::string out;
-  for (const auto& line : lines) {
+  auto out = std::string();
+  for (const auto& line : console->execute(args.command, scene_cvars)) {
     out += line;
     out += '\n';
   }
 
-  out.pop_back();
-  return McpResult::ok(std::move(out));
+  return out.empty() ? "ok, the command logged nothing" : out;
 }
 
 auto register_editor_tools(McpServer& server) -> void {
   ZoneScoped;
 
-  server.add_tool(
-    McpTool{
+  add_tool(
+    server,
+    {
       .name = "editor_state",
       .title = "Editor state",
-      .description = "Summary of the live editor: project, open scenes, selection, visible panels, running jobs, "
-                     "asset scan, script state, undo depth and recent warnings. Call this first to orient.",
-      .input_schema = SchemaBuilder{}.build(),
+      .description = "Summary of the live editor as JSON: the project, open scenes, selection, visible panels, running "
+                     "jobs, asset scan, script state, undo and redo depth and the latest warnings. Call this first to "
+                     "orient.",
       .is_read_only = true,
       .is_idempotent = true,
-      .handler = [&server](Editor& editor, const McpArgs&) -> McpResult {
-        return McpResult::ok(editor_state(editor, server));
-      },
-    }
+    },
+    editor_state
   );
 
-  server.add_tool(
-    McpTool{
-      .name = "log_read",
-      .title = "Read editor log",
-      .description = "Reads the editor log, one line per entry: id, time, severity (I, W or E) and text. Ends with "
-                     "'last_id N', pass it as since_id to read only newer entries.",
-      .input_schema =
-        SchemaBuilder{}
-          .integer("since_id", "only entries with an id greater than this", false, 0)
-          .string("min_severity", "lowest severity to include, default info", false, {"info", "warn", "error"})
-          .string("filter", "case-insensitive substring the text must contain", false)
-          .integer("limit", "newest entries to return, default 100", false, 1, LOG_MAX_LIMIT)
-          .build(),
-      .is_read_only = true,
-      .is_idempotent = true,
-      .handler = log_read,
-    }
-  );
-
-  server.add_tool(
-    McpTool{
+  add_tool(
+    server,
+    {
       .name = "editor_guide",
       .title = "Editor guide",
       .description = "Workflow guides for driving the editor. Without a topic it lists the topics, with one it "
                      "returns that guide. Read the relevant guide before a multi-step job.",
-      .input_schema = SchemaBuilder{}.string("topic", "guide topic, omit to list all", false).build(),
       .is_read_only = true,
       .is_idempotent = true,
-      .handler = editor_guide,
-    }
+    },
+    editor_guide
   );
 
-  server.add_tool(
-    McpTool{
+  add_tool(
+    server,
+    {
       .name = "editor_select",
       .title = "Select",
-      .description = "Sets the editor selection the inspector shows. Give an entity (path or #id, in the scene "
-                     "argument's scene) or a project-relative file. With neither the selection is cleared.",
-      .input_schema = SchemaBuilder{}
-                        .string("entity", "entity path or #id", false)
-                        .string("file", "project-relative file path", false)
-                        .scene()
-                        .build(),
+      .description = "Sets the editor selection the inspector shows to an entity, an asset's file or a project path. "
+                     "With none of them the selection is cleared.",
       .is_idempotent = true,
-      .handler = editor_select,
-    }
+    },
+    editor_select
   );
 
-  server.add_tool(
-    McpTool{
+  add_tool(
+    server,
+    {
       .name = "editor_ui",
       .title = "Editor UI",
-      .description = "Shows or hides editor panels, switches the dock layout and toggles the fullscreen viewport. "
-                     "Returns the visible panels.",
-      .input_schema = SchemaBuilder{}
-                        .object(
-                          "panels",
-                          "panel name to true or false, names match case-insensitively",
-                          "{\"type\":\"object\",\"additionalProperties\":{\"type\":\"boolean\"}}",
-                          false
-                        )
-                        .string("layout", "dock layout", false, {"classic", "big_viewport"})
-                        .boolean("fullscreen", "make the viewport fill the window", false)
-                        .build(),
+      .description = "Shows or hides editor panels, switches the dock layout, toggles the fullscreen viewport and sets "
+                     "the transform gizmo. Returns the visible panels and the gizmo state when it was given.",
       .is_idempotent = true,
-      .handler = editor_ui,
-    }
+    },
+    editor_ui
   );
 
-  server.add_tool(
-    McpTool{
-      .name = "editor_undo",
-      .title = "Undo",
-      .description = "Undoes the last edits and returns the id of each. Play scene edits are never in the history.",
-      .input_schema = SchemaBuilder{}.integer("count", "how many to undo, default 1", false, 1, 100).build(),
-      .handler = [](Editor& editor, const McpArgs& args) -> McpResult { return step_history(editor, args, true); },
-    }
+  add_tool(
+    server,
+    {
+      .name = "editor_history",
+      .title = "Undo or redo",
+      .description = "Steps back or forward through the edit history and returns the label of each edit. Play scene "
+                     "edits are never in the history.",
+    },
+    editor_history
   );
 
-  server.add_tool(
-    McpTool{
-      .name = "editor_redo",
-      .title = "Redo",
-      .description = "Redoes undone edits and returns the id of each.",
-      .input_schema = SchemaBuilder{}.integer("count", "how many to redo, default 1", false, 1, 100).build(),
-      .handler = [](Editor& editor, const McpArgs& args) -> McpResult { return step_history(editor, args, false); },
-    }
-  );
-
-  server.add_tool(
-    McpTool{
+  add_tool(
+    server,
+    {
       .name = "editor_wait",
       .title = "Wait for idle",
       .description = "Waits until background work is done: jobs (imports, saves, cooks), assets (asset scan and "
-                     "project open) or scripts (C# build and load). Default is all of them.",
-      .input_schema = SchemaBuilder{}
-                        .array(
-                          "for",
-                          "what to wait for: jobs, assets, scripts or all",
-                          R"({"type":"string","enum":["jobs","assets","scripts","all"]})",
-                          false
-                        )
-                        .integer("timeout_ms", "give up after this long, default 30000", false, 1, 600000)
-                        .build(),
+                     "project open) or scripts (C# build and load).",
       .is_read_only = true,
       .is_idempotent = true,
       .timeout_ms = 600000,
-      .handler = editor_wait,
-    }
+    },
+    editor_wait
   );
 
-  server.add_tool(
-    McpTool{
+  add_tool(
+    server,
+    {
+      .name = "log_read",
+      .title = "Read editor log",
+      .description = "Reads the editor log, one line per entry: id, time, severity (I, W or E) and text. Ends with "
+                     "'last_id N', pass it as since_id to read only newer entries.",
+      .is_read_only = true,
+      .is_idempotent = true,
+    },
+    log_read
+  );
+
+  add_tool(
+    server,
+    {
       .name = "console_exec",
       .title = "Run console command",
-      .description = "Runs a runtime console command (a cvar name with an optional value, help, clear) in the focused "
-                     "or first viewport and returns the lines it logged.",
-      .input_schema = SchemaBuilder{}.string("command", "console command line", true).build(),
-      .handler = console_exec,
-    }
+      .description = "Runs a runtime console command (a cvar name with an optional value, help, clear) against the "
+                     "active scene's settings and returns the lines it logged.",
+    },
+    console_exec
   );
 }
 } // namespace ox

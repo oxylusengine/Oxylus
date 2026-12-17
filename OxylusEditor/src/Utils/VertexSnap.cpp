@@ -80,12 +80,18 @@ static auto is_box_near_cursor(
 // collision positions are the only CPU-side copy of a mesh's vertices, skinned meshes give their bind pose
 template <typename Func>
 static auto for_each_mesh_vertex(const MeshComponent& mesh, const glm::mat4& world, Func&& func) -> void {
-  auto model = App::mod<AssetManager>().get_model(mesh.model_uuid);
-  if (!model || mesh.mesh_index >= model->collision_meshes.size() || !model->is_mesh_ready(mesh.mesh_index)) {
+  auto model = mesh.model_uuid.get();
+  if (!model || !model->is_mesh_ready(mesh.mesh_index)) {
     return;
   }
 
-  for (const auto& position : model->collision_meshes[mesh.mesh_index].positions) {
+  // null when the mesh has no triangles to give. The first call for a pack's mesh decodes it
+  const auto collision = model->collision_mesh(mesh.mesh_index);
+  if (!collision) {
+    return;
+  }
+
+  for (const auto& position : collision->positions) {
     func(glm::vec3(world * glm::vec4(position, 1.0f)));
   }
 }
@@ -293,13 +299,14 @@ auto VertexSnap::update(this VertexSnap& self, const Context& context) -> bool {
     const auto parent = selected_entity.parent();
     const auto parent_world = parent != flecs::entity::null() ? Scene::get_world_transform(parent) : glm::mat4(1.0f);
 
-    auto moved_tc = *tc;
-    moved_tc.position += glm::vec3(glm::inverse(parent_world) * glm::vec4(delta_world, 0.0f));
+    // written here rather than left to the command, a drag merges into the last command and merged ones don't run
+    const auto old_tc = *tc;
+    tc->position += glm::vec3(glm::inverse(parent_world) * glm::vec4(delta_world, 0.0f));
+    selected_entity.modified<TransformComponent>();
     App::mod<Editor>().undo_redo_system->execute_command<ComponentChangeCommand<TransformComponent>>(
       selected_entity,
-      tc,
+      old_tc,
       *tc,
-      moved_tc,
       "vertex snap"
     );
   }

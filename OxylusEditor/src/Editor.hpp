@@ -1,9 +1,12 @@
 #pragma once
 
 #include <atomic>
+#include <string>
+#include <vector>
 #include <vir/Fwd.hpp>
 
 #include "Core/EventSystem.hpp"
+#include "Mcp/AgentCursor.hpp"
 #include "Mcp/McpServer.hpp"
 #include "Panels/EditorPanelRegistry.hpp"
 #include "Panels/MainViewportPanel.hpp"
@@ -15,6 +18,7 @@
 #include "Utils/EditorContext.hpp"
 #include "Utils/EditorTheme.hpp"
 #include "Utils/Notification.hpp"
+#include "Utils/RmlLiveReload.hpp"
 #include "Utils/SceneManager.hpp"
 #include "Utils/ThumbnailManager.hpp"
 
@@ -76,8 +80,10 @@ public:
   std::unique_ptr<UndoRedoSystem> undo_redo_system = nullptr;
 
   NotificationSystem notification_system = {};
+  RmlLiveReload rml_live_reload = {};
 
   McpServer mcp_server = {};
+  AgentCursor agent_cursor = {};
 
 #ifdef OX_DOTNET
   CSharpScripts csharp_scripts;
@@ -98,6 +104,7 @@ public:
   auto new_scene(this Editor& self) -> EditorScene*;
 
   // Loads the scene from the path and appends the scene to the first viewport panel
+  // focuses the scene when the file is already open
   auto open_scene(this Editor& self, const std::filesystem::path& path) -> std::expected<EditorScene*, std::string>;
 
   auto open_scene_file_dialog() -> void;
@@ -107,6 +114,10 @@ public:
     -> std::expected<std::shared_ptr<AsyncResult<std::filesystem::path>>, std::string>;
 
   auto get_context() -> EditorContext& { return editor_context; }
+
+  // false when there is nothing left to step
+  auto undo(this Editor& self) -> bool;
+  auto redo(this Editor& self) -> bool;
 
   auto get_selected_scene() -> Scene* {
     auto* sh_scene = editor_panel_registry.get<SceneHierarchyPanel>().get_scene();
@@ -136,6 +147,10 @@ private:
   // the optional test cook runs on a worker, one at a time
   std::atomic<bool> cooking_assets = false;
 
+  // names of jobs with a spinner up, and this frame's scratch to diff them against
+  std::vector<std::string> loading_job_names = {};
+  std::vector<std::string> active_job_names = {};
+
   auto save_project(const std::string& path) -> void;
 
   // Points the terrain at an edits asset (creating one next to the scene the first time it is
@@ -144,8 +159,5 @@ private:
 
   auto draw_menubar(this Editor& self) -> void;
   void draw_bottom_toolbar(this Editor& self, float height);
-
-  auto undo() const -> void;
-  auto redo() const -> void;
 };
 } // namespace ox

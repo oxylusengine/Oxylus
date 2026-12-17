@@ -1,9 +1,12 @@
 #pragma once
 
+#include <cmath>
 #include <filesystem>
+#include <fmt/core.h>
 #include <glm/gtx/quaternion.hpp>
 #include <span>
 #include <sstream>
+#include <type_traits>
 
 #include "Utils/StringUtils.hpp"
 
@@ -15,6 +18,13 @@ struct JsonWriter {
   bool first_element = true;
   bool has_key = false;
   bool is_pretty = true;
+
+  static auto compact() -> JsonWriter {
+    auto writer = JsonWriter();
+    writer.is_pretty = false;
+
+    return writer;
+  }
 
   void indent() {
     for (u32 i = 0; i < depth; ++i) {
@@ -151,7 +161,16 @@ struct JsonWriter {
   template <typename T>
   void new_value(T&& value) {
     new_element();
-    stream << std::forward<T>(value);
+    if constexpr (std::is_floating_point_v<std::remove_cvref_t<T>>) {
+      // the shortest text that reads back as the same value, json has none for what isn't finite
+      if (std::isfinite(value)) {
+        stream << fmt::format("{}", value);
+      } else {
+        stream << "null";
+      }
+    } else {
+      stream << std::forward<T>(value);
+    }
   }
 
   JsonWriter& operator=(f64 value) {

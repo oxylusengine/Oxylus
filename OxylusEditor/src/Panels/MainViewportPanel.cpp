@@ -19,8 +19,8 @@ auto MainViewportPanel::init(this MainViewportPanel& self) -> void {
   self.app_close_handler = event_system
                              .subscribe<AppCloseEvent>([&self](const AppCloseEvent& e) {
                                for (auto& v : self.viewport_panels) {
-                                 if (v->get_scene()->is_playing()) {
-                                   v->get_scene()->stop();
+                                 if (auto* scene = v->get_scene(); scene && scene->is_playing()) {
+                                   scene->stop();
                                  }
                                }
                              })
@@ -126,13 +126,20 @@ auto MainViewportPanel::preferred_viewport(this const MainViewportPanel& self) -
     return focused;
   }
 
+  ViewportPanel* open = nullptr;
   for (const auto& viewport : self.viewport_panels) {
-    if (viewport != nullptr && viewport->visible && viewport->get_scene() != nullptr) {
+    if (viewport == nullptr || !viewport->visible || viewport->get_scene() == nullptr) {
+      continue;
+    }
+
+    if (viewport->is_on_screen()) {
       return viewport.get();
     }
+
+    open = open != nullptr ? open : viewport.get();
   }
 
-  return nullptr;
+  return open;
 }
 
 auto MainViewportPanel::get_visible_viwports(this const MainViewportPanel& self) -> std::vector<ViewportPanel*> {
@@ -340,11 +347,9 @@ void MainViewportPanel::drag_drop(this MainViewportPanel& self) {
       const auto* payload = PayloadData::from_payload(imgui_payload);
       const auto path = payload->get_path();
       if (path.extension() == ".oxscene") {
-        App::defer_to_next_frame([&self, path] {
-          auto& editor = App::mod<Editor>();
-          auto scene_id = editor.scene_manager.load_scene(path);
-          if (scene_id.has_value()) {
-            self.add_new_scene(editor.scene_manager.get_scene(scene_id.value()));
+        App::defer_to_next_frame([path] {
+          if (const auto opened = App::mod<Editor>().open_scene(path); !opened) {
+            OX_LOG_ERROR("{}", opened.error());
           }
         });
       }

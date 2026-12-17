@@ -26,7 +26,7 @@ asset sidecars and the asset registry follow the file.
 
 ## Scenes and play
 
-Use `scene_list` for the open scenes and `scene_play` to run one. Read the
+`editor_state` lists the open scenes and `scene_play` runs one. Read the
 `play-and-debug` guide before debugging a running scene.
 
 ## More topics

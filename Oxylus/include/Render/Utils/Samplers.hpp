@@ -12,6 +12,16 @@ inline const vir::SamplerInfo NearestSamplerClamped = {
   .address_mode_w = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
 };
 
+inline const vir::SamplerInfo MinReductionSamplerClamped = {
+  .mag_filter = VK_FILTER_LINEAR,
+  .min_filter = VK_FILTER_LINEAR,
+  .mipmap_mode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+  .address_mode_u = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+  .address_mode_v = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+  .address_mode_w = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+  .reduction_mode = VK_SAMPLER_REDUCTION_MODE_MIN,
+};
+
 inline const vir::SamplerInfo NearestSamplerRepeated = {
   .mag_filter = VK_FILTER_NEAREST,
   .min_filter = VK_FILTER_NEAREST,

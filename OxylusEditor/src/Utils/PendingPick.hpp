@@ -3,6 +3,7 @@
 #include <expected>
 #include <vulkan/vulkan_core.h>
 
+#include "Core/Types.hpp"
 #include "Render/Fwd.hpp"
 
 namespace ox {
@@ -10,6 +11,9 @@ struct PendingPick {
   BufferID buffer = BufferID::Invalid;
   vir::SubmitTicket ticket = {};
   bool pending = false;
+  // the last pick was read back into `texel`, which is ~0 where nothing is. Not an option, that has ~0 as its flag
+  bool is_resolved = false;
+  u32 texel = ~0_u32;
 
   auto request(this PendingPick& self) -> bool {
     if (self.pending) {
@@ -18,6 +22,9 @@ struct PendingPick {
 
     self.ticket = {};
     self.pending = true;
+    self.is_resolved = false;
+    self.texel = ~0_u32;
+
     return true;
   }
 

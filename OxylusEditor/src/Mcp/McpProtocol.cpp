@@ -1,5 +1,6 @@
 #include "Mcp/McpProtocol.hpp"
 
+#include <algorithm>
 #include <array>
 #include <fmt/format.h>
 #include <simdjson.h>
@@ -37,14 +38,17 @@ constexpr static i32 ERR_INVALID_PARAMS = -32602;
 constexpr static i32 ERR_HEADER_MISMATCH = -32020;
 constexpr static i32 ERR_UNSUPPORTED_VERSION = -32022;
 
-static auto is_legacy_version(std::string_view version) -> bool {
-  for (const auto legacy : LEGACY_VERSIONS) {
-    if (legacy == version) {
-      return true;
-    }
-  }
+struct Request {
+  // as json text, "null" for a notification
+  std::string id = "null";
+  std::string_view method = {};
+  option<simdjson::dom::object> params = nullopt;
+  // speaks the stateless protocol, which repeats its version in every request
+  bool is_modern = false;
+};
 
-  return false;
+static auto is_legacy_version(std::string_view version) -> bool {
+  return std::ranges::contains(LEGACY_VERSIONS, version);
 }
 
 static auto begin_response(JsonWriter& writer, std::string_view id) -> void {
@@ -121,319 +125,296 @@ static auto id_to_json(simdjson::dom::element id) -> option<std::string> {
 }
 
 static auto write_tool(JsonWriter& writer, const McpTool& tool) -> void {
+  const auto& info = tool.info;
   writer.begin_obj();
-  writer.key("name");
-  writer.str(tool.name);
-  writer.key("title");
-  writer.str(tool.title);
-  writer.key("description");
-  writer.str(tool.description);
+  writer["name"] = info.name;
+  writer["title"] = info.title;
+  writer["description"] = info.description;
   writer.key("inputSchema");
-  writer.raw(tool.input_schema.empty() ? R"({"type":"object","properties":{}})" : tool.input_schema);
+  writer.raw(tool.input_schema);
   writer.key("annotations");
   writer.begin_obj();
-  writer["readOnlyHint"] = tool.is_read_only;
-  writer["destructiveHint"] = tool.is_destructive;
-  writer["idempotentHint"] = tool.is_idempotent;
+  writer["readOnlyHint"] = info.is_read_only;
+  writer["destructiveHint"] = info.is_destructive;
+  writer["idempotentHint"] = info.is_idempotent;
   writer["openWorldHint"] = false;
   writer.end_obj();
   writer.end_obj();
 }
 
-static auto join_names(std::span<const std::string> names) -> std::string {
-  std::string out;
-  for (usize i = 0; i < names.size(); i++) {
-    if (i > 0) {
-      out += ", ";
-    }
-
-    out += names[i];
-  }
-
-  return out;
+static auto write_cache_hints(JsonWriter& writer) -> void {
+  writer["ttlMs"] = 60000;
+  writer["cacheScope"] = "private";
 }
 
-static auto handle_tools_call(
-  simdjson::dom::object params, std::string_view id, bool is_modern, std::span<const McpToolEntry> tools
-) -> McpReply {
-  std::string_view tool_name;
-  if (params.at_key("name").get(tool_name)) {
-    return error_reply(200, id, ERR_INVALID_PARAMS, "params.name: expected string");
-  }
-
-  usize tool_index = tools.size();
-  for (usize i = 0; i < tools.size(); i++) {
-    if (tools[i].tool.name == tool_name) {
-      tool_index = i;
-      break;
+static auto unsupported_version(const std::string_view id, const std::string_view requested, const bool is_modern)
+  -> McpReply {
+  auto data = JsonWriter::compact();
+  data.begin_obj();
+  data.key("supported");
+  data.begin_array();
+  if (!is_modern) {
+    for (const auto version : LEGACY_VERSIONS) {
+      data.str(version);
     }
   }
 
-  if (tool_index == tools.size()) {
-    return error_reply(200, id, ERR_INVALID_PARAMS, fmt::format("unknown tool '{}'", tool_name));
+  data.str(MODERN_VERSION);
+  data.end_array();
+  data["requested"] = requested;
+  data.end_obj();
+
+  return error_reply(400, id, ERR_UNSUPPORTED_VERSION, "unsupported protocol version", data.stream.str());
+}
+
+// the request, or the reply that ends it here: an error, or the bare 202 for what expects no answer
+static auto read_request(const simdjson::dom::element root) -> std::expected<Request, McpReply> {
+  if (root.is_array()) {
+    return std::unexpected(error_reply(400, "null", ERR_INVALID_REQUEST, "batching is not supported"));
   }
 
-  McpCallRequest call = {.tool_index = tool_index, .is_modern = is_modern, .id = std::string(id)};
+  auto object = simdjson::dom::object();
+  if (root.get(object)) {
+    return std::unexpected(error_reply(400, "null", ERR_INVALID_REQUEST, "request must be an object"));
+  }
 
-  simdjson::dom::element arguments;
-  if (!params.at_key("arguments").get(arguments) && arguments.type() != simdjson::dom::element_type::NULL_VALUE) {
-    simdjson::dom::object arguments_object;
-    if (arguments.get(arguments_object)) {
-      return error_reply(200, id, ERR_INVALID_PARAMS, "params.arguments: expected object");
+  auto request = Request{};
+  auto id = simdjson::dom::element();
+  const auto has_id = !object.at_key("id").get(id);
+  if (has_id) {
+    auto text = id_to_json(id);
+    if (!text.has_value()) {
+      return std::unexpected(error_reply(400, "null", ERR_INVALID_REQUEST, "id must be a string, number or null"));
     }
 
-    const auto& arg_names = tools[tool_index].arg_names;
-    for (const auto& field : arguments_object) {
-      bool is_known = false;
-      for (const auto& name : arg_names) {
-        is_known = is_known || name == field.key;
-      }
+    request.id = std::move(*text);
+  }
 
-      if (!is_known) {
-        const auto valid = arg_names.empty() ? std::string("this tool takes no arguments")
-                                             : "valid arguments: " + join_names(arg_names);
-        return error_reply(200, id, ERR_INVALID_PARAMS, fmt::format("unknown argument '{}', {}", field.key, valid));
-      }
+  auto method = simdjson::dom::element();
+  if (object.at_key("method").get(method)) {
+    // the client answering a request, which this server never makes
+    const auto is_response = !object.at_key("result").error() || !object.at_key("error").error();
+    return std::unexpected(
+      is_response ? McpReply{.status = 202} : error_reply(400, request.id, ERR_INVALID_REQUEST, "missing method")
+    );
+  }
+
+  if (method.get(request.method)) {
+    return std::unexpected(error_reply(400, request.id, ERR_INVALID_REQUEST, "method must be a string"));
+  }
+
+  if (!has_id) {
+    return std::unexpected(McpReply{.status = 202});
+  }
+
+  auto params = simdjson::dom::element();
+  if (!object.at_key("params").get(params) && !params.is_null()) {
+    auto params_object = simdjson::dom::object();
+    if (params.get(params_object)) {
+      return std::unexpected(error_reply(400, request.id, ERR_INVALID_PARAMS, "params must be an object"));
     }
 
+    request.params = params_object;
+  }
+
+  return request;
+}
+
+// sets `is_modern`, and is the error reply when the client speaks neither protocol
+static auto check_version(Request& request, const option<std::string_view> version_header) -> option<McpReply> {
+  auto meta = simdjson::dom::object();
+  auto version = simdjson::dom::element();
+  request.is_modern = request.method != "initialize" && request.params.has_value() &&
+                      !request.params->at_key("_meta").get(meta) && !meta.at_key(META_VERSION_KEY).get(version);
+
+  if (!request.is_modern) {
+    const auto is_known = !version_header.has_value() || is_legacy_version(*version_header) ||
+                          *version_header == MODERN_VERSION;
+    return is_known ? option<McpReply>() : unsupported_version(request.id, *version_header, false);
+  }
+
+  if (meta.at_key(META_CAPABILITIES_KEY).error()) {
+    return error_reply(400, request.id, ERR_INVALID_PARAMS, "missing _meta clientCapabilities");
+  }
+
+  auto version_text = std::string_view();
+  std::ignore = version.get(version_text);
+  if (version_text != MODERN_VERSION) {
+    return unsupported_version(request.id, version_text, true);
+  }
+
+  if (version_header.has_value() && *version_header != version_text) {
+    return error_reply(400, request.id, ERR_HEADER_MISMATCH, "MCP-Protocol-Version header does not match _meta");
+  }
+
+  return nullopt;
+}
+
+static auto handle_initialize(const Request& request, const std::string_view server_version) -> McpReply {
+  auto client_version = std::string_view();
+  const auto is_supported = request.params.has_value() &&
+                            !request.params->at_key("protocolVersion").get(client_version) &&
+                            is_legacy_version(client_version);
+
+  return result_reply(request.id, false, [&](JsonWriter& writer) {
+    writer["protocolVersion"] = is_supported ? client_version : LEGACY_VERSIONS.back();
+    writer.key("capabilities");
+    writer.raw(R"({"tools":{"listChanged":false}})");
+    writer.key("serverInfo");
+    writer.begin_obj();
+    writer["name"] = SERVER_NAME;
+    writer["title"] = SERVER_TITLE;
+    writer["version"] = server_version;
+    writer.end_obj();
+    writer["instructions"] = INSTRUCTIONS;
+  });
+}
+
+static auto handle_discover(const Request& request, const std::string_view server_version) -> McpReply {
+  return result_reply(request.id, true, [&](JsonWriter& writer) {
+    writer.key("supportedVersions");
+    writer.begin_array();
+    writer.str(MODERN_VERSION);
+    writer.end_array();
+    writer.key("capabilities");
+    writer.raw(R"({"tools":{}})");
+    writer["instructions"] = INSTRUCTIONS;
+    write_cache_hints(writer);
+    writer.key("_meta");
+    writer.begin_obj();
+    writer.key(META_SERVER_INFO_KEY);
+    writer.begin_obj();
+    writer["name"] = SERVER_NAME;
+    writer["version"] = server_version;
+    writer.end_obj();
+    writer.end_obj();
+  });
+}
+
+static auto handle_tools_list(const Request& request, const std::span<const McpTool> tools) -> McpReply {
+  return result_reply(request.id, request.is_modern, [&](JsonWriter& writer) {
+    writer.key("tools");
+    writer.begin_array();
+    for (const auto& tool : tools) {
+      write_tool(writer, tool);
+    }
+    writer.end_array();
+
+    if (request.is_modern) {
+      write_cache_hints(writer);
+    }
+  });
+}
+
+// bad arguments are the tool's to report, an agent sees and corrects those but not a protocol error
+static auto handle_tools_call(const Request& request, const std::span<const McpTool> tools) -> McpReply {
+  auto name = std::string_view();
+  if (!request.params.has_value() || request.params->at_key("name").get(name)) {
+    return error_reply(200, request.id, ERR_INVALID_PARAMS, "params.name: expected string");
+  }
+
+  const auto tool = std::ranges::find(tools, name, [](const McpTool& candidate) -> std::string_view {
+    return candidate.info.name;
+  });
+  if (tool == tools.end()) {
+    return error_reply(200, request.id, ERR_INVALID_PARAMS, fmt::format("unknown tool '{}'", name));
+  }
+
+  auto call = McpCallRequest{
+    .tool_index = static_cast<usize>(tool - tools.begin()),
+    .is_modern = request.is_modern,
+    .id = request.id,
+  };
+  auto arguments = simdjson::dom::element();
+  if (!request.params->at_key("arguments").get(arguments) && !arguments.is_null()) {
     call.arguments = simdjson::minify(arguments);
   }
 
-  return McpReply{.status = 200, .body = {}, .call = std::move(call)};
+  return McpReply{.call = std::move(call)};
 }
 
 auto mcp_handle_post(
-  std::string_view body,
-  option<std::string_view> version_header,
-  std::span<const McpToolEntry> tools,
-  std::string_view version
+  const std::string_view body,
+  const option<std::string_view> version_header,
+  const std::span<const McpTool> tools,
+  const std::string_view server_version
 ) -> McpReply {
   ZoneScoped;
 
-  const auto server_version = version.empty() ? std::string_view("0.1.0") : version;
-
-  simdjson::dom::parser parser;
-  simdjson::dom::element root;
+  auto parser = simdjson::dom::parser();
+  auto root = simdjson::dom::element();
   if (parser.parse(body.data(), body.size()).get(root)) {
     return error_reply(400, "null", ERR_PARSE, "parse error");
   }
 
-  if (root.type() == simdjson::dom::element_type::ARRAY) {
-    return error_reply(400, "null", ERR_INVALID_REQUEST, "batching is not supported");
+  auto request = read_request(root);
+  if (!request) {
+    return std::move(request.error());
   }
 
-  simdjson::dom::object request;
-  if (root.get(request)) {
-    return error_reply(400, "null", ERR_INVALID_REQUEST, "request must be an object");
+  if (auto rejected = check_version(*request, version_header); rejected.has_value()) {
+    return std::move(*rejected);
   }
 
-  std::string id = "null";
-  bool has_id = false;
-  simdjson::dom::element id_element;
-  if (!request.at_key("id").get(id_element)) {
-    has_id = true;
-    auto parsed_id = id_to_json(id_element);
-    if (!parsed_id.has_value()) {
-      return error_reply(400, "null", ERR_INVALID_REQUEST, "id must be a string, number or null");
-    }
-
-    id = std::move(parsed_id.value());
+  if (request->method == "initialize") {
+    return handle_initialize(*request, server_version);
   }
 
-  std::string_view method;
-  simdjson::dom::element method_element;
-  if (request.at_key("method").get(method_element)) {
-    simdjson::dom::element ignored;
-    const auto is_response = !request.at_key("result").get(ignored) || !request.at_key("error").get(ignored);
-    if (is_response) {
-      return McpReply{.status = 202};
-    }
-
-    return error_reply(400, id, ERR_INVALID_REQUEST, "missing method");
+  if (request->method == "server/discover") {
+    return handle_discover(*request, server_version);
   }
 
-  if (method_element.get(method)) {
-    return error_reply(400, id, ERR_INVALID_REQUEST, "method must be a string");
+  if (request->method == "ping") {
+    return result_reply(request->id, request->is_modern, [](JsonWriter&) {});
   }
 
-  if (!has_id) {
-    return McpReply{.status = 202};
+  if (request->method == "tools/list") {
+    return handle_tools_list(*request, tools);
   }
 
-  simdjson::dom::object params;
-  bool has_params = false;
-  simdjson::dom::element params_element;
-  if (
-    !request.at_key("params").get(params_element) && params_element.type() != simdjson::dom::element_type::NULL_VALUE
-  ) {
-    if (params_element.get(params)) {
-      return error_reply(400, id, ERR_INVALID_PARAMS, "params must be an object");
-    }
-
-    has_params = true;
+  if (request->method == "tools/call") {
+    return handle_tools_call(*request, tools);
   }
 
-  bool is_modern = false;
-  std::string_view meta_version;
-  bool has_capabilities = false;
-  if (has_params && method != "initialize") {
-    simdjson::dom::object meta;
-    simdjson::dom::element version_element;
-    simdjson::dom::element capabilities_element;
-    if (!params.at_key("_meta").get(meta) && !meta.at_key(META_VERSION_KEY).get(version_element)) {
-      is_modern = true;
-      std::ignore = version_element.get(meta_version);
-      has_capabilities = !meta.at_key(META_CAPABILITIES_KEY).get(capabilities_element);
-    }
-  }
-
-  if (is_modern) {
-    if (!has_capabilities) {
-      return error_reply(400, id, ERR_INVALID_PARAMS, "missing _meta clientCapabilities");
-    }
-
-    if (meta_version != MODERN_VERSION) {
-      const auto data = fmt::format(
-        R"({{"supported":["{}"],"requested":"{}"}})",
-        MODERN_VERSION,
-        StringUtils::escape_str(meta_version)
-      );
-      return error_reply(400, id, ERR_UNSUPPORTED_VERSION, "unsupported protocol version", data);
-    }
-
-    if (version_header.has_value() && version_header.value() != meta_version) {
-      return error_reply(400, id, ERR_HEADER_MISMATCH, "MCP-Protocol-Version header does not match _meta");
-    }
-  } else if (
-    version_header.has_value() && !is_legacy_version(version_header.value()) && version_header.value() != MODERN_VERSION
-  ) {
-    const auto data = fmt::format(
-      R"({{"supported":["2024-11-05","2025-03-26","2025-06-18","2025-11-25","{}"],"requested":"{}"}})",
-      MODERN_VERSION,
-      StringUtils::escape_str(version_header.value())
-    );
-    return error_reply(400, id, ERR_UNSUPPORTED_VERSION, "unsupported protocol version", data);
-  }
-
-  if (method == "initialize") {
-    std::string_view client_version;
-    std::string_view negotiated = LEGACY_VERSIONS.back();
-    if (has_params && !params.at_key("protocolVersion").get(client_version) && is_legacy_version(client_version)) {
-      negotiated = client_version;
-    }
-
-    return result_reply(id, false, [&](JsonWriter& writer) {
-      writer.key("protocolVersion");
-      writer.str(negotiated);
-      writer.key("capabilities");
-      writer.raw(R"({"tools":{"listChanged":false}})");
-      writer.key("serverInfo");
-      writer.begin_obj();
-      writer.key("name");
-      writer.str(SERVER_NAME);
-      writer.key("title");
-      writer.str(SERVER_TITLE);
-      writer.key("version");
-      writer.str(server_version);
-      writer.end_obj();
-      writer.key("instructions");
-      writer.str(INSTRUCTIONS);
-    });
-  }
-
-  if (method == "ping") {
-    return result_reply(id, is_modern, [](JsonWriter&) {});
-  }
-
-  if (method == "server/discover") {
-    return result_reply(id, true, [&](JsonWriter& writer) {
-      writer.key("supportedVersions");
-      writer.raw(fmt::format(R"(["{}"])", MODERN_VERSION));
-      writer.key("capabilities");
-      writer.raw(R"({"tools":{}})");
-      writer.key("instructions");
-      writer.str(INSTRUCTIONS);
-      writer["ttlMs"] = 60000;
-      writer.key("cacheScope");
-      writer.str("private");
-      writer.key("_meta");
-      writer.begin_obj();
-      writer.key(META_SERVER_INFO_KEY);
-      writer.begin_obj();
-      writer.key("name");
-      writer.str(SERVER_NAME);
-      writer.key("version");
-      writer.str(server_version);
-      writer.end_obj();
-      writer.end_obj();
-    });
-  }
-
-  if (method == "tools/list") {
-    return result_reply(id, is_modern, [&](JsonWriter& writer) {
-      writer.key("tools");
-      writer.begin_array();
-      for (const auto& entry : tools) {
-        write_tool(writer, entry.tool);
-      }
-      writer.end_array();
-
-      if (is_modern) {
-        writer["ttlMs"] = 60000;
-        writer.key("cacheScope");
-        writer.str("private");
-      }
-    });
-  }
-
-  if (method == "tools/call") {
-    if (!has_params) {
-      return error_reply(200, id, ERR_INVALID_PARAMS, "missing params");
-    }
-
-    return handle_tools_call(params, id, is_modern, tools);
-  }
-
-  return error_reply(is_modern ? 404 : 200, id, ERR_METHOD_NOT_FOUND, fmt::format("method not found: {}", method));
+  return error_reply(
+    request->is_modern ? 404 : 200,
+    request->id,
+    ERR_METHOD_NOT_FOUND,
+    fmt::format("method not found: {}", request->method)
+  );
 }
 
-auto mcp_tool_response(const McpCallRequest& call, const McpResult& result) -> std::string {
+auto mcp_tool_response(const McpCallRequest& call, const ToolAnswer& answer) -> std::string {
   ZoneScoped;
 
-  return result_reply(
-           call.id,
-           call.is_modern,
-           [&](JsonWriter& writer) {
-             writer.key("content");
-             writer.begin_array();
+  const auto reply = result_reply(call.id, call.is_modern, [&answer](JsonWriter& writer) {
+    writer.key("content");
+    writer.begin_array();
 
-             writer.begin_obj();
-             writer.key("type");
-             writer.str("text");
-             writer.key("text");
-             writer.str(result.text);
-             writer.end_obj();
+    writer.begin_obj();
+    writer["type"] = "text";
+    writer["text"] = answer ? answer->text : answer.error();
+    writer.end_obj();
 
-             if (!result.image_png.empty()) {
-               std::string encoded(simdutf::base64_length_from_binary(result.image_png.size()), '\0');
-               simdutf::binary_to_base64(result.image_png.data(), result.image_png.size(), encoded.data());
+    if (answer && !answer->image_png.empty()) {
+      const auto& png = answer->image_png;
+      auto encoded = std::string(simdutf::base64_length_from_binary(png.size()), '\0');
+      simdutf::binary_to_base64(png.data(), png.size(), encoded.data());
 
-               writer.begin_obj();
-               writer.key("type");
-               writer.str("image");
-               writer.key("data");
-               writer.str(encoded);
-               writer.key("mimeType");
-               writer.str("image/png");
-               writer.end_obj();
-             }
+      writer.begin_obj();
+      writer["type"] = "image";
+      writer["data"] = encoded;
+      writer["mimeType"] = "image/png";
+      writer.end_obj();
+    }
 
-             writer.end_array();
+    writer.end_array();
 
-             if (result.is_error) {
-               writer["isError"] = true;
-             }
-           }
-  ).body;
+    if (!answer) {
+      writer["isError"] = true;
+    }
+  });
+
+  return reply.body;
 }
 } // namespace ox

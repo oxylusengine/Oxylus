@@ -1,287 +1,186 @@
 #include "Mcp/McpArgs.hpp"
 
-#include <fmt/format.h>
-#include <span>
-
-#include "Utils/StringUtils.hpp"
+#include <algorithm>
+#include <cmath>
 
 namespace ox {
-static auto type_name(simdjson::dom::element_type type) -> std::string_view {
+auto page_text(const std::span<const std::string> lines, const PageArgs& page) -> std::string {
+  if (lines.empty()) {
+    return "nothing found";
+  }
+
+  const auto shown = lines.subspan(std::min<usize>(page.offset, lines.size()));
+  const auto count = std::min<usize>(page.limit, shown.size());
+  auto text = std::string();
+  for (const auto& line : shown.first(count)) {
+    text += line;
+    text += '\n';
+  }
+
+  if (count < shown.size()) {
+    text += fmt::format("{} more, continue with offset {}\n", shown.size() - count, page.offset + count);
+  }
+
+  return text;
+}
+
+auto json_type_name(const simdjson::dom::element_type type) -> std::string_view {
   switch (type) {
-    case simdjson::dom::element_type::ARRAY     : return "array";
-    case simdjson::dom::element_type::OBJECT    : return "object";
-    case simdjson::dom::element_type::INT64     : return "integer";
-    case simdjson::dom::element_type::UINT64    : return "integer";
-    case simdjson::dom::element_type::DOUBLE    : return "number";
-    case simdjson::dom::element_type::STRING    : return "string";
-    case simdjson::dom::element_type::BOOL      : return "boolean";
+    case simdjson::dom::element_type::ARRAY     : return "an array";
+    case simdjson::dom::element_type::OBJECT    : return "an object";
+    case simdjson::dom::element_type::INT64     :
+    case simdjson::dom::element_type::UINT64    : return "an integer";
+    case simdjson::dom::element_type::DOUBLE    : return "a number";
+    case simdjson::dom::element_type::STRING    : return "a string";
+    case simdjson::dom::element_type::BOOL      : return "a boolean";
     case simdjson::dom::element_type::NULL_VALUE: return "null";
+    default                                     : return "something else";
+  }
+}
+
+auto type_error(const std::string_view path, const std::string_view expected, const simdjson::dom::element value)
+  -> std::unexpected<std::string> {
+  return std::unexpected(
+    fmt::format(
+      "argument '{}': expected {}, got {}",
+      path.empty() ? "arguments" : path,
+      expected,
+      json_type_name(value.type())
+    )
+  );
+}
+
+auto json_integer(const simdjson::dom::element value) -> option<i64> {
+  auto integer = 0_i64;
+  if (!value.get(integer)) {
+    return integer;
   }
 
-  return "unknown";
-}
-
-static auto field_path(const McpArgs& args, std::string_view key) -> std::string {
-  if (args.path.empty()) {
-    return std::string(key);
-  }
-
-  return fmt::format("{}.{}", args.path, key);
-}
-
-static auto field_error(
-  const McpArgs& args, std::string_view key, std::string_view expected, simdjson::dom::element value
-) -> std::string {
-  return fmt::format("argument '{}': expected {}, got {}", field_path(args, key), expected, type_name(value.type()));
-}
-
-static auto find_field(const McpArgs& args, std::string_view key) -> option<simdjson::dom::element> {
-  simdjson::dom::object object;
-  if (args.element.get(object)) {
+  auto number = 0.0;
+  if (value.get(number) || std::trunc(number) != number || std::fabs(number) >= 9.0e18) {
     return nullopt;
   }
 
-  simdjson::dom::element value;
-  if (object.at_key(key).get(value)) {
-    return nullopt;
-  }
-
-  if (value.type() == simdjson::dom::element_type::NULL_VALUE) {
-    return nullopt;
-  }
-
-  return value;
+  return static_cast<i64>(number);
 }
 
-// false when the key is absent
-static auto read_floats(const McpArgs& args, std::string_view key, std::span<f32> out)
-  -> std::expected<bool, std::string> {
-  const auto field = find_field(args, key);
-  if (!field.has_value()) {
-    return false;
+auto json_number(const simdjson::dom::element value) -> option<f64> {
+  auto number = 0.0;
+  if (value.get(number)) {
+    return nullopt;
   }
 
-  const auto mismatch = fmt::format("{}: expected an array of {} numbers", field_path(args, key), out.size());
-  simdjson::dom::array array;
-  if (field->get(array) || array.size() != out.size()) {
-    return std::unexpected(mismatch);
+  return number;
+}
+
+auto read_numbers(const std::string_view path, const simdjson::dom::element value, const std::span<f32> out)
+  -> ArgStatus {
+  auto array = simdjson::dom::array();
+  if (value.get(array) || array.size() != out.size()) {
+    return std::unexpected(fmt::format("argument '{}': expected an array of {} numbers", path, out.size()));
   }
 
   for (usize i = 0; i < out.size(); i++) {
-    auto value = 0.0;
-    if (array.at(i).get(value)) {
-      return std::unexpected(mismatch);
+    const auto number = json_number(array.at(i));
+    if (!number.has_value()) {
+      return type_error(fmt::format("{}[{}]", path, i), "a number", array.at(i));
     }
 
-    out[i] = static_cast<f32>(value);
+    out[i] = static_cast<f32>(*number);
   }
 
-  return true;
+  return {};
 }
 
-static auto required_error(const McpArgs& args, std::string_view key, std::string_view expected) -> std::string {
-  return fmt::format("argument '{}': required {} is missing", field_path(args, key), expected);
+auto check_limits(const std::string_view path, const std::string_view what, const f64 value, const ArgLimits limits)
+  -> ArgStatus {
+  if (value < limits.min) {
+    return std::unexpected(fmt::format("argument '{}': {} {} is below {}", path, what, value, limits.min));
+  }
+
+  if (value > limits.max) {
+    return std::unexpected(fmt::format("argument '{}': {} {} is above {}", path, what, value, limits.max));
+  }
+
+  return {};
 }
 
-auto McpArgs::from(simdjson::dom::element element, std::string_view path) -> std::expected<McpArgs, std::string> {
-  if (element.type() != simdjson::dom::element_type::OBJECT) {
+auto write_limits(
+  JsonWriter& writer, const std::string_view min_key, const std::string_view max_key, const ArgLimits limits
+) -> void {
+  if (std::isfinite(limits.min)) {
+    writer[min_key] = limits.min;
+  }
+
+  if (std::isfinite(limits.max)) {
+    writer[max_key] = limits.max;
+  }
+}
+
+auto ArgReader::path_of(this const ArgReader& self, const std::string_view name) -> std::string {
+  return self.path.empty() ? std::string(name) : fmt::format("{}.{}", self.path, name);
+}
+
+auto ArgReader::keep(this ArgReader& self, const ArgStatus& status) -> void {
+  if (!status && self.error.empty()) {
+    self.error = status.error();
+  }
+}
+
+auto ArgReader::finish(this const ArgReader& self) -> ArgStatus {
+  // a misspelled key goes first, it is usually why a required one is missing
+  for (const auto& [key, _] : self.object) {
+    if (std::ranges::contains(self.names, key)) {
+      continue;
+    }
+
+    auto valid = std::string();
+    for (const auto name : self.names) {
+      valid += fmt::format("{}{}", valid.empty() ? "" : ", ", name);
+    }
+
     return std::unexpected(
-      fmt::format("{}: expected object, got {}", path.empty() ? "arguments" : path, type_name(element.type()))
+      valid.empty() ? fmt::format("unknown argument '{}', this tool takes none", self.path_of(key))
+                    : fmt::format("unknown argument '{}', valid: {}", self.path_of(key), valid)
     );
   }
 
-  return McpArgs{.element = element, .path = std::string(path)};
+  if (!self.error.empty()) {
+    return std::unexpected(self.error);
+  }
+
+  return {};
 }
 
-auto McpArgs::has(this const McpArgs& self, std::string_view key) -> bool { return find_field(self, key).has_value(); }
-
-auto McpArgs::opt_str(this const McpArgs& self, std::string_view key)
-  -> std::expected<option<std::string_view>, std::string> {
-  const auto field = find_field(self, key);
-  if (!field.has_value()) {
-    return option<std::string_view>(nullopt);
+auto ArgType<bool>::read(ArgContext&, const std::string_view path, const simdjson::dom::element value, bool& out)
+  -> ArgStatus {
+  if (value.get(out)) {
+    return type_error(path, "a boolean", value);
   }
 
-  std::string_view value;
-  if (field->get(value)) {
-    return std::unexpected(field_error(self, key, "string", *field));
-  }
-
-  return option<std::string_view>(value);
+  return {};
 }
 
-auto McpArgs::opt_vec2(this const McpArgs& self, std::string_view key)
-  -> std::expected<option<glm::vec2>, std::string> {
-  auto value = glm::vec2();
-  const auto is_present = read_floats(self, key, std::span(&value.x, 2));
-  if (!is_present) {
-    return std::unexpected(is_present.error());
+auto ArgType<std::string>::read(
+  ArgContext&, const std::string_view path, const simdjson::dom::element value, std::string& out
+) -> ArgStatus {
+  auto text = std::string_view();
+  if (value.get(text)) {
+    return type_error(path, "a string", value);
   }
 
-  return is_present.value() ? option<glm::vec2>(value) : nullopt;
+  out = text;
+
+  return {};
 }
 
-auto McpArgs::opt_vec3(this const McpArgs& self, std::string_view key)
-  -> std::expected<option<glm::vec3>, std::string> {
-  auto value = glm::vec3();
-  const auto is_present = read_floats(self, key, std::span(&value.x, 3));
-  if (!is_present) {
-    return std::unexpected(is_present.error());
+auto ArgType<simdjson::dom::object>::read(
+  ArgContext&, const std::string_view path, const simdjson::dom::element value, simdjson::dom::object& out
+) -> ArgStatus {
+  if (value.get(out)) {
+    return type_error(path, "an object", value);
   }
 
-  return is_present.value() ? option<glm::vec3>(value) : nullopt;
-}
-
-auto McpArgs::vec3(this const McpArgs& self, std::string_view key) -> std::expected<glm::vec3, std::string> {
-  const auto value = self.opt_vec3(key);
-  if (!value) {
-    return std::unexpected(value.error());
-  }
-
-  if (!value->has_value()) {
-    return std::unexpected(required_error(self, key, "array of 3 numbers"));
-  }
-
-  return value->value();
-}
-
-auto McpArgs::cursor(this const McpArgs& self) -> std::expected<usize, std::string> {
-  const auto text = self.opt_str("cursor");
-  if (!text) {
-    return std::unexpected(text.error());
-  }
-
-  if (!text->has_value()) {
-    return usize{0};
-  }
-
-  const auto value = StringUtils::parse_integer<usize>(text->value());
-  if (!value.has_value()) {
-    return std::unexpected("argument 'cursor': not a cursor returned by this tool");
-  }
-
-  return value.value();
-}
-
-auto McpArgs::str(this const McpArgs& self, std::string_view key) -> std::expected<std::string_view, std::string> {
-  const auto value = self.opt_str(key);
-  if (!value) {
-    return std::unexpected(value.error());
-  }
-
-  if (!value->has_value()) {
-    return std::unexpected(required_error(self, key, "string"));
-  }
-
-  return value->value();
-}
-
-auto McpArgs::opt_integer(this const McpArgs& self, std::string_view key) -> std::expected<option<i64>, std::string> {
-  const auto field = find_field(self, key);
-  if (!field.has_value()) {
-    return option<i64>(nullopt);
-  }
-
-  i64 value = 0;
-  if (field->get(value)) {
-    return std::unexpected(field_error(self, key, "integer", *field));
-  }
-
-  return option<i64>(value);
-}
-
-auto McpArgs::integer(this const McpArgs& self, std::string_view key) -> std::expected<i64, std::string> {
-  const auto value = self.opt_integer(key);
-  if (!value) {
-    return std::unexpected(value.error());
-  }
-
-  if (!value->has_value()) {
-    return std::unexpected(required_error(self, key, "integer"));
-  }
-
-  return value->value();
-}
-
-auto McpArgs::opt_number(this const McpArgs& self, std::string_view key) -> std::expected<option<f64>, std::string> {
-  const auto field = find_field(self, key);
-  if (!field.has_value()) {
-    return option<f64>(nullopt);
-  }
-
-  f64 value = 0.0;
-  if (field->get(value)) {
-    return std::unexpected(field_error(self, key, "number", *field));
-  }
-
-  return option<f64>(value);
-}
-
-auto McpArgs::number(this const McpArgs& self, std::string_view key) -> std::expected<f64, std::string> {
-  const auto value = self.opt_number(key);
-  if (!value) {
-    return std::unexpected(value.error());
-  }
-
-  if (!value->has_value()) {
-    return std::unexpected(required_error(self, key, "number"));
-  }
-
-  return value->value();
-}
-
-auto McpArgs::opt_boolean(this const McpArgs& self, std::string_view key) -> std::expected<option<bool>, std::string> {
-  const auto field = find_field(self, key);
-  if (!field.has_value()) {
-    return option<bool>(nullopt);
-  }
-
-  bool value = false;
-  if (field->get(value)) {
-    return std::unexpected(field_error(self, key, "boolean", *field));
-  }
-
-  return option<bool>(value);
-}
-
-auto McpArgs::boolean(this const McpArgs& self, std::string_view key) -> std::expected<bool, std::string> {
-  const auto value = self.opt_boolean(key);
-  if (!value) {
-    return std::unexpected(value.error());
-  }
-
-  if (!value->has_value()) {
-    return std::unexpected(required_error(self, key, "boolean"));
-  }
-
-  return value->value();
-}
-
-auto McpArgs::object(this const McpArgs& self, std::string_view key) -> std::expected<McpArgs, std::string> {
-  const auto field = find_field(self, key);
-  if (!field.has_value()) {
-    return std::unexpected(required_error(self, key, "object"));
-  }
-
-  if (field->type() != simdjson::dom::element_type::OBJECT) {
-    return std::unexpected(field_error(self, key, "object", *field));
-  }
-
-  return McpArgs{.element = *field, .path = field_path(self, key)};
-}
-
-auto McpArgs::array(this const McpArgs& self, std::string_view key)
-  -> std::expected<simdjson::dom::array, std::string> {
-  const auto field = find_field(self, key);
-  if (!field.has_value()) {
-    return std::unexpected(required_error(self, key, "array"));
-  }
-
-  simdjson::dom::array value;
-  if (field->get(value)) {
-    return std::unexpected(field_error(self, key, "array", *field));
-  }
-
-  return value;
+  return {};
 }
 } // namespace ox

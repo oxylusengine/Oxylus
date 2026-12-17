@@ -14,7 +14,7 @@ constexpr static auto TRANSIENT_BUFFER_USAGE = VK_BUFFER_USAGE_STORAGE_BUFFER_BI
                                                VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
 
 using SkyViewPush = PushConstants<glm::vec3, f32, glm::vec3>;
-using SkyCubemapPush = PushConstants<glm::vec3, f32, f32, u32>;
+using SkyCubemapPush = PushConstants<glm::vec3, f32, f32, u32, u32>;
 using SkyAerialPush = PushConstants<glm::vec3, f32>;
 using VBGTAOPrefilterPush = PushConstants<vir::Extent3D, glm::vec2>;
 using VBGTAODenoisePush = PushConstants<glm::ivec2, GPU::VBGTAOSettings>;
@@ -40,7 +40,13 @@ auto RendererInstance::bind_atmosphere_variables(
   );
   program.set_bytes(
     variables.sky_cubemap_push,
-    SkyCubemapPush(self.directional_light.direction, self.directional_light.intensity, 0.15f, num_frames)
+    SkyCubemapPush(
+      self.directional_light.direction,
+      self.directional_light.intensity,
+      0.15f,
+      num_frames,
+      static_cast<u32>(self.atmosphere_luts_dirty)
+    )
   );
   program.set_bytes(
     variables.aerial_push,
@@ -65,12 +71,12 @@ auto RendererInstance::draw_atmosphere(
   const auto linear_clamped = render_context.cached_sampler_handle(LinearSamplerClamped);
 
   // the transmittance and multiscattering luts only follow the atmosphere settings, so they are
-  // rebuilt on the frames that change them
+  // rebuilt on the frames that change them. the whole sky chain stays on compute, graphics work in
+  // either arm would have it wait at the start of every frame
   std::tie(
     context.sky_transmittance_lut_attachment,
     context.sky_multiscatter_lut_attachment,
-    values.atmosphere,
-    context.sky_cubemap_attachment
+    values.atmosphere
   ) = std::tuple_cat( //
     module.set_condition(
       variables.is_luts_dirty,
@@ -82,6 +88,7 @@ auto RendererInstance::draw_atmosphere(
                {values.atmosphere, vir::Access::ComputeUniformRead}}
             )
             .with_name("sky transmittance")
+            .with_domain(vir::DomainFlag::Compute)
             .bind_compute_pipeline(render_context.pipeline("sky_transmittance"))
             .bind_image(0, 0, context.sky_transmittance_lut_attachment)
             .bind_buffer(0, 1, values.atmosphere)
@@ -96,6 +103,7 @@ auto RendererInstance::draw_atmosphere(
                {atmosphere, vir::Access::ComputeUniformRead}}
             )
             .with_name("sky multiscattering")
+            .with_domain(vir::DomainFlag::Compute)
             .bind_compute_pipeline(render_context.pipeline("sky_multiscatter"))
             .bind_sampler(0, 0, linear_clamped)
             .bind_image(0, 1, transmittance)
@@ -104,18 +112,13 @@ auto RendererInstance::draw_atmosphere(
             .dispatch_invocations_per_pixel(context.sky_multiscatter_lut_attachment)
             .end_compute();
 
-        const auto cubemap = arm.clear(
-          context.sky_cubemap_attachment,
-          vir::ClearValue::rgba_f32(0.0f, 0.0f, 0.0f, 1.0f)
-        );
-        return std::array{transmittance_out, multiscatter, atmosphere_out, cubemap};
+        return std::array{transmittance_out, multiscatter, atmosphere_out};
       },
       [&](vir::Module&) {
         return std::array{
           context.sky_transmittance_lut_attachment,
           context.sky_multiscatter_lut_attachment,
           values.atmosphere,
-          context.sky_cubemap_attachment,
         };
       }
     )
@@ -132,9 +135,10 @@ auto RendererInstance::draw_atmosphere(
         {{context.sky_transmittance_lut_attachment, vir::Access::ComputeSampled},
          {context.sky_multiscatter_lut_attachment, vir::Access::ComputeSampled},
          {values.atmosphere, vir::Access::ComputeUniformRead},
-         {context.sky_view_lut_attachment, vir::Access::ComputeRW}}
+         {context.sky_view_lut_attachment, vir::Access::ComputeWrite}}
       )
       .with_name("sky view")
+      .with_domain(vir::DomainFlag::Compute)
       .bind_compute_pipeline(render_context.pipeline("sky_view"))
       .bind_sampler(0, 0, linear_clamped)
       .bind_image(0, 1, context.sky_transmittance_lut_attachment)
@@ -163,6 +167,7 @@ auto RendererInstance::draw_atmosphere(
          {context.sky_cubemap_attachment, vir::Access::ComputeRW}}
       )
       .with_name("sky cubemap")
+      .with_domain(vir::DomainFlag::Compute)
       .bind_compute_pipeline(render_context.pipeline("sky_ibl"))
       .bind_sampler(0, 0, linear_clamped)
       .bind_image(0, 1, context.sky_view_lut_attachment)
@@ -188,9 +193,10 @@ auto RendererInstance::draw_atmosphere(
          {context.sky_multiscatter_lut_attachment, vir::Access::ComputeSampled},
          {values.atmosphere, vir::Access::ComputeUniformRead},
          {values.camera, vir::Access::ComputeUniformRead},
-         {context.sky_aerial_perspective_lut_attachment, vir::Access::ComputeRW}}
+         {context.sky_aerial_perspective_lut_attachment, vir::Access::ComputeWrite}}
       )
       .with_name("sky aerial perspective")
+      .with_domain(vir::DomainFlag::Compute)
       .bind_compute_pipeline(render_context.pipeline("sky_aerial_perspective"))
       .bind_sampler(0, 0, linear_clamped)
       .bind_image(0, 1, context.sky_transmittance_lut_attachment)
@@ -430,11 +436,58 @@ auto RendererInstance::generate_rtao(
   );
 }
 
+auto RendererInstance::draw_contact_shadows(
+  this RendererInstance& self, vir::Module& module, FrameRecording& recording, vir::ValueID& depth
+) -> vir::ValueID {
+  ZoneScoped;
+  auto& variables = recording.prepared.pbr;
+  const auto& shape = recording.shape;
+  variables.contact_shadows = module.declare_bytes_var("contact shadows", sizeof(GPU::ContactShadowSettings));
+
+  auto visibility = module.transient_image({
+    .extent = vir::Extent3D{shape.render_size.x, shape.render_size.y, 1},
+    .format = vir::Format::R8Unorm,
+    .name = "sun contact visibility",
+  });
+  std::tie(depth, visibility) = std::tuple_cat(
+    module.begin_compute({{depth, vir::Access::ComputeSampled}, {visibility, vir::Access::ComputeWrite}})
+      .with_name("sun contact shadows")
+      .with_domain(vir::DomainFlag::Compute)
+      .bind_compute_pipeline(self.renderer.render_context->pipeline("contact_shadows"))
+      .bind_image(0, 0, depth)
+      .bind_image(0, 1, visibility)
+      .push_constants_from(variables.contact_shadows)
+      .dispatch_invocations_per_pixel(visibility)
+      .end_compute()
+  );
+
+  return visibility;
+}
+
 auto RendererInstance::bind_pbr_variables(
   this const RendererInstance& self, vir::Program& program, const PBRVariables& variables
 ) -> void {
   ZoneScoped;
   const auto& cvar = *self.frame_params.cvar;
+  const auto& camera = self.camera_data;
+  // the inverse projection maps (device_z, 1) to homogeneous view (z, w)
+  const auto& inv = camera.inv_projection;
+  const auto determinant = inv[2][2] * inv[3][3] - inv[3][2] * inv[2][3];
+  const auto trace = GPU::ContactShadowTraceSettings{
+    .depth_unpack = {inv[2][3], inv[3][3], std::abs(determinant)},
+    .length_ws = cvar.cvar_contact_shadows_length.get(),
+    .thickness = cvar.cvar_contact_shadows_thickness.get(),
+    .steps = static_cast<u32>(
+      std::clamp(cvar.cvar_contact_shadows_steps.get(), 1, static_cast<i32>(GPU::CONTACT_SHADOW_MAX_STEPS))
+    ),
+  };
+  if (program.has_variable(variables.contact_shadows)) {
+    auto light_clip = camera.projection_view * glm::vec4(self.directional_light.direction, 0.0f);
+    const auto jitter = 2.0f * camera.temporalaa_jitter / camera.resolution;
+    light_clip.x += jitter.x * light_clip.w;
+    light_clip.y += jitter.y * light_clip.w;
+    program.set_bytes(variables.contact_shadows, GPU::ContactShadowSettings{.light_clip = light_clip, .trace = trace});
+  }
   auto lighting = GPU::PBRLighting{
     .vsm = self.frame_params.vsm,
     .sun_direction = self.directional_light.direction,
@@ -443,10 +496,10 @@ auto RendererInstance::bind_pbr_variables(
     .light_count = static_cast<u32>(self.scene.lights.size()),
     .light_grid_origin = self.light_grid_origin,
     .vsm_mip_bias_min = 0,
-    .contact_shadow_steps = static_cast<u32>(cvar.cvar_contact_shadows_steps.get()),
-    .contact_shadow_thickness = cvar.cvar_contact_shadows_thickness.get(),
-    .contact_shadow_length = cvar.cvar_contact_shadows_length.get(),
     .frame_index = self.frame_params.frame_index,
+    .time = self.frame_params.time,
+    .contact_shadows = trace,
+    .sun_contact_shadow_strength = self.directional_contact_shadow_strength,
   };
   lighting.vsm.depth_extent = {};
   lighting.vsm.curr_clipmap_index = 0;
@@ -482,6 +535,14 @@ auto RendererInstance::apply_pbr(
   });
   lighting = module.update_buffer_from(lighting, variables.lighting);
 
+  auto contact_visibility = context.contact_visibility_attachment;
+  if (contact_visibility == vir::ValueID::Invalid) {
+    contact_visibility = module.transient_image(
+      {.extent = {1, 1, 1}, .format = vir::Format::R8Unorm, .name = "unused contact visibility"}
+    );
+    contact_visibility = module.clear(contact_visibility, vir::ClearValue::rgba_f32(1.0f, 0.0f, 0.0f, 0.0f));
+  }
+
   if (self.gpu_scene_flags & GPU::SceneFlags::HasAtmosphere) {
     auto pbr_pass = //
       module
@@ -497,6 +558,7 @@ auto RendererInstance::apply_pbr(
            {context.emissive_attachment, vir::Access::FragmentSampled},
            {context.metallic_roughness_occlusion_attachment, vir::Access::FragmentSampled},
            {context.ambient_occlusion_attachment, vir::Access::FragmentSampled},
+           {contact_visibility, vir::Access::FragmentSampled},
            {context.vsm_page_table_attachment, vir::Access::FragmentSampled},
            {context.pointspot_page_table_attachment, vir::Access::FragmentSampled},
            {context.vsm_physical_pages_attachment, vir::Access::FragmentSampled},
@@ -522,6 +584,7 @@ auto RendererInstance::apply_pbr(
       context.emissive_attachment,
       context.metallic_roughness_occlusion_attachment,
       context.ambient_occlusion_attachment,
+      contact_visibility,
       context.vsm_page_table_attachment,
       context.pointspot_page_table_attachment,
       context.vsm_physical_pages_attachment,
@@ -545,6 +608,7 @@ auto RendererInstance::apply_pbr(
         .bind_image(0, 6, context.emissive_attachment)
         .bind_image(0, 7, context.metallic_roughness_occlusion_attachment)
         .bind_image(0, 8, context.ambient_occlusion_attachment)
+        .bind_image(0, 17, contact_visibility)
         .bind_buffer(0, 9, values.camera)
         .bind_image(0, 10, context.vsm_page_table_attachment)
         .bind_image(0, 11, context.pointspot_page_table_attachment)
@@ -582,6 +646,7 @@ auto RendererInstance::apply_pbr(
            {context.emissive_attachment, vir::Access::FragmentSampled},
            {context.metallic_roughness_occlusion_attachment, vir::Access::FragmentSampled},
            {context.ambient_occlusion_attachment, vir::Access::FragmentSampled},
+           {contact_visibility, vir::Access::FragmentSampled},
            {context.vsm_page_table_attachment, vir::Access::FragmentSampled},
            {context.pointspot_page_table_attachment, vir::Access::FragmentSampled},
            {context.vsm_physical_pages_attachment, vir::Access::FragmentSampled},
@@ -603,11 +668,12 @@ auto RendererInstance::apply_pbr(
       context.emissive_attachment,
       context.metallic_roughness_occlusion_attachment,
       context.ambient_occlusion_attachment,
+      contact_visibility,
       context.vsm_page_table_attachment,
       context.pointspot_page_table_attachment,
       context.vsm_physical_pages_attachment,
       values.camera,
-      std::ignore,
+      sky,
       lighting,
       values.lights,
       context.light_grid_buffer,
@@ -626,6 +692,7 @@ auto RendererInstance::apply_pbr(
         .bind_image(0, 6, context.emissive_attachment)
         .bind_image(0, 7, context.metallic_roughness_occlusion_attachment)
         .bind_image(0, 8, context.ambient_occlusion_attachment)
+        .bind_image(0, 17, contact_visibility)
         .bind_buffer(0, 9, values.camera)
         .bind_image(0, 10, context.vsm_page_table_attachment)
         .bind_image(0, 11, context.pointspot_page_table_attachment)
@@ -641,7 +708,10 @@ auto RendererInstance::apply_pbr(
         .draw(3, 1)
         .end_rendering()
     );
+    context.sky_buffer = sky;
   }
+
+  context.lighting_buffer = lighting;
 
   return dst;
 }

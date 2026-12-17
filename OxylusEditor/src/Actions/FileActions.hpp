@@ -33,6 +33,11 @@ auto is_in_asset_directory(const std::filesystem::path& path) -> bool;
 // empty when the name is fine, otherwise what is wrong with it
 auto entry_name_error(std::string_view name) -> std::string_view;
 
+// moves and renames in one step: `to` is the entry's full new path, its parent folder must exist and nothing may be
+// there yet. Both ends sit inside the asset directory. A sidecar travels with its file, the registry follows.
+// Returns the entry's new path, which is the old one when nothing changes
+auto relocate_content_entry(Editor& editor, const std::filesystem::path& from, const std::filesystem::path& to)
+  -> std::expected<std::filesystem::path, std::string>;
 // `to_dir` and the entry must sit inside the asset directory. A sidecar travels with its file, the registry follows.
 // Returns the entry's new path, which is the old one when it already lives in `to_dir`
 auto move_content_entry(Editor& editor, const std::filesystem::path& from, const std::filesystem::path& to_dir)

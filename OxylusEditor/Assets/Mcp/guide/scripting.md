@@ -1,7 +1,7 @@
 # C# scripting
 
 Project
-- A project with C# scripting has a scripts project, `Scripts/<Name>.csproj` by default. `script_status` shows its path and state, `project_get` shows `scripts project`. If it says `closed`, the project has none or this editor has no C# support.
+- A project with C# scripting has a scripts project, `Scripts/<Name>.csproj` by default. `script_status` shows its path and state, `editor_state` shows `scripts_project`. If it says `closed`, the project has none or this editor has no C# support.
 - New scripts are `.cs` files in the project's asset directory, so they sit next to the content.
 
 Building
@@ -14,10 +14,10 @@ Building
 Writing scripts
 - `script_create` takes `path` (a directory inside the assets), `name` and `kind`: `EntityBehaviour` or `SceneBehaviour`. It writes `<ClassName>.cs` from the editor template and returns the path.
 - Edit the file with your own file tools, then `script_build`.
-- `script_types` lists the types of the loaded build as `name kind`. It needs a successful build first.
+- `script_status` also lists the types of the loaded build as `name kind`, `filter` narrows them. It needs a successful build first.
 
 Entity behaviours
-- Put one on an entity with `entity_update` and `set`: `{"entity":"Player","set":{"ScriptComponent":{"type_name":"MyGame.PlayerMotor"}}}` using a name from `script_types`.
+- Put one on an entity with `entity_update` and `set`: `{"entity":"Player","set":{"ScriptComponent":{"type_name":"MyGame.PlayerMotor"}}}` using a name from `script_status`.
 - Scripts run only while the scene plays.
 
 Scene behaviours

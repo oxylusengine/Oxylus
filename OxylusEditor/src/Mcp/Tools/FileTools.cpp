@@ -3,6 +3,7 @@
 #include <fmt/format.h>
 #include <string>
 #include <tracy/Tracy.hpp>
+#include <vector>
 
 #include "Actions/FileActions.hpp"
 #include "Asset/AssetImporter.hpp"
@@ -12,20 +13,13 @@
 #include "Editor.hpp"
 #include "Mcp/McpArgs.hpp"
 #include "Mcp/McpRefs.hpp"
-#include "Mcp/McpSchema.hpp"
 #include "Mcp/McpServer.hpp"
 #include "Mcp/McpTools.hpp"
 #include "Memory/Stack.hpp"
 #include "Panels/ContentPanel.hpp"
 
 namespace ox {
-constexpr static i64 LIST_DEFAULT_LIMIT = 200;
-constexpr static i64 LIST_MAX_LIMIT = 5000;
-
-static auto is_hidden(const std::filesystem::path& path) -> bool {
-  const auto name = path.filename().string();
-  return name.starts_with('.');
-}
+static auto is_hidden(const std::filesystem::path& path) -> bool { return path.filename().string().starts_with('.'); }
 
 static auto sidecar_note(Editor& editor, const std::filesystem::path& path) -> std::string {
   std::error_code error;
@@ -37,236 +31,192 @@ static auto sidecar_note(Editor& editor, const std::filesystem::path& path) -> s
   return fmt::format("\nsidecar {}", project_relative_text(editor, meta));
 }
 
-static auto file_list(Editor& editor, const McpArgs& args) -> McpResult {
-  ZoneScoped;
+struct FileListArgs {
+  option<ExistingPath> path = nullopt;
+  bool recursive = false;
+  bool show_meta = false;
+  PageArgs page = {};
 
-  const auto path_arg = args.opt_str("path");
-  const auto recursive_arg = args.opt_boolean("recursive");
-  const auto meta_arg = args.opt_boolean("show_meta");
-  const auto limit_arg = args.opt_integer("limit");
-  const auto cursor_arg = args.cursor();
-  if (!path_arg || !recursive_arg || !meta_arg || !limit_arg || !cursor_arg) {
-    return McpResult::error(
-      !path_arg        ? path_arg.error()
-      : !recursive_arg ? recursive_arg.error()
-      : !meta_arg      ? meta_arg.error()
-      : !limit_arg     ? limit_arg.error()
-                       : cursor_arg.error()
-    );
+  auto declare(this auto& self, auto& args) -> void {
+    args.optional("path", self.path, "folder to list, default the asset directory");
+    args.optional("recursive", self.recursive, "include everything below it");
+    args.optional("show_meta", self.show_meta, "list .oxasset sidecars too");
+    self.page.declare(args);
   }
+
+  auto aim(this const FileListArgs&, Editor& editor) -> AgentAim {
+    return {.spot = PanelSpot{.window_id = editor.editor_panel_registry.get<ContentPanel>().get_id()}};
+  }
+};
+
+struct FileRow {
+  std::string sort_key = {};
+  std::string line = {};
+};
+
+static auto file_row(Editor& editor, const FileListArgs& args, const std::filesystem::directory_entry& entry)
+  -> option<FileRow> {
+  memory::ScopedStack stack;
+  std::error_code error;
+  const auto path_text = project_relative_text(editor, entry.path());
+  if (entry.is_directory(error)) {
+    return FileRow{.sort_key = "0" + std::string(stack.to_lower(path_text)), .line = path_text + "/"};
+  }
+
+  if (!args.show_meta && entry.path().extension() == ".oxasset") {
+    return nullopt;
+  }
+
+  auto asset_path = entry.path();
+  if (asset_path.extension() == ".oxasset") {
+    asset_path.replace_extension();
+  }
+
+  const auto uuid = App::mod<AssetManager>().find_asset(asset_path);
+  const auto size = entry.file_size(error);
+
+  return FileRow{
+    .sort_key = "1" + std::string(stack.to_lower(path_text)),
+    .line = fmt::format(
+      "{} {} {} {}",
+      path_text,
+      error ? 0 : size,
+      uuid ? uuid.str() : std::string("-"),
+      file_type_label(classify_file_type(entry.path()))
+    ),
+  };
+}
+
+static auto file_list(Editor& editor, const FileListArgs& args) -> ToolResult {
+  ZoneScoped;
 
   const auto& vfs = App::get_vfs();
   if (!vfs.is_mounted_dir(VFS::ASSETS_DIR)) {
-    return McpResult::error("no project is open");
+    return std::unexpected("no project is open");
   }
 
-  auto root = vfs.resolve_physical_dir(VFS::ASSETS_DIR, "");
-  if (path_arg->has_value()) {
-    const auto resolved = resolve_content_path(editor, path_arg->value(), true);
-    if (!resolved) {
-      return McpResult::error(fmt::format("argument 'path': {}", resolved.error()));
-    }
-
-    root = *resolved;
-  }
+  const auto root = args.path.has_value() ? args.path->path : vfs.resolve_physical_dir(VFS::ASSETS_DIR, "");
 
   std::error_code error;
   if (!std::filesystem::is_directory(root, error)) {
-    return McpResult::error(fmt::format("'{}' is not a folder", project_relative_text(editor, root)));
+    return std::unexpected(fmt::format("'{}' is not a folder", project_relative_text(editor, root)));
   }
 
-  const auto skip = cursor_arg.value();
-
-  const auto limit = static_cast<usize>(std::clamp<i64>(limit_arg->value_or(LIST_DEFAULT_LIMIT), 1, LIST_MAX_LIMIT));
-  const auto is_showing_meta = meta_arg->value_or(false);
-  auto& asset_man = App::mod<AssetManager>();
-
-  struct Row {
-    std::string sort_key = {};
-    std::string line = {};
-  };
-
-  memory::ScopedStack stack;
-  std::vector<Row> rows;
-  const auto add_entry = [&](const std::filesystem::directory_entry& entry) {
-    std::error_code entry_error;
-    const auto is_directory = entry.is_directory(entry_error);
-    const auto path_text = project_relative_text(editor, entry.path());
-    if (is_directory) {
-      rows.push_back({.sort_key = "0" + std::string(stack.to_lower(path_text)), .line = path_text + "/"});
-      return;
-    }
-
-    if (!is_showing_meta && entry.path().extension() == ".oxasset") {
-      return;
-    }
-
-    auto asset_path = entry.path();
-    if (asset_path.extension() == ".oxasset") {
-      asset_path.replace_extension();
-    }
-
-    const auto uuid = asset_man.find_asset(asset_path);
-    const auto size = entry.file_size(entry_error);
-    auto line = fmt::format(
-      "{} {} {} {}",
-      path_text,
-      entry_error ? 0 : size,
-      uuid ? uuid.str() : std::string("-"),
-      file_type_label(classify_file_type(entry.path()))
-    );
-
-    rows.push_back({.sort_key = "1" + std::string(stack.to_lower(path_text)), .line = std::move(line)});
-  };
-
-  if (recursive_arg->value_or(false)) {
-    auto it = std::filesystem::recursive_directory_iterator(
-      root,
-      std::filesystem::directory_options::skip_permission_denied,
-      error
-    );
+  auto rows = std::vector<FileRow>();
+  const auto options = std::filesystem::directory_options::skip_permission_denied;
+  if (args.recursive) {
+    auto it = std::filesystem::recursive_directory_iterator(root, options, error);
     for (; !error && it != std::filesystem::recursive_directory_iterator(); it.increment(error)) {
       if (is_hidden(it->path())) {
         it.disable_recursion_pending();
         continue;
       }
 
-      add_entry(*it);
+      if (auto row = file_row(editor, args, *it)) {
+        rows.push_back(std::move(*row));
+      }
     }
   } else {
-    auto it = std::filesystem::directory_iterator(
-      root,
-      std::filesystem::directory_options::skip_permission_denied,
-      error
-    );
+    auto it = std::filesystem::directory_iterator(root, options, error);
     for (; !error && it != std::filesystem::directory_iterator(); it.increment(error)) {
-      if (!is_hidden(it->path())) {
-        add_entry(*it);
+      if (is_hidden(it->path())) {
+        continue;
+      }
+
+      if (auto row = file_row(editor, args, *it)) {
+        rows.push_back(std::move(*row));
       }
     }
   }
 
-  std::ranges::sort(rows, [](const Row& lhs, const Row& rhs) { return lhs.sort_key < rhs.sort_key; });
+  std::ranges::sort(rows, [](const FileRow& lhs, const FileRow& rhs) { return lhs.sort_key < rhs.sort_key; });
 
-  const auto first = std::min(skip, rows.size());
-  const auto last = std::min(first + limit, rows.size());
-  auto out = fmt::format(
-    "{} entries {}-{} of {}\n",
-    project_relative_text(editor, root),
-    rows.empty() ? 0 : first + 1,
-    last,
-    rows.size()
-  );
-  for (usize i = first; i < last; i++) {
-    out += rows[i].line;
-    out += '\n';
+  auto lines = std::vector<std::string>();
+  lines.reserve(rows.size());
+  for (auto& row : rows) {
+    lines.push_back(std::move(row.line));
   }
 
-  if (last < rows.size()) {
-    out += fmt::format("next_cursor {}", last);
-  } else {
-    out.pop_back();
-  }
-
-  return McpResult::ok(std::move(out));
+  return page_text(lines, args.page);
 }
 
-static auto file_mkdir(Editor& editor, const McpArgs& args) -> McpResult {
+struct FileMkdirArgs {
+  ProjectPath path = {};
+
+  auto declare(this auto& self, auto& args) -> void {
+    args.required("path", self.path, "project-relative folder to create, its parent must exist");
+  }
+
+  auto aim(this const FileMkdirArgs& self, Editor&) -> AgentAim { return aim_at(self.path.path); }
+};
+
+static auto file_mkdir(Editor& editor, const FileMkdirArgs& args) -> ToolResult {
   ZoneScoped;
 
-  const auto path_arg = args.str("path");
-  if (!path_arg) {
-    return McpResult::error(path_arg.error());
-  }
-
-  const auto path = resolve_content_path(editor, *path_arg, false);
-  if (!path) {
-    return McpResult::error(fmt::format("argument 'path': {}", path.error()));
-  }
-
-  const auto created = create_folder(editor, path->parent_path(), path->filename().string());
+  const auto created = create_folder(editor, args.path.path.parent_path(), args.path.path.filename().string());
   if (!created) {
-    return McpResult::error(created.error());
+    return std::unexpected(created.error());
   }
 
-  return McpResult::ok(fmt::format("created {}/", project_relative_text(editor, *created)));
+  return fmt::format("created {}/", project_relative_text(editor, *created));
 }
 
-static auto file_move(Editor& editor, const McpArgs& args) -> McpResult {
+struct FileMoveArgs {
+  ExistingPath from = {};
+  ProjectPath to = {};
+
+  auto declare(this auto& self, auto& args) -> void {
+    args.required("from", self.from, "project-relative file or folder");
+    args.required("to", self.to, "an existing folder to move into, or the new full path to rename or move to");
+  }
+
+  auto aim(this const FileMoveArgs& self, Editor&) -> AgentAim { return aim_at(self.from.path); }
+};
+
+static auto file_move(Editor& editor, const FileMoveArgs& args) -> ToolResult {
   ZoneScoped;
 
-  const auto from_arg = args.str("from");
-  const auto to_arg = args.str("to_dir");
-  if (!from_arg || !to_arg) {
-    return McpResult::error(!from_arg ? from_arg.error() : to_arg.error());
-  }
+  std::error_code error;
+  const auto is_folder = std::filesystem::is_directory(args.to.path, error);
+  const auto destination = is_folder ? args.to.path / args.from.path.filename() : args.to.path;
 
-  const auto from = resolve_content_path(editor, *from_arg, true);
-  if (!from) {
-    return McpResult::error(fmt::format("argument 'from': {}", from.error()));
-  }
-
-  const auto to_dir = resolve_content_path(editor, *to_arg, true);
-  if (!to_dir) {
-    return McpResult::error(fmt::format("argument 'to_dir': {}", to_dir.error()));
-  }
-
-  const auto moved = move_content_entry(editor, *from, *to_dir);
+  const auto moved = relocate_content_entry(editor, args.from.path, destination);
   if (!moved) {
-    return McpResult::error(moved.error());
+    return std::unexpected(moved.error());
   }
 
-  return McpResult::ok(
-    fmt::format("moved to {}{}", project_relative_text(editor, *moved), sidecar_note(editor, *moved))
-  );
+  editor.agent_cursor.visit({aim_at(*moved)});
+
+  return fmt::format("moved to {}{}", project_relative_text(editor, *moved), sidecar_note(editor, *moved));
 }
 
-static auto file_rename(Editor& editor, const McpArgs& args) -> McpResult {
+struct FileDeleteArgs {
+  ExistingPath path = {};
+  bool force = false;
+
+  auto declare(this auto& self, auto& args) -> void {
+    args.required("path", self.path, "project-relative file or folder");
+    args.optional(
+      "force",
+      self.force,
+      "delete the files even when assets under them are in use, those assets stay registered until restart"
+    );
+  }
+
+  auto aim(this const FileDeleteArgs& self, Editor&) -> AgentAim { return aim_at(self.path.path); }
+};
+
+static auto file_delete(Editor& editor, const FileDeleteArgs& args) -> ToolResult {
   ZoneScoped;
 
-  const auto path_arg = args.str("path");
-  const auto name_arg = args.str("name");
-  if (!path_arg || !name_arg) {
-    return McpResult::error(!path_arg ? path_arg.error() : name_arg.error());
-  }
-
-  const auto path = resolve_content_path(editor, *path_arg, true);
-  if (!path) {
-    return McpResult::error(fmt::format("argument 'path': {}", path.error()));
-  }
-
-  const auto renamed = rename_content_entry(editor, *path, *name_arg);
-  if (!renamed) {
-    return McpResult::error(renamed.error());
-  }
-
-  return McpResult::ok(
-    fmt::format("renamed to {}{}", project_relative_text(editor, *renamed), sidecar_note(editor, *renamed))
-  );
-}
-
-static auto file_delete(Editor& editor, const McpArgs& args) -> McpResult {
-  ZoneScoped;
-
-  const auto path_arg = args.str("path");
-  const auto force_arg = args.opt_boolean("force");
-  if (!path_arg || !force_arg) {
-    return McpResult::error(!path_arg ? path_arg.error() : force_arg.error());
-  }
-
-  const auto path = resolve_content_path(editor, *path_arg, true);
-  if (!path) {
-    return McpResult::error(fmt::format("argument 'path': {}", path.error()));
-  }
-
-  const auto deleted = delete_content_entry(editor, *path, force_arg->value_or(false));
+  const auto deleted = delete_content_entry(editor, args.path.path, args.force);
   if (!deleted) {
-    return McpResult::error(deleted.error());
+    return std::unexpected(deleted.error());
   }
 
   auto& asset_man = App::mod<AssetManager>();
-  std::erase_if(editor.mcp_server.held_assets, [&asset_man](const auto& entry) {
-    return !asset_man.get_asset(entry.first);
+  std::erase_if(editor.mcp_server.held_assets, [&asset_man](const AssetRef& held) {
+    return !asset_man.get_asset(held.uuid());
   });
 
   auto out = fmt::format(
@@ -288,128 +238,93 @@ static auto file_delete(Editor& editor, const McpArgs& args) -> McpResult {
     }
   }
 
-  return McpResult::ok(std::move(out));
+  return out;
 }
 
-static auto file_open(Editor& editor, const McpArgs& args) -> McpResult {
+struct FileOpenArgs {
+  ExistingPath path = {};
+
+  auto declare(this auto& self, auto& args) -> void { args.required("path", self.path, "project-relative file"); }
+
+  auto aim(this const FileOpenArgs& self, Editor&) -> AgentAim { return aim_at(self.path.path); }
+};
+
+static auto file_open(Editor& editor, const FileOpenArgs& args) -> ToolResult {
   ZoneScoped;
 
-  const auto path_arg = args.str("path");
-  if (!path_arg) {
-    return McpResult::error(path_arg.error());
-  }
-
-  const auto path = resolve_content_path(editor, *path_arg, true);
-  if (!path) {
-    return McpResult::error(fmt::format("argument 'path': {}", path.error()));
-  }
-
-  const auto opened = open_file(editor, *path);
+  const auto opened = open_file(editor, args.path.path);
   if (!opened) {
-    return McpResult::error(opened.error());
+    return std::unexpected(opened.error());
   }
 
-  return McpResult::ok(fmt::format("{}: {}", project_relative_text(editor, *path), *opened));
+  return fmt::format("{}: {}", project_relative_text(editor, args.path.path), *opened);
 }
 
 auto register_file_tools(McpServer& server) -> void {
   ZoneScoped;
 
-  server.add_tool(
-    McpTool{
+  add_tool(
+    server,
+    {
       .name = "file_list",
       .title = "List files",
-      .description = "Lists the asset directory or a folder in it. One line per entry: 'dir/' for folders, 'file size "
-                     "uuid type' for files, the uuid of the asset registered for the file or '-', and the type last "
-                     "since it can contain spaces. Folders come first, "
-                     ".oxasset sidecars are hidden unless show_meta. Paths are project-relative. 'next_cursor N' ends "
-                     "a truncated listing.",
-      .input_schema = SchemaBuilder{}
-                        .string("path", "folder to list, default the asset directory", false)
-                        .boolean("recursive", "include everything below it", false)
-                        .boolean("show_meta", "list .oxasset sidecars too", false)
-                        .integer("limit", "lines per page, default 200", false, 1, LIST_MAX_LIMIT)
-                        .string("cursor", "next_cursor from the previous call", false)
-                        .build(),
+      .description = "Lists the asset directory or a folder in it, folders first. One line per entry: 'dir/' for "
+                     "folders, 'path size uuid type' for files, with the uuid of the asset registered for the file or "
+                     "'-'. .oxasset sidecars are hidden unless show_meta.",
       .is_read_only = true,
       .is_idempotent = true,
-      .handler = file_list,
-    }
+    },
+    file_list
   );
 
-  server.add_tool(
-    McpTool{
+  add_tool(
+    server,
+    {
       .name = "file_mkdir",
       .title = "Create folder",
-      .description = "Creates a folder inside the asset directory. The parent must exist.",
-      .input_schema = SchemaBuilder{}.string("path", "project-relative folder to create", true).build(),
-      .handler = file_mkdir,
-    }
+      .description = "Creates a folder inside the asset directory. Returns its path.",
+    },
+    file_mkdir
   );
 
-  server.add_tool(
-    McpTool{
+  add_tool(
+    server,
+    {
       .name = "file_move",
-      .title = "Move file or folder",
-      .description = "Moves a file or folder into another folder of the asset directory. Use this instead of a shell "
-                     "mv: the .oxasset sidecar moves along and the asset registry follows, so uuids and every "
-                     "reference to them survive. Returns the new path.",
-      .input_schema = SchemaBuilder{}
-                        .string("from", "project-relative file or folder", true)
-                        .string("to_dir", "project-relative destination folder", true)
-                        .build(),
-      .handler = file_move,
-    }
+      .title = "Move or rename file or folder",
+      .description = "Moves and renames a file or folder of the asset directory. Use this instead of a shell mv: the "
+                     ".oxasset sidecar moves along and the asset registry follows, so uuids and every reference to "
+                     "them survive. Returns the new path.",
+    },
+    file_move
   );
 
-  server.add_tool(
-    McpTool{
-      .name = "file_rename",
-      .title = "Rename file or folder",
-      .description = "Renames a file or folder in place, with its sidecar and registry entries, which a shell mv would "
-                     "break. 'name' is the new file name without a path. Returns the new path.",
-      .input_schema = SchemaBuilder{}
-                        .string("path", "project-relative file or folder", true)
-                        .string("name", "new name, no separators", true)
-                        .build(),
-      .handler = file_rename,
-    }
-  );
-
-  server.add_tool(
-    McpTool{
+  add_tool(
+    server,
+    {
       .name = "file_delete",
       .title = "Delete file or folder",
       .description =
         "Deletes a file or folder of the asset directory for good, with its sidecar, and unregisters every "
-        "asset that came from it. Refuses while any of those assets is still loaded (scenes or other "
-        "assets use it), the error lists them. force=true deletes anyway and unloads them, and whatever "
-        "still points at them ends up with a missing asset.",
-      .input_schema =
-        SchemaBuilder{}
-          .string("path", "project-relative file or folder", true)
-          .boolean(
-            "force",
-            "delete the files even when assets under them are in use, those assets stay registered until restart",
-            false
-          )
-          .build(),
+        "asset that came from it. Refuses while any of those assets is still loaded, the error lists "
+        "them. With force it deletes anyway, and whatever still points at them ends up with a missing "
+        "asset.",
       .is_destructive = true,
-      .handler = file_delete,
-    }
+    },
+    file_delete
   );
 
-  server.add_tool(
-    McpTool{
+  add_tool(
+    server,
+    {
       .name = "file_open",
       .title = "Open file",
       .description = "Does what double-clicking the file in the content panel does: scenes open as a new scene, "
-                     "particle systems and cinematics open in their editors, scripts and shaders open in the external "
-                     "editor, other known files open with the system's default application. Textures, models and "
-                     "materials do nothing.",
-      .input_schema = SchemaBuilder{}.string("path", "project-relative file", true).build(),
-      .handler = file_open,
-    }
+                     "particle systems and cinematics open in their editors, scripts and shaders in the external "
+                     "editor, other known files in the system's default application. Textures, models and materials "
+                     "do nothing.",
+    },
+    file_open
   );
 }
 } // namespace ox

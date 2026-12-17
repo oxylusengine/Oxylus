@@ -6,13 +6,13 @@
 build may run first, so it can take a while. `scene_stop` takes the play scene
 or the edit scene it came from and returns once the play scene is gone.
 
-A play scene is a copy of the edit scene with its own id. `scene_list` shows it
-as `Play` with `source` set to the edit scene. Address it with the `scene`
+A play scene is a copy of the edit scene with its own id. `editor_state` shows
+it as `Play` with `source` set to the edit scene. Address it with the `scene`
 argument of `entity_get`, `entity_tree`, `scene_raycast` and the rest, to read
 the live runtime state.
 
 Edits to a play scene are not undoable and vanish at Stop. Make lasting changes
-in the edit scene. `editor_undo` never touches play scenes.
+in the edit scene. `editor_history` never touches play scenes.
 
 If `Wait for Debugger on Play` is on, `scene_play` ignores it and says so.
 
@@ -22,14 +22,13 @@ If `Wait for Debugger on Play` is on, `scene_play` ignores it and says so.
 `since_id` afterwards to read only what the action logged. Use
 `min_severity: "warn"` to cut the noise.
 
-`editor_wait` blocks until background work is idle: `jobs`, `assets`, `scripts`
-or `all`. Call it after `project_open`, `script_build`, imports and saves when
+`editor_wait` blocks until background work is idle: `jobs`, `assets`,
+`scripts`, or all three by default. Call it after `project_open`, `script_build`, imports and saves when
 the next step needs their result.
 
 ## Console
 
-`console_exec {command}` runs a runtime console command in the focused
-viewport, for example a cvar name with a value, and returns the lines it
+`console_exec {command}` runs a runtime console command on the active scene, for example a cvar name with a value, and returns the lines it
 logged. `cvar_list` and `cvar_set` cover the same settings with types.
 
 ## Probing the world

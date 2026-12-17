@@ -50,6 +50,7 @@ public:
   AutoCVar_Int cvar_mcp_port;
   AutoCVar_String cvar_mcp_token;
   AutoCVar_Int cvar_mcp_follow;
+  AutoCVar_Int cvar_mcp_cursor;
 
 private:
   std::vector<std::filesystem::path> recent_projects{};

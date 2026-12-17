@@ -4,26 +4,26 @@
 #include "Scene/ComponentRegistry.hpp"
 
 namespace ox {
-auto asset_field_type(const flecs::entity component, const std::string_view member) -> AssetType {
-  const auto* asset_fields = component.try_get<AssetFields>();
-  if (asset_fields == nullptr) {
-    return AssetType::None;
-  }
-
-  for (const auto& field : asset_fields->fields) {
-    if (member == field.member) {
-      return field.type;
-    }
-  }
-
-  return AssetType::None;
+// an asset field reads and writes as its uuid, and assigning one takes the reference the field then
+// holds. Every handle type carries `AssetRefTag`, which is how the inspector and the C# bindings find them
+template <typename T>
+static auto bind_asset_handle(flecs::world& world, const c8* name, AssetType type) -> void {
+  world.component<AssetHandle<T>>(name).template set<AssetRefTag>({.type = type});
+  world.component<AssetHandle<T>>()
+    .opaque(flecs::String)
+    .serialize([](const flecs::serializer* s, const AssetHandle<T>* data) {
+      auto str = data->uuid().str();
+      auto* cstr = str.c_str();
+      return s->value(flecs::String, &cstr);
+    })
+    .assign_string([](AssetHandle<T>* data, const char* value) {
+      *data = AssetHandle<T>::acquire(UUID::from_string(std::string_view(value)).value_or(UUID(nullptr)));
+    });
 }
 
 CoreComponentsModule::CoreComponentsModule(flecs::world& world) {
   ZoneScoped;
 
-  // registered ahead of the module scope, everything inside it is listed as a component an entity can carry
-  world.component<AssetFields>();
   world.module<CoreComponentsModule>("Core");
 
   auto registry = ComponentRegistry{world};
@@ -37,6 +37,12 @@ CoreComponentsModule::CoreComponentsModule(flecs::world& world) {
   registry.bind_matrix<glm::mat3, glm::vec3, 3>("glm::mat3");
   registry.bind_matrix<glm::mat4, glm::vec4, 4>("glm::mat4");
   registry.bind_value<&glm::quat::x, &glm::quat::y, &glm::quat::z, &glm::quat::w>("glm::quat");
+  registry.bind_value<
+    &DensityProfileLayer::width,
+    &DensityProfileLayer::exp_term,
+    &DensityProfileLayer::exp_scale,
+    &DensityProfileLayer::linear_term,
+    &DensityProfileLayer::constant_term>("DensityProfileLayer");
 
   world.component<std::string>("std::string")
     .opaque(flecs::String)
@@ -54,6 +60,17 @@ CoreComponentsModule::CoreComponentsModule(flecs::world& world) {
       return s->value(flecs::String, &cstr);
     })
     .assign_string([](UUID* data, const char* value) { *data = UUID::from_string(std::string_view(value)).value(); });
+
+  world.component<AssetRefTag>("ox::AssetRefTag");
+  bind_asset_handle<AudioSource>(world, "ox::AudioSourceHandle", AssetType::Audio);
+  bind_asset_handle<Skeleton>(world, "ox::SkeletonHandle", AssetType::Skeleton);
+  bind_asset_handle<AnimationClip>(world, "ox::AnimationClipHandle", AssetType::Animation);
+  bind_asset_handle<Model>(world, "ox::ModelHandle", AssetType::Model);
+  bind_asset_handle<Material>(world, "ox::MaterialHandle", AssetType::Material);
+  bind_asset_handle<Texture>(world, "ox::TextureHandle", AssetType::Texture);
+  bind_asset_handle<ParticleSystem>(world, "ox::ParticleSystemHandle", AssetType::ParticleSystem);
+  bind_asset_handle<Cinematic>(world, "ox::CinematicHandle", AssetType::Cinematic);
+  bind_asset_handle<TerrainEdits>(world, "ox::TerrainEditsHandle", AssetType::Terrain);
 
   // Enums, bound before the components that use them so flecs registers their constants under these names
   // instead of implicitly deriving a name from the C++ path at first use.
@@ -78,34 +95,27 @@ CoreComponentsModule::CoreComponentsModule(flecs::world& world) {
   // Rendering Components
   {
     using C = MeshComponent;
-    registry.bind<&C::model_uuid, &C::mesh_index, &C::material_uuid, &C::cast_shadows>()
-      .asset<&C::model_uuid>(AssetType::Model)
-      .asset<&C::material_uuid>(AssetType::Material);
+    registry.bind<&C::model_uuid, &C::mesh_index, &C::material_uuid, &C::cast_shadows>();
   }
 
   {
     using C = SkinnedMeshComponent;
-    registry.bind<&C::skeleton_uuid>().asset<&C::skeleton_uuid>(AssetType::Skeleton);
+    registry.bind<&C::skeleton_uuid>();
   }
 
   {
     using C = AnimatorComponent;
-    registry.bind<&C::clip_uuid, &C::speed, &C::blend_time, &C::loop, &C::playing>().asset<&C::clip_uuid>(
-      AssetType::Animation
-    );
+    registry.bind<&C::clip_uuid, &C::speed, &C::blend_time, &C::loop, &C::playing>();
   }
 
   {
     using C = CinematicPlayerComponent;
-    registry.bind<&C::cinematic_uuid, &C::speed, &C::loop, &C::play_on_awake, &C::playing, &C::restore_on_stop>()
-      .asset<&C::cinematic_uuid>(AssetType::Cinematic);
+    registry.bind<&C::cinematic_uuid, &C::speed, &C::loop, &C::play_on_awake, &C::playing, &C::restore_on_stop>();
   }
 
   {
     using C = SpriteComponent;
-    registry.bind<&C::layer, &C::sort_y, &C::flip_x, &C::material>().tags<Networked>().asset<&C::material>(
-      AssetType::Material
-    );
+    registry.bind<&C::layer, &C::sort_y, &C::flip_x, &C::material>().tags<Networked>();
   }
 
   {
@@ -120,20 +130,18 @@ CoreComponentsModule::CoreComponentsModule(flecs::world& world) {
 
   {
     using C = ParticleSystemComponent;
-    registry
-      .bind<
-        &C::particle_system,
-        &C::play_on_awake,
-        &C::simulation_speed,
-        &C::seed,
-        &C::emission_rate_scale,
-        &C::velocity_offset,
-        &C::override_parameters,
-        &C::param0,
-        &C::param1,
-        &C::param2,
-        &C::param3>()
-      .asset<&C::particle_system>(AssetType::ParticleSystem);
+    registry.bind<
+      &C::particle_system,
+      &C::play_on_awake,
+      &C::simulation_speed,
+      &C::seed,
+      &C::emission_rate_scale,
+      &C::velocity_offset,
+      &C::override_parameters,
+      &C::param0,
+      &C::param1,
+      &C::param2,
+      &C::param3>();
   }
 
   {
@@ -153,78 +161,115 @@ CoreComponentsModule::CoreComponentsModule(flecs::world& world) {
       &C::clipmap_selection_bias>();
   }
 
+  registry.bind<&ContactShadowsComponent::strength>("ContactShadows");
+
   {
     using C = ProbeVolumeComponent;
     registry.bind<&C::probe_counts, &C::probe_range, &C::cascade_count, &C::cascade_blend, &C::follow_camera>();
   }
 
   {
+    using C = DecalComponent;
+    registry.bind<
+      &C::material,
+      &C::opacity,
+      &C::sort_order,
+      &C::angle_fade_start,
+      &C::angle_fade_end,
+      &C::depth_fade,
+      &C::layer_mask,
+      &C::affect_albedo,
+      &C::affect_normal,
+      &C::affect_metallic_roughness,
+      &C::affect_emissive>();
+  }
+
+  {
+    using C = HeightFogComponent;
+    registry.bind<
+      &C::density,
+      &C::height_falloff,
+      &C::albedo,
+      &C::ambient_intensity,
+      &C::sun_scattering,
+      &C::anisotropy,
+      &C::start_distance,
+      &C::max_opacity,
+      &C::sky_distance,
+      &C::volumetric,
+      &C::volumetric_distance,
+      &C::volumetric_history_weight,
+      &C::local_light_scattering>();
+  }
+
+  {
+    using C = FogVolumeComponent;
+    registry
+      .bind<&C::density, &C::albedo, &C::emissive, &C::edge_fade, &C::noise_scale, &C::noise_strength, &C::wind>();
+  }
+
+  {
     using C = SkyComponent;
-    registry.bind<&C::solid_color, &C::ambient_color, &C::texture>().asset<&C::texture>(AssetType::Texture);
+    registry.bind<&C::solid_color, &C::ambient_color, &C::texture>();
   }
 
   {
     using C = TerrainComponent;
-    registry
-      .bind<
-        &C::world_size,
-        &C::height_range,
-        &C::resolution,
-        &C::patch_count,
-        &C::target_edge_pixels,
-        &C::max_tessellation,
-        &C::domain_size,
-        &C::height_frequency,
-        &C::height_amplitude,
-        &C::height_lacunarity,
-        &C::height_gain,
-        &C::height_octaves,
-        &C::seed,
-        &C::erosion_scale,
-        &C::erosion_strength,
-        &C::gully_weight,
-        &C::detail,
-        &C::ridge_rounding,
-        &C::crease_rounding,
-        &C::erosion_octaves,
-        &C::slope_rock_begin,
-        &C::slope_rock_end,
-        &C::altitude_snow_begin,
-        &C::altitude_snow_end,
-        &C::terrain_edits,
-        &C::layer_grass,
-        &C::layer_rock,
-        &C::layer_drainage,
-        &C::layer_snow,
-        &C::layer_tiling,
-        &C::triplanar_begin,
-        &C::collision_enabled,
-        &C::collision_resolution,
-        &C::collision_friction,
-        &C::collision_restitution>()
-      .asset<&C::terrain_edits>(AssetType::Terrain)
-      .asset<&C::layer_grass>(AssetType::Texture)
-      .asset<&C::layer_rock>(AssetType::Texture)
-      .asset<&C::layer_drainage>(AssetType::Texture)
-      .asset<&C::layer_snow>(AssetType::Texture);
+    registry.bind<
+      &C::world_size,
+      &C::height_range,
+      &C::resolution,
+      &C::patch_count,
+      &C::target_edge_pixels,
+      &C::max_tessellation,
+      &C::domain_size,
+      &C::height_frequency,
+      &C::height_amplitude,
+      &C::height_lacunarity,
+      &C::height_gain,
+      &C::height_octaves,
+      &C::seed,
+      &C::erosion_scale,
+      &C::erosion_strength,
+      &C::gully_weight,
+      &C::detail,
+      &C::ridge_rounding,
+      &C::crease_rounding,
+      &C::erosion_octaves,
+      &C::slope_rock_begin,
+      &C::slope_rock_end,
+      &C::altitude_snow_begin,
+      &C::altitude_snow_end,
+      &C::terrain_edits,
+      &C::layer_grass,
+      &C::layer_rock,
+      &C::layer_drainage,
+      &C::layer_snow,
+      &C::layer_tiling,
+      &C::triplanar_begin,
+      &C::collision_enabled,
+      &C::collision_resolution,
+      &C::collision_friction,
+      &C::collision_restitution>();
   }
 
   {
     using C = AtmosphereComponent;
     registry.bind<
       &C::rayleigh_scattering,
-      &C::rayleigh_density,
       &C::mie_scattering,
-      &C::mie_density,
       &C::mie_extinction,
       &C::mie_asymmetry,
-      &C::mie_haze_amount,
-      &C::mie_haze_scale_height,
       &C::ozone_absorption,
-      &C::ozone_height,
-      &C::ozone_thickness,
+      &C::base_altitude_km,
       &C::aerial_perspective_start_km,
-      &C::aerial_perspective_exposure>();
+      &C::aerial_perspective_exposure,
+      &C::rayleigh_layer_0,
+      &C::rayleigh_layer_1,
+      &C::mie_layer_0,
+      &C::mie_layer_1,
+      &C::ozone_layer_0,
+      &C::ozone_layer_1>();
   }
 
   {
@@ -375,25 +420,23 @@ CoreComponentsModule::CoreComponentsModule(flecs::world& world) {
   // Audio Components
   {
     using C = AudioSourceComponent;
-    registry
-      .bind<
-        &C::audio_source,
-        &C::attenuation_model,
-        &C::volume,
-        &C::pitch,
-        &C::play_on_awake,
-        &C::looping,
-        &C::spatialization,
-        &C::roll_off,
-        &C::min_gain,
-        &C::max_gain,
-        &C::min_distance,
-        &C::max_distance,
-        &C::cone_inner_angle,
-        &C::cone_outer_angle,
-        &C::cone_outer_gain,
-        &C::doppler_factor>()
-      .asset<&C::audio_source>(AssetType::Audio);
+    registry.bind<
+      &C::audio_source,
+      &C::attenuation_model,
+      &C::volume,
+      &C::pitch,
+      &C::play_on_awake,
+      &C::looping,
+      &C::spatialization,
+      &C::roll_off,
+      &C::min_gain,
+      &C::max_gain,
+      &C::min_distance,
+      &C::max_distance,
+      &C::cone_inner_angle,
+      &C::cone_outer_angle,
+      &C::cone_outer_gain,
+      &C::doppler_factor>();
   }
 
   {
@@ -416,18 +459,16 @@ CoreComponentsModule::CoreComponentsModule(flecs::world& world) {
 
   {
     using C = ColorGradingComponent;
-    registry
-      .bind<
-        &C::temperature,
-        &C::tint,
-        &C::saturation,
-        &C::contrast,
-        &C::lift,
-        &C::gamma,
-        &C::gain,
-        &C::lut,
-        &C::lut_contribution>()
-      .asset<&C::lut>(AssetType::Texture);
+    registry.bind<
+      &C::temperature,
+      &C::tint,
+      &C::saturation,
+      &C::contrast,
+      &C::lift,
+      &C::gamma,
+      &C::gain,
+      &C::lut,
+      &C::lut_contribution>();
   }
 
   {

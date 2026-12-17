@@ -118,6 +118,13 @@ auto EditorSettingsPanel::draw_general_tab(this EditorSettingsPanel& self) -> vo
       cvar.save();
     }
 
+    auto is_cursor_shown = cvar.cvar_mcp_cursor.as_bool();
+    if (ImGui::Checkbox("Show Agent Cursor##mcp", &is_cursor_shown)) {
+      cvar.cvar_mcp_cursor.set(is_cursor_shown ? 1 : 0);
+      cvar.save();
+    }
+    ImGui::SetItemTooltip("Agents move a cursor to what they edit, and the edit waits for it to get there");
+
     if (!self.is_mcp_port_active) {
       self.mcp_port_edit = cvar.cvar_mcp_port.get();
     }

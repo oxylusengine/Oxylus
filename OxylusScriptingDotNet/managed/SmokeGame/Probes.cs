@@ -217,12 +217,98 @@ public sealed class ContentProbe : SceneBehaviour
 
 // a model's materials and one material's parameters, against the assets TestDotNetScene registers. It leaves the
 // material pointing at textures a, b and c, and gives them up again when it stops
+// a MeshComponent's material override through Entity.Mesh, against the material and texture TestDotNetScene registers
+// for it. The mesh has no model, so nothing is drawn and only the reference counts move
+public sealed class MeshMaterialProbe : SceneBehaviour
+{
+    public override void OnStart()
+    {
+        var paint = Assets.Find("Materials/mesh_paint.mat");
+        var texture = Assets.Find("Textures/mesh_not_a_material.png");
+        var mesh = World.Spawn("Mesh").Add<MeshComponent>();
+        Log.Info($"mesh defaults material {mesh.Mesh.Material.IsValid}");
+
+        mesh.Mesh.SetMaterial(paint);
+        Log.Info($"mesh set {mesh.Mesh.Material == paint} refs {Assets.Info(paint).RefCount}");
+        mesh.Mesh.SetMaterial(paint);
+        Log.Info($"mesh set again refs {Assets.Info(paint).RefCount}");
+
+        var plain = World.Spawn("Plain");
+        Log.Info($"mesh refused texture {Throws(() => mesh.Mesh.SetMaterial(texture))} plain {Throws(() => plain.Mesh.SetMaterial(paint))} " +
+                 $"kept {mesh.Mesh.Material == paint} refs {Assets.Info(paint).RefCount}");
+
+        mesh.Mesh.SetMaterial(default);
+        Log.Info($"mesh cleared {mesh.Mesh.Material.IsValid} refs {Assets.Info(paint).RefCount}");
+
+        mesh.Mesh.SetMaterial(paint);
+        mesh.Destruct();
+        Log.Info($"mesh destroyed refs {Assets.Info(paint).RefCount}");
+    }
+
+    static bool Throws(Action action)
+    {
+        try
+        {
+            action();
+            return false;
+        }
+        catch (InvalidOperationException)
+        {
+            return true;
+        }
+    }
+}
+
+// a DecalComponent's material through Entity.Decal, against the material and texture TestDotNetScene registers for it
+public sealed class DecalProbe : SceneBehaviour
+{
+    public override void OnStart()
+    {
+        var paint = Assets.Find("Materials/decal_paint.mat");
+        var texture = Assets.Find("Textures/decal_not_a_material.png");
+        var decal = World.Spawn("Decal").Add<DecalComponent>();
+        var defaults = decal.Get<DecalComponent>();
+        Log.Info($"decal defaults opacity {defaults.Opacity:F2} mask {defaults.LayerMask} albedo {defaults.AffectAlbedo} material {defaults.Material.IsValid}");
+
+        decal.Decal.SetMaterial(paint);
+        Log.Info($"decal set {decal.Decal.Material == paint} refs {Assets.Info(paint).RefCount}");
+        decal.Decal.SetMaterial(paint);
+        Log.Info($"decal set again refs {Assets.Info(paint).RefCount}");
+
+        var plain = World.Spawn("Plain");
+        Log.Info($"decal refused texture {Throws(() => decal.Decal.SetMaterial(texture))} plain {Throws(() => plain.Decal.SetMaterial(paint))} " +
+                 $"kept {decal.Decal.Material == paint} refs {Assets.Info(paint).RefCount}");
+
+        decal.Decal.SetMaterial(default);
+        Log.Info($"decal cleared {decal.Decal.Material.IsValid} refs {Assets.Info(paint).RefCount}");
+
+        decal.Decal.SetMaterial(paint);
+        decal.Destruct();
+        Log.Info($"decal destroyed refs {Assets.Info(paint).RefCount}");
+    }
+
+    static bool Throws(Action action)
+    {
+        try
+        {
+            action();
+            return false;
+        }
+        catch (InvalidOperationException)
+        {
+            return true;
+        }
+    }
+}
+
 public sealed class MaterialProbe : SceneBehaviour
 {
     AssetId stone;
     AssetId a;
     AssetId b;
     AssetId c;
+    AssetId d;
+    AssetId e;
 
     public override void OnStart()
     {
@@ -232,6 +318,8 @@ public sealed class MaterialProbe : SceneBehaviour
         a = Assets.Find("Textures/a.png");
         b = Assets.Find("Textures/b.png");
         c = Assets.Find("Textures/c.png");
+        d = Assets.Find("Textures/d.png");
+        e = Assets.Find("Textures/e.png");
 
         var listed = Assets.GetMaterials(model);
         Log.Info($"material list {listed.Length} stone first {listed.Length > 0 && listed[0] == stone}");
@@ -247,7 +335,14 @@ public sealed class MaterialProbe : SceneBehaviour
         Log.Info($"material read roughness {data.RoughnessFactor:F3} metallic {data.MetallicFactor:F3} normal {data.NormalScale:F2} " +
                  $"occlusion {data.OcclusionStrength:F2} alpha {data.AlphaMode} cutoff {data.AlphaCutoff:F2} sampling {data.SamplingMode} flip {data.FlipNormalY}");
         Log.Info($"material read albedo a {data.AlbedoTexture == a} normal c {data.NormalTexture == c} emissive {data.EmissiveTexture.IsValid}");
-        Log.Info($"material refs a {Assets.Info(a).RefCount} b {Assets.Info(b).RefCount} c {Assets.Info(c).RefCount}");
+        Log.Info($"material read transmission {data.TransmissionFactor:F3} ior {data.Ior:F3} thickness {data.ThicknessFactor:F3} doubleSided {data.DoubleSided}");
+        Log.Info($"material read attenuation {data.AttenuationColor.X:F2} {data.AttenuationColor.Y:F2} {data.AttenuationColor.Z:F2} " +
+                 $"distance {data.AttenuationDistance:F2} shading {data.ShadingModel}");
+        Log.Info($"material read water {data.WaterScatterColor.X:F3} {data.WaterScatterColor.Y:F3} {data.WaterScatterColor.Z:F3} " +
+                 $"flow {data.WaterFlow.X:F2} {data.WaterFlow.Y:F2} detail {data.WaterDetailScale:F3} shore {data.WaterShoreFade:F3}");
+        Log.Info($"material read transmission d {data.TransmissionTexture == d} thickness e {data.ThicknessTexture == e}");
+        Log.Info($"material refs a {Assets.Info(a).RefCount} b {Assets.Info(b).RefCount} c {Assets.Info(c).RefCount} " +
+                 $"d {Assets.Info(d).RefCount} e {Assets.Info(e).RefCount}");
 
         data.AlbedoColor = new Vector4(0.5f, 0.25f, 0.125f, 1.0f);
         data.UvSize = new Vector2(3.0f, 5.0f);
@@ -265,6 +360,19 @@ public sealed class MaterialProbe : SceneBehaviour
         data.AlbedoTexture = b;
         data.NormalTexture = a;
         data.EmissiveTexture = c;
+        data.DoubleSided = false;
+        data.TransmissionFactor = 0.25f;
+        data.Ior = 1.33f;
+        data.ThicknessFactor = 1.5f;
+        data.AttenuationColor = new Vector3(0.5f, 0.25f, 0.125f);
+        data.AttenuationDistance = 0.0f;
+        data.ShadingModel = ShadingModel.Standard;
+        data.WaterScatterColor = new Vector3(0.5f, 0.125f, 0.25f);
+        data.WaterFlow = new Vector2(0.25f, 0.125f);
+        data.WaterDetailScale = 0.25f;
+        data.WaterShoreFade = 0.375f;
+        data.TransmissionTexture = e;
+        data.ThicknessTexture = d;
         Assets.SetMaterial(stone, data);
 
         Assets.GetMaterial(stone, out var back);
@@ -274,17 +382,30 @@ public sealed class MaterialProbe : SceneBehaviour
         Log.Info($"material written roughness {back.RoughnessFactor:F3} metallic {back.MetallicFactor:F3} normal {back.NormalScale:F2} " +
                  $"occlusion {back.OcclusionStrength:F2} alpha {back.AlphaMode} cutoff {back.AlphaCutoff:F2} sampling {back.SamplingMode} flip {back.FlipNormalY}");
         Log.Info($"material written albedo b {back.AlbedoTexture == b} normal a {back.NormalTexture == a} emissive c {back.EmissiveTexture == c}");
-        Log.Info($"material refs a {Assets.Info(a).RefCount} b {Assets.Info(b).RefCount} c {Assets.Info(c).RefCount}");
+        Log.Info($"material written transmission {back.TransmissionFactor:F3} ior {back.Ior:F3} thickness {back.ThicknessFactor:F3} doubleSided {back.DoubleSided}");
+        Log.Info($"material written attenuation {back.AttenuationColor.X:F2} {back.AttenuationColor.Y:F2} {back.AttenuationColor.Z:F2} " +
+                 $"distance {back.AttenuationDistance:F2} shading {back.ShadingModel}");
+        Log.Info($"material written water {back.WaterScatterColor.X:F3} {back.WaterScatterColor.Y:F3} {back.WaterScatterColor.Z:F3} " +
+                 $"flow {back.WaterFlow.X:F2} {back.WaterFlow.Y:F3} detail {back.WaterDetailScale:F3} shore {back.WaterShoreFade:F3}");
+        Log.Info($"material written transmission e {back.TransmissionTexture == e} thickness d {back.ThicknessTexture == d}");
+        Log.Info($"material refs a {Assets.Info(a).RefCount} b {Assets.Info(b).RefCount} c {Assets.Info(c).RefCount} " +
+                 $"d {Assets.Info(d).RefCount} e {Assets.Info(e).RefCount}");
 
         var wrongSlot = data;
         wrongSlot.NormalTexture = stone;
         var wrongMode = data;
         wrongMode.AlphaMode = (AlphaMode)9;
+        var wrongShading = data;
+        wrongShading.ShadingModel = (ShadingModel)9;
+        var wrongThickness = data;
+        wrongThickness.ThicknessTexture = stone;
         Log.Info($"material refused idle {Throws(() => Assets.SetMaterial(idle, data))} texture {Throws(() => Assets.SetMaterial(a, data))} " +
                  $"unknown {Throws(() => Assets.SetMaterial(default, data))} slot {Throws(() => Assets.SetMaterial(stone, wrongSlot))} " +
-                 $"mode {Throws(() => Assets.SetMaterial(stone, wrongMode))}");
+                 $"mode {Throws(() => Assets.SetMaterial(stone, wrongMode))} shading {Throws(() => Assets.SetMaterial(stone, wrongShading))} " +
+                 $"thickness {Throws(() => Assets.SetMaterial(stone, wrongThickness))}");
         Log.Info($"material unread idle {Assets.GetMaterial(idle, out _)} texture {Assets.GetMaterial(a, out _)} unknown {Assets.GetMaterial(default, out _)}");
-        Log.Info($"material refs after refusals a {Assets.Info(a).RefCount} b {Assets.Info(b).RefCount} c {Assets.Info(c).RefCount}");
+        Log.Info($"material refs after refusals a {Assets.Info(a).RefCount} b {Assets.Info(b).RefCount} c {Assets.Info(c).RefCount} " +
+                 $"d {Assets.Info(d).RefCount} e {Assets.Info(e).RefCount}");
     }
 
     public override void OnStop()
@@ -293,8 +414,11 @@ public sealed class MaterialProbe : SceneBehaviour
         data.AlbedoTexture = default;
         data.NormalTexture = default;
         data.EmissiveTexture = default;
+        data.TransmissionTexture = default;
+        data.ThicknessTexture = default;
         Assets.SetMaterial(stone, data);
-        Log.Info($"material cleared refs a {Assets.Info(a).RefCount} b {Assets.Info(b).RefCount} c {Assets.Info(c).RefCount}");
+        Log.Info($"material cleared refs a {Assets.Info(a).RefCount} b {Assets.Info(b).RefCount} c {Assets.Info(c).RefCount} " +
+                 $"d {Assets.Info(d).RefCount} e {Assets.Info(e).RefCount}");
     }
 
     static bool Throws(Action action)
@@ -336,6 +460,7 @@ public sealed class RuntimeAssetProbe : SceneBehaviour
 
         var positions = new[] { Vector3.Zero, Vector3.UnitX, Vector3.UnitY };
         var normals = new[] { Vector3.UnitZ, Vector3.UnitZ, Vector3.UnitZ };
+        var texCoords = new[] { Vector2.Zero, Vector2.UnitX, Vector2.UnitY };
         var triangle = new uint[] { 0, 1, 2 };
         var outOfRange = new uint[] { 0, 1, 3 };
         var partial = new uint[] { 0, 1 };
@@ -344,7 +469,8 @@ public sealed class RuntimeAssetProbe : SceneBehaviour
                  $"partial {Throws(() => Assets.CreateModel(new MeshSource { Positions = positions, Indices = partial }))} " +
                  $"empty {Throws(() => Assets.CreateModel(new MeshSource { Positions = positions }))} " +
                  $"material {Throws(() => Assets.CreateModel(new MeshSource { Positions = positions, Indices = triangle, Material = texture }))} " +
-                 $"normals {ThrowsArgument(() => Assets.CreateModel(new MeshSource { Positions = positions, Normals = normals.AsSpan(0, 2), Indices = triangle }))}");
+                 $"normals {ThrowsArgument(() => Assets.CreateModel(new MeshSource { Positions = positions, Normals = normals.AsSpan(0, 2), Indices = triangle }))} " +
+                 $"texcoords {ThrowsArgument(() => Assets.CreateModel(new MeshSource { Positions = positions, TexCoords = texCoords.AsSpan(0, 2), Indices = triangle }))}");
         Log.Info($"runtime model without renderer: {Refusal(() => Assets.CreateModel(new MeshSource { Positions = positions, Normals = normals, Indices = triangle, Material = material }))}");
         Log.Info($"runtime model destroy refused material {Throws(() => Assets.DestroyModel(material))} unknown {Throws(() => Assets.DestroyModel(default))}");
     }
@@ -403,6 +529,8 @@ public struct UiProbe
     public int Phase;
     public int Score;
     public int ListenerHits;
+    public int Command;
+    public int Count;
 }
 
 // what Aabb and Mathx are given and what they give back, TestDotNetApi compares it with glm and ox::AABB. The matrix
@@ -497,10 +625,17 @@ public struct NetProbe
     public int Port;
 }
 
-// drives a document and a data model in whatever RmlUi context the world has, TestDotNetUi gives it one
+public readonly record struct Fruit(string Name, int Count);
+
+// drives a document and a data model in whatever RmlUi context the world has, TestDotNetUi gives it one. A nonzero
+// UiProbe.Command runs once on the next update
 public static class UiProbes
 {
     static UiDataModel? model;
+    static UiDocument document;
+    static UiElement doomed;
+    static List<Fruit> fruits = [];
+    static List<string> names = [];
     static int score;
     static int listenerHits;
 
@@ -512,6 +647,8 @@ public static class UiProbes
             probe.Phase = 1;
             score = 0;
             listenerHits = 0;
+            fruits = [new Fruit("apple", 3), new Fruit("pear", 5)];
+            names = ["red", "green"];
 
             var world = entity.World;
             model = Ui.CreateDataModel(world, "probe");
@@ -524,8 +661,12 @@ public static class UiProbes
                 model.Dirty("label");
                 Log.Info($"ui add {args.GetInteger(0)} from {e.Type}");
             });
+            model.BindList("items", () => fruits, fields => fields
+                .Add("name", fruit => fruit.Name)
+                .Add("count", fruit => fruit.Count));
+            model.BindList("names", () => names);
 
-            var document = Ui.LoadDocument(world, "UI/probe.rml");
+            document = Ui.LoadDocument(world, "UI/probe.rml");
             document.Show();
             document.GetElementById("title").SetInnerRml("Hello");
             document.GetElementById("title").SetClass("lit", true);
@@ -534,10 +675,147 @@ public static class UiProbes
                 listenerHits++;
                 Log.Info($"ui listener {e.Type} on {e.Current.GetAttribute("id")}");
             });
+
+            document.GetElementById("outer").AddEventListener("keydown", e => Log.Info($"ui outer keydown from {e.Target.GetAttribute("id")}"));
+            document.GetElementById("outer").AddEventListener("click", e => Log.Info($"ui outer click from {e.Target.GetAttribute("id")}"));
+
+            var keyed = document.GetElementById("keyed");
+            keyed.AddEventListener("keydown", e =>
+            {
+                Log.Info($"ui key {e.Key} ctrl {e.Ctrl} shift {e.Shift} alt {e.Alt} meta {e.Meta} " +
+                         $"raw {e.GetInteger("key_identifier")} fallback {e.GetInteger("nope", 7)} text {e.GetString("nope", "none")}");
+                if (e.Ctrl)
+                {
+                    e.StopPropagation();
+                }
+            });
+            keyed.AddEventListener("keydown", e =>
+            {
+                Log.Info("ui field second");
+                if (e.Shift)
+                {
+                    e.StopImmediatePropagation();
+                }
+            });
+            keyed.AddEventListener("keydown", e => Log.Info("ui field late"));
+
+            var box = document.GetElementById("box");
+            box.AddEventListener("mousedown", e => Log.Info($"ui mousedown button {e.Button} bool {e.GetBool("button")}"));
+            box.AddEventListener("mousescroll", e =>
+                Log.Info($"ui wheel {e.Wheel.X.ToString(CultureInfo.InvariantCulture)} {e.Wheel.Y.ToString(CultureInfo.InvariantCulture)} " +
+                         $"number {e.GetNumber("wheel_delta_y").ToString(CultureInfo.InvariantCulture)}"));
+
+            doomed = document.GetElementById("doomed");
+            doomed.AddEventListener("click", e =>
+            {
+                Log.Info("ui doomed click");
+                e.Current.Remove();
+                Log.Info($"ui doomed removed, still {e.Current.GetAttribute("id")}");
+            });
+        }
+        else if (probe.Command != 0)
+        {
+            Run(probe.Command, ref probe);
+            probe.Command = 0;
         }
 
         probe.Score = score;
         probe.ListenerHits = listenerHits;
+    }
+
+    static void Run(int command, ref UiProbe probe)
+    {
+        var outer = document.GetElementById("outer");
+        var field = document.GetElementById("field");
+        var box = document.GetElementById("box");
+        switch (command)
+        {
+            case 1:
+                fruits.Add(new Fruit("fig", 9));
+                names.Add("blue");
+                model!.Dirty("items");
+                model.Dirty("names");
+                break;
+            case 2:
+                fruits.RemoveAt(0);
+                names.Clear();
+                model!.DirtyAll();
+                break;
+            case 3:
+                var made = outer.AppendChild("div");
+                made.SetAttribute("id", "made");
+                made.SetClass("fresh", true);
+                made.SetInnerRml("made it");
+                Log.Info($"ui appended {made.IsValid} parent {made.Parent.Equals(outer)}");
+                break;
+            case 4:
+                var bulk = document.GetElementById("bulk");
+                for (var i = 0; i < 12; i++)
+                {
+                    bulk.AppendChild("div").SetClass("bulk", true);
+                }
+
+                var found = bulk.QueryAll(".bulk");
+                var isAllParented = found.All(element => element.Parent.Equals(bulk));
+                probe.Count = found.Length;
+                Log.Info($"ui queryall {found.Length} parented {isAllParented} none {document.Root.QueryAll(".none").Length} one {document.Root.QueryAll("#field").Length}");
+                break;
+            case 5:
+                Log.Info($"ui focus {field.Focus()}");
+                break;
+            case 6:
+                field.Blur();
+                Log.Info("ui blur");
+                break;
+            case 7:
+                Log.Info($"ui parent field {field.Parent.Equals(outer)} outer {outer.Parent.IsValid} root {document.Root.Parent.IsValid}");
+                Log.Info($"ui property width {box.GetProperty("width")} display {box.GetProperty("display")}");
+                Log.Info($"ui hasclass {box.HasClass("boxed")} {box.HasClass("nope")}");
+                Log.Info($"ui property missing {Throws(() => box.GetProperty("not_a_property"))}");
+                break;
+            case 8:
+                Log.Info($"ui root remove {Throws(() => document.Root.Remove())}");
+                break;
+            case 9:
+                Log.Info($"ui stale {Throws(() => doomed.GetAttribute("id"))} {Throws(() => doomed.Remove())} {Throws(() => _ = doomed.Parent)} " +
+                         $"{Throws(() => doomed.AppendChild("div"))} {Throws(() => doomed.QueryAll("*"))} {Throws(() => doomed.HasClass("x"))} " +
+                         $"{Throws(() => doomed.Focus())} {Throws(() => doomed.Click())}");
+                break;
+            case 10:
+                document.GetElementById("button").Click();
+                break;
+            case 11:
+                box.ScrollIntoView();
+                Log.Info("ui scrolled");
+                break;
+            case 12:
+                Log.Info($"ui bad list {Throws(() => model!.BindList("bad", () => new List<Vector2>()))} " +
+                         $"field {Throws(() => model!.BindList("bad", () => fruits, fields => fields.Add("v", fruit => new Vector2(fruit.Count))))}");
+                break;
+            case 13:
+                Log.Info($"ui focus {document.GetElementById("inert").Focus()}");
+                break;
+            case 14:
+                outer.Query("#made").Remove();
+                break;
+        }
+    }
+
+    static bool Throws(Action action)
+    {
+        try
+        {
+            action();
+            return false;
+        }
+        catch (InvalidOperationException)
+        {
+            return true;
+        }
+        catch (NotSupportedException)
+        {
+            return true;
+        }
     }
 }
 
@@ -958,8 +1236,8 @@ public sealed class SpriteProbe : EntityBehaviour
         var b = second.Get<SpriteComponent>().Material;
         Log.Info($"sprite materials {a} {b} valid {a.IsValid && b.IsValid}");
 
-        first.Get<SpriteComponent>().Material = b;
-        second.Get<SpriteComponent>().Material = a;
+        first.Sprite.SetMaterial(b);
+        second.Sprite.SetMaterial(a);
         Log.Info("sprite swapped");
     }
 }

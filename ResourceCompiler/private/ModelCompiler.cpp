@@ -1,22 +1,28 @@
 #include "ModelCompiler.hpp"
 
+#include <algorithm>
 #include <ankerl/unordered_dense.h>
+#include <atomic>
+#include <cmath>
 #include <fastgltf/core.hpp>
 #include <fastgltf/tools.hpp>
 #include <fastgltf/types.hpp>
 #include <fmt/format.h>
 #include <fmt/std.h>
+#include <functional>
 #include <glm/ext/vector_uint2_sized.hpp>
 #include <glm/ext/vector_uint4_sized.hpp>
 #include <glm/gtc/type_ptr.hpp>
 #include <glm/gtx/matrix_decompose.hpp>
 #include <glm/gtx/quaternion.hpp>
 #include <limits>
+#include <mutex>
 #include <numeric>
 #include <queue>
 #include <ranges>
 
 #include "AnimationCompiler.hpp"
+#include "GltfBufferReader.hpp"
 #include "GltfElementTraits.hpp"
 #include "Parallel.hpp"
 #include "Session.hpp"
@@ -46,12 +52,10 @@ auto get_default_gltf_extensions() -> fastgltf::Extensions {
   return extensions;
 }
 
-auto get_default_gltf_options() -> fastgltf::Options {
-  auto options = fastgltf::Options::None;
-  options |= fastgltf::Options::LoadExternalBuffers;
-
-  return options;
-}
+// no LoadExternalBuffers and no LoadExternalImages: fastgltf reads nothing but the json (and what the file itself
+// embeds, a GLB's chunk and data uris). External buffers are mapped by `GltfBufferFiles`, and an external image is a
+// sibling asset the importer cooks on its own
+auto get_default_gltf_options() -> fastgltf::Options { return fastgltf::Options::None; }
 
 // Priority: DDS > KTX2/basisu > WebP > base imageIndex
 auto get_effective_image_index(const fastgltf::Texture& texture) -> option<usize> {
@@ -84,7 +88,8 @@ auto texture_index_of(const fastgltf::TextureInfo& info, usize texture_count) ->
   return static_cast<u32>(info.textureIndex);
 }
 
-auto gltf_material_to_material(const fastgltf::Material& gltf_material, usize texture_count) -> ModelData::Material {
+auto gltf_material_to_material(Session& session, const fastgltf::Material& gltf_material, usize texture_count)
+  -> ModelData::Material {
   auto material = ModelData::Material{};
   material.name = std::string(gltf_material.name);
 
@@ -135,6 +140,39 @@ auto gltf_material_to_material(const fastgltf::Material& gltf_material, usize te
 
   if (gltf_material.emissiveTexture.has_value()) {
     material.emissive_texture_index = texture_index_of(gltf_material.emissiveTexture.value(), texture_count);
+  }
+
+  material.double_sided = gltf_material.doubleSided;
+
+  // ior 0 is glTF's compatibility value for a material that opts out of specular, which our fixed f0 can't express
+  material.ior = gltf_material.ior;
+  if (material.ior == 0.0f) {
+    material.ior = 1.0f;
+    session.push_message(
+      fmt::format("Material '{}' has ior 0, which isn't supported. Using 1.0 instead.", gltf_material.name)
+    );
+  }
+
+  if (gltf_material.transmission) {
+    const auto& transmission = *gltf_material.transmission;
+    material.transmission_factor = transmission.transmissionFactor;
+    if (transmission.transmissionTexture.has_value()) {
+      material.transmission_texture_index = texture_index_of(transmission.transmissionTexture.value(), texture_count);
+    }
+  }
+
+  if (gltf_material.volume) {
+    const auto& volume = *gltf_material.volume;
+    material.thickness_factor = volume.thicknessFactor;
+    material
+      .attenuation_color = {volume.attenuationColor.x(), volume.attenuationColor.y(), volume.attenuationColor.z()};
+    if (std::isfinite(volume.attenuationDistance)) {
+      material.attenuation_distance = volume.attenuationDistance;
+    }
+
+    if (volume.thicknessTexture.has_value()) {
+      material.thickness_texture_index = texture_index_of(volume.thicknessTexture.value(), texture_count);
+    }
   }
 
   return material;
@@ -190,6 +228,9 @@ auto extract_texture_usages(const fastgltf::Asset& asset) -> ankerl::unordered_d
     if (material.transmission) {
       claim(material.transmission->transmissionTexture, TextureUsage::Linear);
     }
+    if (material.volume) {
+      claim(material.volume->thicknessTexture, TextureUsage::Linear);
+    }
     if (material.anisotropy) {
       claim(material.anisotropy->anisotropyTexture, TextureUsage::Linear);
     }
@@ -217,43 +258,11 @@ auto read_gltf(Session& session, const std::filesystem::path& path) -> option<fa
   return std::move(gltf_result.get());
 }
 
-// Pulls the encoded bytes of an embedded image out of whichever glTF source it lives in.
-auto gltf_image_bytes(const fastgltf::Asset& asset, const fastgltf::Image& image) -> std::span<const u8> {
-  auto bytes = std::span<const u8>{};
-
-  std::visit(
-    ox::match{
-      [](const auto&) {},
-      [&](const fastgltf::sources::BufferView& v) {
-        const auto& buffer_view = asset.bufferViews[v.bufferViewIndex];
-        const auto& buffer = asset.buffers[buffer_view.bufferIndex];
-        std::visit(
-          ox::match{
-            [](const auto&) {},
-            [&](const fastgltf::sources::Array& array) {
-              bytes = std::span(
-                reinterpret_cast<const u8*>(array.bytes.data() + buffer_view.byteOffset),
-                buffer_view.byteLength
-              );
-            },
-          },
-          buffer.data
-        );
-      },
-      [&](const fastgltf::sources::Array& v) {
-        bytes = std::span(reinterpret_cast<const u8*>(v.bytes.data()), v.bytes.size_bytes());
-      },
-    },
-    image.data
-  );
-
-  return bytes;
-}
-
 // writes only the two slots it is handed, so a whole model's textures can be decoded at once
 auto compile_gltf_texture(
   Session& session,
   const fastgltf::Asset& asset,
+  const GltfBufferFiles& buffer_files,
   usize texture_index,
   TextureUsage usage,
   std::string_view model_name,
@@ -281,7 +290,7 @@ auto compile_gltf_texture(
     return;
   }
 
-  const auto bytes = gltf_image_bytes(asset, image);
+  const auto bytes = gltf_image_bytes(buffer_files, asset, image);
   if (bytes.empty()) {
     session.push_error(fmt::format("Unsupported image source for texture '{}'.", entry.name));
     return;
@@ -329,6 +338,13 @@ auto flatten_gltf_nodes(
   ZoneScoped;
 
   auto pending_meshes = std::vector<PendingMesh>();
+  // a glTF mesh is shared by every node that names it, so each primitive is built once and every such node points at
+  // the same mesh. Keyed by mesh << 32 | primitive, INVALID_INDEX for a primitive that was rejected and reported
+  auto built_primitives = ankerl::unordered_dense::map<u64, u32>();
+  // older cooks built one mesh per node primitive and scenes saved then still name meshes that way, this maps each such
+  // index to the shared one. Only kept when some primitive repeats, because otherwise the numbering is the same
+  auto legacy_mesh_indices = std::vector<u32>();
+  auto has_repeated_primitive = false;
 
   const auto& gltf_default_scene = asset.scenes[asset.defaultScene.value_or(0_sz)];
   struct ProcessingNode {
@@ -351,6 +367,12 @@ auto flatten_gltf_nodes(
     // joints live in the Skeleton, not the scene graph, because an entity per joint would make
     // hundreds of them per character whose transforms would fight the pose every frame
     if (joint_nodes.contains(gltf_node_index)) {
+      if (node.meshIndex.has_value()) {
+        session.push_message(
+          fmt::format("Bone '{}' carries a mesh; meshes on bones are not supported yet, so it is dropped.", node.name)
+        );
+      }
+
       // a prop parented to a bone would need a socket to follow the pose, and there is none yet, so
       // say so rather than letting it vanish
       for (auto child_node_index : node.children) {
@@ -418,33 +440,55 @@ auto flatten_gltf_nodes(
     const auto& gltf_mesh = asset.meshes[gltf_mesh_index];
     for (const auto& [gltf_primitive, gltf_primitive_index] :
          std::views::zip(gltf_mesh.primitives, std::views::iota(0_sz))) {
-      // dropping a primitive silently is how a whole model goes missing with nothing in the log
-      // to say why, so both of these report
-      if (gltf_primitive.findAttribute("POSITION") == gltf_primitive.attributes.end()) {
-        session.push_message(
-          fmt::format("Primitive {} of mesh '{}' has no POSITION attribute.", gltf_primitive_index, gltf_mesh.name)
-        );
+      const auto key = (static_cast<u64>(gltf_mesh_index) << 32_u64) | static_cast<u64>(gltf_primitive_index);
+      const auto [built, is_first_use] = built_primitives.try_emplace(key, ModelData::INVALID_INDEX);
+      if (is_first_use) {
+        // dropping a primitive silently is how a whole model goes missing with nothing in the log
+        // to say why, so both of these report, once per primitive however many nodes use it
+        if (gltf_primitive.findAttribute("POSITION") == gltf_primitive.attributes.end()) {
+          session.push_message(
+            fmt::format("Primitive {} of mesh '{}' has no POSITION attribute.", gltf_primitive_index, gltf_mesh.name)
+          );
+          continue;
+        }
+
+        // meshlets are triangle lists; strips, fans, lines and points have nothing to build from
+        if (gltf_primitive.type != fastgltf::PrimitiveType::Triangles) {
+          session.push_message(
+            fmt::format("Primitive {} of mesh '{}' is not a triangle list.", gltf_primitive_index, gltf_mesh.name)
+          );
+          continue;
+        }
+
+        built->second = static_cast<u32>(pending_meshes.size());
+        pending_meshes.push_back({gltf_mesh_index, gltf_primitive_index});
+      } else if (built->second != ModelData::INVALID_INDEX) {
+        has_repeated_primitive = true;
+      }
+
+      if (built->second == ModelData::INVALID_INDEX) {
         continue;
       }
 
-      // meshlets are triangle lists; strips, fans, lines and points have nothing to build from
-      if (gltf_primitive.type != fastgltf::PrimitiveType::Triangles) {
-        session.push_message(
-          fmt::format("Primitive {} of mesh '{}' is not a triangle list.", gltf_primitive_index, gltf_mesh.name)
-        );
-        continue;
-      }
-
-      mesh_group.mesh_indices.push_back(static_cast<u32>(pending_meshes.size()));
-      pending_meshes.push_back({gltf_mesh_index, gltf_primitive_index});
+      mesh_group.mesh_indices.push_back(built->second);
+      legacy_mesh_indices.push_back(built->second);
     }
+  }
+
+  if (has_repeated_primitive) {
+    model.legacy_mesh_indices = std::move(legacy_mesh_indices);
   }
 
   return pending_meshes;
 }
 
-auto read_gltf_primitive(const fastgltf::Asset& asset, const fastgltf::Primitive& primitive, std::string name)
-  -> MeshSource {
+auto read_gltf_primitive(
+  Session& session,
+  const fastgltf::Asset& asset,
+  const GltfBufferFiles& buffer_files,
+  const fastgltf::Primitive& primitive,
+  std::string name
+) -> MeshSource {
   ZoneScoped;
 
   auto source = MeshSource{};
@@ -455,20 +499,61 @@ auto read_gltf_primitive(const fastgltf::Asset& asset, const fastgltf::Primitive
     return source;
   }
 
+  // decodes meshopt-compressed views, which only this primitive's accessors share, so it lives as long as the read
+  const auto reader = GltfBufferReader{.files = &buffer_files};
+  const auto readable = [&](const fastgltf::Accessor& accessor, std::string_view what, fastgltf::AccessorType type) {
+    if (accessor.type != type) {
+      session.push_error(
+        fmt::format(
+          "Primitive '{}' has {} data of the wrong type (expected {}, got {}), it is skipped.",
+          source.name,
+          what,
+          fastgltf::getAccessorTypeName(type),
+          fastgltf::getAccessorTypeName(accessor.type)
+        )
+      );
+
+      return false;
+    }
+
+    if (reader.can_read(asset, accessor)) {
+      return true;
+    }
+
+    session.push_error(fmt::format("Primitive '{}' has unreadable {} data, it is skipped.", source.name, what));
+
+    return false;
+  };
+
   {
     const auto& accessor = asset.accessors[position_attrib->accessorIndex];
+    if (!readable(accessor, "POSITION", fastgltf::AccessorType::Vec3)) {
+      return source;
+    }
+
     source.positions.resize(accessor.count);
-    fastgltf::iterateAccessorWithIndex<glm::vec3>(asset, accessor, [&](glm::vec3 pos, usize i) {
-      source.positions[i] = pos;
-    });
+    fastgltf::iterateAccessorWithIndex<glm::vec3>(
+      asset,
+      accessor,
+      [&](glm::vec3 pos, usize i) { source.positions[i] = pos; },
+      reader
+    );
   }
 
   if (primitive.indicesAccessor.has_value()) {
     const auto& index_accessor = asset.accessors[primitive.indicesAccessor.value()];
+    if (!readable(index_accessor, "index", fastgltf::AccessorType::Scalar)) {
+      source.positions.clear();
+      return source;
+    }
+
     source.indices.resize(index_accessor.count);
-    fastgltf::iterateAccessorWithIndex<u32>(asset, index_accessor, [&](u32 index, usize i) {
-      source.indices[i] = index;
-    });
+    fastgltf::iterateAccessorWithIndex<u32>(
+      asset,
+      index_accessor,
+      [&](u32 index, usize i) { source.indices[i] = index; },
+      reader
+    );
   } else {
     // glTF allows a non-indexed triangle soup but the rest of this pipeline does not, and a
     // sequential index buffer costs one pass while letting meshopt, the meshlet builder and the
@@ -479,46 +564,70 @@ auto read_gltf_primitive(const fastgltf::Asset& asset, const fastgltf::Primitive
 
   if (auto attrib = primitive.findAttribute("NORMAL"); attrib != primitive.attributes.end()) {
     const auto& accessor = asset.accessors[attrib->accessorIndex];
-    source.normals.resize(accessor.count);
-    fastgltf::iterateAccessorWithIndex<glm::vec3>(asset, accessor, [&](glm::vec3 normal, usize i) {
-      source.normals[i] = normal;
-    });
+    if (readable(accessor, "NORMAL", fastgltf::AccessorType::Vec3)) {
+      source.normals.resize(accessor.count);
+      fastgltf::iterateAccessorWithIndex<glm::vec3>(
+        asset,
+        accessor,
+        [&](glm::vec3 normal, usize i) { source.normals[i] = normal; },
+        reader
+      );
+    }
   }
 
   if (auto attrib = primitive.findAttribute("TEXCOORD_0"); attrib != primitive.attributes.end()) {
     const auto& accessor = asset.accessors[attrib->accessorIndex];
-    source.texcoords.resize(accessor.count);
-    fastgltf::iterateAccessorWithIndex<glm::vec2>(asset, accessor, [&](glm::vec2 uv, usize i) {
-      source.texcoords[i] = uv;
-    });
+    if (readable(accessor, "TEXCOORD_0", fastgltf::AccessorType::Vec2)) {
+      source.texcoords.resize(accessor.count);
+      fastgltf::iterateAccessorWithIndex<glm::vec2>(
+        asset,
+        accessor,
+        [&](glm::vec2 uv, usize i) { source.texcoords[i] = uv; },
+        reader
+      );
+    }
   }
 
   const auto joints_attrib = primitive.findAttribute("JOINTS_0");
   const auto weights_attrib = primitive.findAttribute("WEIGHTS_0");
   if (joints_attrib != primitive.attributes.end() && weights_attrib != primitive.attributes.end()) {
     const auto& joints_accessor = asset.accessors[joints_attrib->accessorIndex];
-    source.joints.resize(joints_accessor.count);
-    fastgltf::iterateAccessorWithIndex<glm::u16vec4>(asset, joints_accessor, [&](glm::u16vec4 joint, usize i) {
-      source.joints[i] = joint;
-    });
-
     const auto& weights_accessor = asset.accessors[weights_attrib->accessorIndex];
-    source.weights.resize(weights_accessor.count);
-    fastgltf::iterateAccessorWithIndex<glm::vec4>(asset, weights_accessor, [&](glm::vec4 weight, usize i) {
-      source.weights[i] = weight;
-    });
+    if (
+      readable(joints_accessor, "JOINTS_0", fastgltf::AccessorType::Vec4) &&
+      readable(weights_accessor, "WEIGHTS_0", fastgltf::AccessorType::Vec4)
+    ) {
+      source.joints.resize(joints_accessor.count);
+      fastgltf::iterateAccessorWithIndex<glm::u16vec4>(
+        asset,
+        joints_accessor,
+        [&](glm::u16vec4 joint, usize i) { source.joints[i] = joint; },
+        reader
+      );
+
+      source.weights.resize(weights_accessor.count);
+      fastgltf::iterateAccessorWithIndex<glm::vec4>(
+        asset,
+        weights_accessor,
+        [&](glm::vec4 weight, usize i) { source.weights[i] = weight; },
+        reader
+      );
+    }
   }
 
   return source;
 }
 
-// writes only the slot it is handed, so a whole model's primitives can be built at once
+// writes only the slot it is handed, so a whole model's primitives can be built at once. `on_memory_bound` is
+// `MeshBuildOptions::on_memory_bound`, for a caller that keeps count of what the build holds
 auto build_pending_mesh(
   Session& session,
   const fastgltf::Asset& asset,
+  const GltfBufferFiles& buffer_files,
   const PendingMesh& pending,
   const SkinBinding& skin,
-  ModelData::Mesh& out
+  ModelData::Mesh& out,
+  std::function<void(u64)> on_memory_bound = {}
 ) -> void {
   ZoneScoped;
 
@@ -526,7 +635,12 @@ auto build_pending_mesh(
   const auto& gltf_primitive = gltf_mesh.primitives[pending.gltf_primitive_index];
 
   auto name = fmt::format("{}_{}", std::string(gltf_mesh.name), pending.gltf_primitive_index);
-  auto built = build_mesh(read_gltf_primitive(asset, gltf_primitive, name), skin);
+  // the build takes the source over and frees it once it is welded, well before its memory peaks
+  auto built = build_mesh(
+    read_gltf_primitive(session, asset, buffer_files, gltf_primitive, name),
+    skin,
+    {.on_memory_bound = std::move(on_memory_bound)}
+  );
   if (!built.has_value()) {
     session.push_message(fmt::format("Primitive '{}' produced no renderable geometry.", name));
     // The slot has to stay so `MeshGroup::mesh_indices` keeps pointing at the right mesh.
@@ -538,6 +652,206 @@ auto build_pending_mesh(
   }
 
   out = std::move(built.value());
+}
+
+// what `build_mesh` will be handed for a primitive, read off its accessors, so both the dispatch order and the memory
+// estimate are known before a byte of it is read. A skinned model's primitive only counts as skinned when it carries
+// both joint streams
+static auto pending_mesh_shape(const fastgltf::Asset& asset, const PendingMesh& pending, bool is_model_skinned)
+  -> MeshBuildShape {
+  const auto& primitive = asset.meshes[pending.gltf_mesh_index].primitives[pending.gltf_primitive_index];
+  const auto has_attribute = [&primitive](std::string_view attribute) {
+    return primitive.findAttribute(attribute) != primitive.attributes.end();
+  };
+  const auto accessor_count = [&asset](usize accessor_index) {
+    return accessor_index < asset.accessors.size() ? static_cast<u64>(asset.accessors[accessor_index].count) : 0_u64;
+  };
+
+  auto shape = MeshBuildShape{};
+  const auto position = primitive.findAttribute("POSITION");
+  if (position == primitive.attributes.end()) {
+    return shape;
+  }
+
+  shape.vertex_count = accessor_count(position->accessorIndex);
+  // a primitive without an index buffer gets one index a vertex
+  shape.index_count = primitive.indicesAccessor.has_value() ? accessor_count(primitive.indicesAccessor.value())
+                                                            : shape.vertex_count;
+  shape.has_normals = has_attribute("NORMAL");
+  shape.has_texcoords = has_attribute("TEXCOORD_0");
+  shape.has_skin = is_model_skinned && has_attribute("JOINTS_0") && has_attribute("WEIGHTS_0");
+
+  return shape;
+}
+
+// takes `estimate` bytes of the session's mesh budget, and waits while the meshes in flight leave too little of it.
+// Nothing in flight always passes, so a mesh bigger than the whole budget runs alone instead of never
+static auto reserve_mesh_memory(Session& session, u64 estimate) -> void {
+  ZoneScoped;
+
+  auto& in_flight = session->mesh_bytes_in_flight;
+  const auto budget = session->memory_budget;
+  auto current = in_flight.load(std::memory_order_acquire);
+  while (true) {
+    const auto fits = current == 0 || (current <= budget && estimate <= budget - current);
+    if (fits) {
+      if (in_flight.compare_exchange_weak(current, current + estimate, std::memory_order_acq_rel)) {
+        return;
+      }
+
+      continue;
+    }
+
+    // a pool worker that sleeps here takes a thread the queued mesh jobs may need, so it runs them itself first, the
+    // way a barrier wait does. A thread outside the pool can only wait
+    if (this_thread_worker.id != ~0_u32 && session->job_manager.try_execute_one()) {
+      current = in_flight.load(std::memory_order_acquire);
+      continue;
+    }
+
+    in_flight.wait(current, std::memory_order_acquire);
+    current = in_flight.load(std::memory_order_acquire);
+  }
+}
+
+// hands back whatever `charge` holds of the budget above `bytes`, and wakes the dispatcher that may be waiting for
+// it. A mesh's charge is taken whole before it is dispatched and only ever shrinks after that, so a mesh in flight
+// never waits for memory and the ones in flight can always finish
+static auto shrink_mesh_charge(Session& session, u64& charge, u64 bytes) -> void {
+  if (bytes >= charge) {
+    return;
+  }
+
+  session->mesh_bytes_in_flight.fetch_sub(charge - bytes, std::memory_order_release);
+  session->mesh_bytes_in_flight.notify_all();
+  charge = bytes;
+}
+
+// a mesh that is built and compressed and waits for its turn to be written
+struct MeshStreamSlot {
+  CompressedMesh chunks = {};
+  u32 mesh_index = 0;
+  // what the mesh still holds of the budget, its chunks by the time it is ready
+  u64 charge = 0;
+  // false for a mesh that was skipped or failed, it still takes its turn so the ones after it are not held up
+  bool has_chunks = false;
+  bool is_ready = false;
+};
+
+// where finished meshes meet the file. Jobs finish in any order, `slots` are in dispatch order, and the chunks are
+// appended strictly in that order: whoever finishes the mesh next in line writes it and every consecutive one that is
+// already waiting. No job ever blocks on another here, a mesh that is early just leaves its chunks in its slot
+struct MeshStream {
+  Session& session;
+  AssetFileWriter& writer;
+  ModelData& model;
+  std::mutex mutex = {};
+  std::vector<MeshStreamSlot> slots = {};
+  // the slot to write next, and whether a thread is writing right now. Both belong to `mutex`
+  usize next = 0;
+  bool is_draining = false;
+  std::atomic<bool> has_failed = false;
+
+  MeshStream(Session& session_, AssetFileWriter& writer_, ModelData& model_)
+      : session(session_),
+        writer(writer_),
+        model(model_) {}
+};
+
+// writes every slot that is ready and next in line, then returns. One thread at a time does this, the others leave
+// their slot and go
+static auto drain_mesh_stream(MeshStream& stream) -> void {
+  ZoneScoped;
+
+  {
+    auto lock = std::unique_lock(stream.mutex);
+    if (stream.is_draining) {
+      return;
+    }
+
+    stream.is_draining = true;
+  }
+
+  while (true) {
+    auto slot = MeshStreamSlot{};
+    {
+      auto lock = std::unique_lock(stream.mutex);
+      if (stream.next >= stream.slots.size() || !stream.slots[stream.next].is_ready) {
+        stream.is_draining = false;
+        return;
+      }
+
+      slot = std::move(stream.slots[stream.next]);
+      stream.next++;
+    }
+
+    if (slot.has_chunks && !stream.has_failed.load(std::memory_order_relaxed)) {
+      auto& mesh = stream.model.meshes[slot.mesh_index];
+      if (auto appended = stream.writer.append_compressed_mesh(slot.chunks, mesh); !appended) {
+        stream.session.push_error(fmt::format("Failed to write mesh '{}': {}", mesh.name, appended.error()));
+        stream.has_failed.store(true, std::memory_order_relaxed);
+      }
+    }
+
+    // the mesh is written and its chunks are gone, which were the last of its share of the budget
+    slot.chunks = {};
+    shrink_mesh_charge(stream.session, slot.charge, 0);
+  }
+}
+
+// the job of one mesh of a streaming cook: build it, compress it, hand it over. `slot_index` is its place in dispatch
+// order, and `charge` is what the dispatcher took of the budget for it, the most the build can need. It is handed back
+// as the mesh gets past what needed it: the build reports each drop, a built mesh is down to its blob, and a
+// compressed one to its chunks, which is all that waits for its turn in the file
+static auto stream_pending_mesh(
+  MeshStream& stream,
+  const fastgltf::Asset& asset,
+  const GltfBufferFiles& buffer_files,
+  const PendingMesh& pending,
+  const SkinBinding& skin,
+  u32 mesh_index,
+  usize slot_index,
+  u64 charge
+) -> void {
+  ZoneScoped;
+
+  auto chunks = CompressedMesh{};
+  auto has_chunks = false;
+  // a cook that already failed is thrown away, so the rest of it isn't worth building
+  if (!stream.has_failed.load(std::memory_order_relaxed)) {
+    auto& mesh = stream.model.meshes[mesh_index];
+    build_pending_mesh(stream.session, asset, buffer_files, pending, skin, mesh, [&stream, &charge](u64 bytes) {
+      shrink_mesh_charge(stream.session, charge, bytes);
+    });
+
+    // the blob and the collision positions, and the chunks they are compressed into one after another, each in a
+    // buffer that is a little over the size of what goes into it
+    const auto mesh_bytes = mesh.blob.size() + mesh.collision_positions.size() * sizeof(f32);
+    shrink_mesh_charge(stream.session, charge, mesh_bytes * 2 + mesh_bytes / 128 + 4096);
+
+    auto compressed = stream.writer.compress_mesh(mesh, true);
+    if (compressed) {
+      chunks = std::move(*compressed);
+      has_chunks = true;
+    } else {
+      stream.session.push_error(fmt::format("Failed to compress mesh '{}': {}", mesh.name, compressed.error()));
+      stream.has_failed.store(true, std::memory_order_relaxed);
+    }
+  }
+
+  // nothing but the chunks is left, and a mesh that was skipped or failed holds nothing at all
+  shrink_mesh_charge(stream.session, charge, has_chunks ? chunks.stored_bytes() : 0_u64);
+
+  {
+    auto lock = std::unique_lock(stream.mutex);
+    auto& slot = stream.slots[slot_index];
+    slot.chunks = std::move(chunks);
+    slot.charge = charge;
+    slot.has_chunks = has_chunks;
+    slot.is_ready = true;
+  }
+
+  drain_mesh_stream(stream);
 }
 
 auto compile_model(Session& session, const ModelCompileRequest& request) -> option<ModelCompileResult> {
@@ -554,6 +868,12 @@ auto compile_model(Session& session, const ModelCompileRequest& request) -> opti
     return nullopt;
   }
 
+  // before anything reads a byte of the model, and it stays until every job below is done
+  const auto buffer_files = GltfBufferFiles::build(session, asset, request.path);
+  if (!buffer_files.has_value()) {
+    return nullopt;
+  }
+
   auto result = ModelCompileResult{};
   auto& model = result.model;
   model.name = request.name.empty() ? request.path.filename().string() : request.name;
@@ -561,7 +881,7 @@ auto compile_model(Session& session, const ModelCompileRequest& request) -> opti
 
   model.materials.reserve(asset.materials.size());
   for (const auto& gltf_material : asset.materials) {
-    model.materials.push_back(gltf_material_to_material(gltf_material, asset.textures.size()));
+    model.materials.push_back(gltf_material_to_material(session, gltf_material, asset.textures.size()));
   }
 
   compile_gltf_lights(asset, model);
@@ -577,7 +897,7 @@ auto compile_model(Session& session, const ModelCompileRequest& request) -> opti
   auto skin = option<SkinBuildData>(nullopt);
   auto joint_nodes = ankerl::unordered_dense::set<usize>();
   if (asset.skins.size() == 1) {
-    skin = build_gltf_skeleton(session, asset, asset.skins[0]);
+    skin = build_gltf_skeleton(session, asset, buffer_files.value(), asset.skins[0]);
     if (!skin.has_value()) {
       return nullopt;
     }
@@ -602,6 +922,32 @@ auto compile_model(Session& session, const ModelCompileRequest& request) -> opti
   // hole rather than shifting every UUID the sidecar has recorded after it
   model.animations.resize(skin.has_value() ? asset.animations.size() : 0_sz);
 
+  // a streaming cook builds the biggest meshes first, so the budget is spent on them while little else is competing for
+  // it, and that order, with ties broken by index, only depends on the model. It is also the order the chunks reach the
+  // file in, so the pack is the same whatever the thread count or the budget
+  auto dispatch_order = std::vector<u32>(pending_meshes.size());
+  std::iota(dispatch_order.begin(), dispatch_order.end(), 0_u32);
+  auto index_counts = std::vector<u64>();
+  // the most each mesh's build keeps alive at once, which is what it takes of the budget when it is dispatched
+  auto estimates = std::vector<u64>();
+  auto stream = option<MeshStream>(nullopt);
+  if (request.mesh_writer) {
+    index_counts.resize(pending_meshes.size());
+    estimates.resize(pending_meshes.size());
+    for (auto mesh_index = 0_sz; mesh_index < pending_meshes.size(); mesh_index++) {
+      const auto shape = pending_mesh_shape(asset, pending_meshes[mesh_index], skin.has_value());
+      index_counts[mesh_index] = shape.index_count;
+      estimates[mesh_index] = estimate_mesh_build_memory(shape);
+    }
+
+    std::ranges::sort(dispatch_order, [&index_counts](u32 lhs, u32 rhs) {
+      return index_counts[lhs] != index_counts[rhs] ? index_counts[lhs] > index_counts[rhs] : lhs < rhs;
+    });
+
+    stream.emplace(session, *request.mesh_writer, model);
+    stream->slots.resize(pending_meshes.size());
+  }
+
   {
     // texture decodes and mesh builds only read the parsed asset, so they share one barrier and
     // balance a texture-heavy model against a primitive-heavy one
@@ -611,10 +957,11 @@ auto compile_model(Session& session, const ModelCompileRequest& request) -> opti
       // a texture no material reads is most likely colour
       const auto usage_it = texture_usages.find(texture_index);
       const auto usage = usage_it != texture_usages.end() ? usage_it->second : TextureUsage::Color;
-      scope.dispatch([&session, &asset, &model, &result, texture_index, usage] {
+      scope.dispatch([&session, &asset, &buffer_files, &model, &result, texture_index, usage] {
         compile_gltf_texture(
           session,
           asset,
+          buffer_files.value(),
           texture_index,
           usage,
           model.name,
@@ -624,20 +971,55 @@ auto compile_model(Session& session, const ModelCompileRequest& request) -> opti
       });
     }
 
-    for (auto mesh_index = 0_sz; mesh_index < pending_meshes.size(); mesh_index++) {
-      scope.dispatch([&session, &asset, &model, &pending_meshes, &skin_binding, mesh_index] {
-        build_pending_mesh(session, asset, pending_meshes[mesh_index], skin_binding, model.meshes[mesh_index]);
+    for (auto slot_index = 0_sz; slot_index < dispatch_order.size(); slot_index++) {
+      const auto mesh_index = dispatch_order[slot_index];
+      if (stream.has_value()) {
+        // the dispatcher is what waits for room, a job never does, so the jobs in flight can always finish
+        const auto estimate = estimates[mesh_index];
+        reserve_mesh_memory(session, estimate);
+        stream->slots[slot_index].mesh_index = mesh_index;
+        scope.dispatch(
+          [&stream, &asset, &buffer_files, &pending_meshes, &skin_binding, mesh_index, slot_index, estimate] {
+            stream_pending_mesh(
+              stream.value(),
+              asset,
+              buffer_files.value(),
+              pending_meshes[mesh_index],
+              skin_binding,
+              mesh_index,
+              slot_index,
+              estimate
+            );
+          }
+        );
+        continue;
+      }
+
+      scope.dispatch([&session, &asset, &buffer_files, &model, &pending_meshes, &skin_binding, mesh_index] {
+        build_pending_mesh(
+          session,
+          asset,
+          buffer_files.value(),
+          pending_meshes[mesh_index],
+          skin_binding,
+          model.meshes[mesh_index]
+        );
       });
     }
 
     for (auto animation_index = 0_sz; animation_index < model.animations.size(); animation_index++) {
-      scope.dispatch([&asset, &model, &skin, animation_index] {
-        auto clip = build_gltf_animation(asset, asset.animations[animation_index], skin.value());
+      scope.dispatch([&asset, &buffer_files, &model, &skin, animation_index] {
+        auto clip = build_gltf_animation(asset, buffer_files.value(), asset.animations[animation_index], skin.value());
         if (clip.has_value()) {
           model.animations[animation_index] = std::move(clip.value());
         }
       });
     }
+  }
+
+  // the jobs are all done, so this is final. The error was reported by whoever hit it
+  if (stream.has_value() && stream->has_failed.load(std::memory_order_relaxed)) {
+    return nullopt;
   }
 
   for (const auto& mesh : model.meshes) {

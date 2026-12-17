@@ -4,6 +4,7 @@
 #include <vir/RenderGraph.hpp>
 #include <vir/Types.hpp>
 
+#include "Asset/AssetManager.hpp"
 #include "Asset/Texture.hpp"
 #include "Core/EventSystem.hpp"
 #include "Core/Input.hpp"
@@ -129,6 +130,11 @@ auto App::step(this App& self) -> void {
   if (!self.is_running)
     return;
 
+  // before any module updates, so loads that finished on workers appear at a frame boundary
+  if (self.registry.has<AssetManager>()) {
+    self.mod<AssetManager>().commit();
+  }
+
   self.registry.update(self.timestep);
 
   if (self.registry.has<Input>())
@@ -187,7 +193,7 @@ auto App::render_scene(this App& self, Scene& scene, std::function<auto()->void>
     if (draw_ui) {
       draw_ui();
     }
-    imgui->end_frame();
+    imgui->end_frame(&scene.renderer_cvar.system);
   }
 
   if (!game.program) {
@@ -303,6 +309,11 @@ auto App::with_working_directory(this App& self, const std::filesystem::path& di
 
 auto App::with_assets_directory(this App& self, const std::filesystem::path& dir) -> App& {
   self.assets_path = dir;
+  return self;
+}
+
+auto App::with_render_context(this App& self, std::unique_ptr<RenderContext> context) -> App& {
+  self.render_context = std::move(context);
   return self;
 }
 

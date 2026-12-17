@@ -61,6 +61,15 @@ static auto apply_preset(flecs::entity entity, EntityPreset preset) -> void {
           .erosion_octaves = 16,
         });
     } break;
+    case EntityPreset::Decal: {
+      auto& transform = entity.add<DecalComponent>().get_mut<TransformComponent>();
+      transform.rotation = glm::angleAxis(-glm::half_pi<f32>(), glm::vec3(1.0f, 0.0f, 0.0f));
+      transform.scale = glm::vec3(2.0f, 2.0f, 1.0f);
+    } break;
+    case EntityPreset::FogVolume: {
+      entity.add<FogVolumeComponent>().get_mut<TransformComponent>().scale = glm::vec3(8.0f, 4.0f, 8.0f);
+    } break;
+    case EntityPreset::HeightFog     : entity.add<HeightFogComponent>(); break;
     case EntityPreset::ProbeVolume   : entity.add<ProbeVolumeComponent>(); break;
     case EntityPreset::AudioSource   : entity.add<AudioSourceComponent>(); break;
     case EntityPreset::AudioListener : entity.add<AudioListenerComponent>(); break;
@@ -437,8 +446,7 @@ auto reset_component(EditTransaction& tx, flecs::entity entity, flecs::id compon
     return std::unexpected(fmt::format("'{}' has no {}", entity_label(entity), component_label(component)));
   }
 
-  // two steps so undo removes the fresh component before restoring the old one, writing the old bytes over it
-  // would hand back runtime handles (physics bodies) the remove already destroyed
+  // two steps, so undo also removes the component before it comes back and observers rebuild what hangs off it
   const auto label = fmt::format("reset {}", component_label(component));
   auto before = ComponentSnapshot::of(entity, component.raw_id());
   entity.remove(component);
@@ -462,11 +470,11 @@ auto paste_component(EditTransaction& tx, flecs::entity source, flecs::entity de
   }
 
   auto before = ComponentSnapshot::of(destination, component.raw_id());
-  if (!destination.has(component)) {
-    destination.add(component);
+  const auto json = Scene::component_to_json(source, component.entity());
+  if (!tx.scene.json_to_component(destination, component.entity(), json)) {
+    return std::unexpected(fmt::format("The fields of {} could not be read", component_label(component)));
   }
 
-  write_component_bytes(destination, component.raw_id(), ComponentBytes::copy_of(source, component.raw_id()));
   record_component(tx, destination, component, std::move(before), fmt::format("paste {}", component_label(component)));
 
   return {};
@@ -500,9 +508,8 @@ auto add_mesh_colliders(EditTransaction& tx, flecs::entity entity) -> std::expec
   return {};
 }
 
-auto apply_component_snapshot(
-  EditTransaction& tx, flecs::entity entity, flecs::id component, ComponentBytes before, ComponentBytes after
-) -> std::expected<void, std::string> {
+auto set_component_fields(EditTransaction& tx, flecs::entity entity, flecs::id component, const std::string_view json)
+  -> std::expected<void, std::string> {
   ZoneScoped;
 
   if (!is_live(entity)) {
@@ -513,18 +520,12 @@ auto apply_component_snapshot(
     return std::unexpected(fmt::format("'{}' has no {}", entity_label(entity), component_label(component)));
   }
 
-  if (before.is_empty() || after.is_empty() || before.size() != after.size()) {
-    return std::unexpected(fmt::format("{} has no data to write", component_label(component)));
+  auto before = ComponentSnapshot::of(entity, component.raw_id());
+  if (!tx.scene.json_to_component(entity, component.entity(), json)) {
+    return std::unexpected(fmt::format("The fields of {} could not be read", component_label(component)));
   }
 
-  write_component_bytes(entity, component.raw_id(), after);
-  record_component(
-    tx,
-    entity,
-    component,
-    {.is_present = true, .bytes = std::move(before)},
-    fmt::format("edit {}", component_label(component))
-  );
+  record_component(tx, entity, component, std::move(before), fmt::format("edit {}", component_label(component)));
 
   return {};
 }

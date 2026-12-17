@@ -68,57 +68,8 @@ auto entity_name(flecs::entity entity) -> std::string {
   return raw_name != nullptr ? std::string(raw_name) : std::string();
 }
 
-auto scene_arg(const McpArgs& args) -> std::expected<option<std::string>, std::string> {
-  simdjson::dom::object object;
-  if (args.raw().get(object)) {
-    return option<std::string>(nullopt);
-  }
-
-  simdjson::dom::element value;
-  if (object.at_key("scene").get(value)) {
-    return option<std::string>(nullopt);
-  }
-
-  switch (value.type()) {
-    case simdjson::dom::element_type::NULL_VALUE: return option<std::string>(nullopt);
-    case simdjson::dom::element_type::STRING    : return option<std::string>(std::string(std::string_view(value)));
-    case simdjson::dom::element_type::INT64     : return option<std::string>(std::to_string(i64(value)));
-    case simdjson::dom::element_type::UINT64    : return option<std::string>(std::to_string(u64(value)));
-    default                                     : break;
-  }
-
-  return std::unexpected("argument 'scene': expected a scene id string or 'active'");
-}
-
-auto resolve_scene(Editor& editor, const McpArgs& args) -> std::expected<EditorScene*, std::string> {
-  ZoneScoped;
-
-  const auto text = scene_arg(args);
-  if (!text) {
-    return std::unexpected(text.error());
-  }
-
-  const auto& arg = text.value();
-  if (!arg.has_value() || *arg == "active") {
-    auto* active = editor.editor_panel_registry.get<SceneHierarchyPanel>().get_scene();
-    if (active == nullptr) {
-      return std::unexpected("no scene is open");
-    }
-
-    return active;
-  }
-
-  const auto id = StringUtils::parse_integer<u64>(*arg);
-  if (!id.has_value()) {
-    return std::unexpected(fmt::format("argument 'scene': '{}' is not a scene id, use a number or 'active'", *arg));
-  }
-
-  auto* found = editor.scene_manager.find_scene(static_cast<SceneID>(*id));
-  if (found == nullptr) {
-    return std::unexpected(fmt::format("no scene with id {}, editor_state lists the open scenes", *arg));
-  }
-
-  return found;
+auto active_scene(Editor& editor) -> EditorScene* {
+  return editor.editor_panel_registry.get<SceneHierarchyPanel>().get_scene();
 }
 
 auto is_scene_entity(flecs::entity entity) -> bool {
@@ -313,7 +264,7 @@ auto resolve_component(Scene& scene, std::string_view name) -> std::expected<fle
 
   const auto& matches = !exact.empty() ? exact : loose;
   if (matches.size() == 1) {
-    return matches.front();
+    return flecs::id(scene.world, matches.front().raw_id());
   }
 
   if (matches.size() > 1) {
@@ -359,10 +310,10 @@ auto resolve_asset(std::string_view ref) -> std::expected<UUID, std::string> {
     return found;
   }
 
-  // project-relative, or any form resolve_content_path takes. Standalone assets such as materials are registered
+  // project-relative, or any form resolve_path takes. Standalone assets such as materials are registered
   // without their sidecar's extension
   if (App::has_mod<Editor>()) {
-    if (const auto path = resolve_content_path(App::mod<Editor>(), ref, false)) {
+    if (const auto path = resolve_path(App::mod<Editor>(), ref, false)) {
       auto candidate = *path;
       if (candidate.extension() == ".oxasset") {
         candidate.replace_extension();
@@ -384,34 +335,43 @@ auto resolve_asset(std::string_view ref) -> std::expected<UUID, std::string> {
   );
 }
 
-auto resolve_content_path(Editor& editor, const std::string_view text, const bool must_exist)
-  -> std::expected<std::filesystem::path, std::string> {
-  ZoneScoped;
-
-  constexpr std::string_view virtual_prefix = VFS::ASSETS_DIR;
-  if (
-    text.starts_with(virtual_prefix) && (text.size() == virtual_prefix.size() || text[virtual_prefix.size()] == '/')
-  ) {
-    const auto physical = App::get_vfs().to_physical(std::filesystem::path(text));
-    return resolve_project_path(editor, physical.string(), must_exist);
-  }
-
-  return resolve_project_path(editor, text, must_exist);
-}
-
 auto follow(Editor& editor, EditorScene& scene, flecs::entity entity) -> void {
   if (editor.editor_cvar.cvar_mcp_follow.get() == 0 || !entity.is_alive()) {
     return;
   }
 
-  if (editor.editor_panel_registry.get<SceneHierarchyPanel>().get_scene() != &scene) {
+  if (active_scene(editor) != &scene) {
     return;
   }
 
   editor.get_context().reset(EditorContext::Type::Entity, nullopt, entity);
 }
 
-auto resolve_project_path(Editor& editor, std::string_view text, bool must_exist)
+auto aim_at(const EditorScene& scene, const flecs::entity entity) -> AgentAim {
+  if (!entity.is_alive()) {
+    return {};
+  }
+
+  return {
+    .spot = EntitySpot{.scene = scene.get_id(), .entity = entity.id()},
+    .subject = entity_name(entity),
+  };
+}
+
+auto aim_at(const std::filesystem::path& path) -> AgentAim {
+  return {.spot = FileSpot{.path = path}, .subject = path.filename().string()};
+}
+
+auto aim_at(const UUID& asset) -> AgentAim {
+  auto path = std::filesystem::path();
+  if (const auto record = App::mod<AssetManager>().get_asset(asset)) {
+    path = record->source_path.empty() ? record->path : record->source_path;
+  }
+
+  return path.empty() ? AgentAim{} : aim_at(App::get_vfs().to_physical(path));
+}
+
+auto resolve_path(Editor& editor, std::string_view text, bool must_exist)
   -> std::expected<std::filesystem::path, std::string> {
   ZoneScoped;
 
@@ -424,7 +384,10 @@ auto resolve_project_path(Editor& editor, std::string_view text, bool must_exist
     return std::unexpected("the path is empty");
   }
 
-  const std::filesystem::path given(text);
+  constexpr std::string_view virtual_prefix = VFS::ASSETS_DIR;
+  const auto is_virtual = text.starts_with(virtual_prefix) &&
+                          (text.size() == virtual_prefix.size() || text[virtual_prefix.size()] == '/');
+  const auto given = is_virtual ? App::get_vfs().to_physical(std::filesystem::path(text)) : std::filesystem::path(text);
   for (const auto& part : given) {
     if (part == "..") {
       return std::unexpected(fmt::format("path '{}' must not contain '..'", text));
@@ -461,5 +424,116 @@ auto project_relative_text(Editor& editor, const std::filesystem::path& path) ->
   }
 
   return relative.generic_string();
+}
+
+static auto set_scene(ArgContext& context, const std::string_view path, EditorScene* editor_scene, SceneArg& out)
+  -> ArgStatus {
+  if (editor_scene == nullptr) {
+    return std::unexpected("no scene is open");
+  }
+
+  out = {.editor_scene = editor_scene, .scene = editor_scene->get_scene()};
+  if (out.scene == nullptr) {
+    return std::unexpected(fmt::format("argument '{}': the scene is not loaded", path));
+  }
+
+  context.scene = out.scene.get();
+
+  return {};
+}
+
+auto ArgType<SceneArg>::read(
+  ArgContext& context, const std::string_view path, const simdjson::dom::element value, SceneArg& out
+) -> ArgStatus {
+  auto text = std::string_view();
+  const auto is_text = !value.get(text);
+  if (is_text && text == "active") {
+    return read_absent(context, path, out);
+  }
+
+  const auto id = is_text ? StringUtils::parse_integer<i64>(text) : json_integer(value);
+  if (!id.has_value()) {
+    return type_error(path, "a scene id or 'active'", value);
+  }
+
+  auto* found = context.editor.scene_manager.find_scene(static_cast<SceneID>(*id));
+  if (found == nullptr) {
+    return std::unexpected(
+      fmt::format("argument '{}': no scene with id {}, editor_state lists the open scenes", path, *id)
+    );
+  }
+
+  return set_scene(context, path, found, out);
+}
+
+auto ArgType<SceneArg>::read_absent(ArgContext& context, const std::string_view path, SceneArg& out) -> ArgStatus {
+  return set_scene(context, path, active_scene(context.editor), out);
+}
+
+// every reference is a string that some `resolve` turns into a `T`
+template <typename T, typename Resolve>
+static auto read_ref(
+  const std::string_view path,
+  const simdjson::dom::element value,
+  const std::string_view expected,
+  T& out,
+  Resolve&& resolve
+) -> ArgStatus {
+  auto text = std::string_view();
+  if (value.get(text)) {
+    return type_error(path, expected, value);
+  }
+
+  auto resolved = resolve(text);
+  if (!resolved) {
+    return std::unexpected(fmt::format("argument '{}': {}", path, resolved.error()));
+  }
+
+  out = std::move(*resolved);
+
+  return {};
+}
+
+auto ArgType<flecs::entity>::read(
+  ArgContext& context, const std::string_view path, const simdjson::dom::element value, flecs::entity& out
+) -> ArgStatus {
+  OX_CHECK_NULL(context.scene);
+
+  return read_ref(path, value, "an entity path or '#id'", out, [&context](const std::string_view text) {
+    return resolve_entity(*context.scene, text);
+  });
+}
+
+auto ArgType<flecs::id>::read(
+  ArgContext& context, const std::string_view path, const simdjson::dom::element value, flecs::id& out
+) -> ArgStatus {
+  OX_CHECK_NULL(context.scene);
+
+  return read_ref(path, value, "a component name", out, [&context](const std::string_view text) {
+    return resolve_component(*context.scene, text);
+  });
+}
+
+auto ArgType<UUID>::read(ArgContext&, const std::string_view path, const simdjson::dom::element value, UUID& out)
+  -> ArgStatus {
+  return read_ref(path, value, "an asset uuid or path", out, [](const std::string_view text) {
+    return resolve_asset(text);
+  });
+}
+
+auto ArgType<ExistingPath>::read(
+  ArgContext& context, const std::string_view path, const simdjson::dom::element value, ExistingPath& out
+) -> ArgStatus {
+  return read_ref(path, value, "a path", out.path, [&context](const std::string_view text) {
+    return resolve_path(context.editor, text, true);
+  });
+}
+
+auto ArgType<ProjectPath>::read(
+  ArgContext& context, const std::string_view path, const simdjson::dom::element value, ProjectPath& out
+) -> ArgStatus {
+  return read_ref(path, value, "a path", out.path, [&context](const std::string_view text) {
+    return resolve_path(context.editor, text, false);
+  });
 }
 } // namespace ox

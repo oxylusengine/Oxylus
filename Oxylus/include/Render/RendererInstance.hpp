@@ -22,12 +22,18 @@
 #include "Scene/SceneGPU.hpp"
 #include "Scene/Terrain.hpp"
 
+// repeating the alias avoids dragging flecs.h into every consumer of this header
+namespace flecs {
+using entity_t = std::uint64_t;
+}
+
 namespace vir {
 struct ColorBlendAttachmentState;
 }
 
 namespace ox {
 struct RecordedFrame;
+struct RendererInstanceQueries;
 
 inline constexpr auto BASE_AMBIENT_COLOR = glm::vec3(0.02f, 0.03f, 0.04f);
 
@@ -155,7 +161,15 @@ struct RenderQueue2D {
     previous_offset = num_sprites;
   }
 
-  void add(u16 render_flags, f32 position_y, u32 transform_id, u32 material_id, f32 distance) {
+  void add(
+    u16 render_flags,
+    f32 position_y,
+    u32 transform_id,
+    u32 material_id,
+    f32 distance,
+    glm::vec2 frame_uv_size = {1.0f, 1.0f},
+    glm::vec2 frame_uv_offset = {0.0f, 0.0f}
+  ) {
     const u32 flags_and_distance = math::pack_u16(render_flags, glm::packHalf1x16(distance));
     const u32 materialid_and_ypos = math::pack_u16(static_cast<u16>(material_id), glm::packHalf1x16(position_y));
 
@@ -164,6 +178,8 @@ struct RenderQueue2D {
         .material_id16_ypos16 = materialid_and_ypos,
         .flags16_distance16 = flags_and_distance,
         .transform_id = transform_id,
+        .frame_uv_size16x2 = glm::packHalf2x16(frame_uv_size),
+        .frame_uv_offset16x2 = glm::packHalf2x16(frame_uv_offset),
       }
     );
 
@@ -195,9 +211,9 @@ struct RendererInstanceUpdateInfo {
   u32 max_meshlet_instance_count = 0;
 
   // the mesh and instance arrays are only rebuilt when the instance set changes, but skinned
-  // instances carry per-frame vertex pointers and bounds, so their upload runs more often
+  // instances carry per-frame vertex pointers and bounds, so only their entries upload more often
   bool meshes_dirty = false;
-  bool mesh_instances_dirty = false;
+  bool skinned_mesh_instances_dirty = false;
 
   std::span<GPU::TransformID> dirty_transform_ids = {};
   std::span<GPU::Transforms> gpu_transforms = {};
@@ -206,6 +222,9 @@ struct RendererInstanceUpdateInfo {
   std::span<u64> gpu_mesh_blas_addresses = {};
   std::span<GPU::MeshInstance> gpu_mesh_instances = {};
   std::span<u32> dirty_mesh_instance_indices = {};
+  // entries appended or moved without a rebuild, uploaded on their own
+  std::span<const u32> changed_mesh_instance_indices = {};
+  bool is_gpu_meshes_changed = false;
 
   std::span<const SkinnedMeshInstance> skinned_mesh_instances = {};
   std::span<GPU::SkinningTransform> skinning_transforms = {};
@@ -221,7 +240,7 @@ struct ParticleMeshDraw {
   u32 index_count = 0;
 };
 
-struct TransformRun {
+struct UploadRun {
   u32 src = 0;
   u32 dst = 0;
   u32 count = 0;
@@ -236,24 +255,30 @@ struct FrameData {
 
   u32 skinned_instance_count = 0;
   u32 skinned_vertex_total = 0;
+  // only the instances whose skinned vertices change this frame, one dispatch covers all of them
   std::vector<GPU::SkinJob> skin_jobs = {};
+  u32 skin_group_count = 0;
   std::shared_ptr<const std::vector<vir::AccelerationStructureBuild>> skinned_blas_builds = {};
   std::shared_ptr<const std::vector<vir::AccelerationStructureBuild>> tlas_builds = {};
 
   // projected transforms packed per run, no runs means no upload
   std::vector<GPU::TransformWorld> transforms_world = {};
   std::vector<GPU::TransformPrevious> transforms_previous = {};
-  std::vector<TransformRun> transform_runs = {};
+  std::vector<UploadRun> transform_runs = {};
 
   // meshes and instances are only filled when they changed
   std::vector<GPU::Mesh> meshes = {};
+  // packed per run like transforms: everything, only the skinned entries, or nothing
   std::vector<GPU::MeshInstance> mesh_instances = {};
+  std::vector<UploadRun> mesh_instance_runs = {};
   std::vector<u64> blas_addresses = {};
   // one entry per skinned instance rather than per mesh, because ten characters sharing a model
   // need ten structures. Renderer owned and uploaded every frame, so a moving address cannot
   // outlive a scene dirty flag that never fires
   std::vector<u64> skinned_blas_addresses = {};
+  // packed per run like transforms, only the bones of poses that moved
   std::vector<GPU::SkinningTransform> skinning_transforms = {};
+  std::vector<UploadRun> skinning_transform_runs = {};
   std::vector<GPU::Light> lights = {};
   std::vector<u32> dirty_mesh_instances = {};
   std::vector<GPU::MeshBounds> removed_mesh_bounds = {};
@@ -309,7 +334,12 @@ struct FrameShape {
   VkAccelerationStructureKHR tlas = VK_NULL_HANDLE;
   bool is_debugging = false;
   bool has_meshes = false;
+  bool has_blend_meshes = false;
+  bool has_refractors = false;
   bool has_terrain = false;
+  bool has_decals = false;
+  bool has_height_fog = false;
+  bool has_volumetric_fog = false;
   bool has_sprites = false;
   bool has_particles = false;
   bool has_atmosphere = false;
@@ -372,6 +402,7 @@ struct FrameValues {
   vir::ValueID skinning_transforms = vir::ValueID::Invalid;
   vir::ValueID skinned_vertices = vir::ValueID::Invalid;
   vir::ValueID meshlet_instances = vir::ValueID::Invalid;
+  vir::ValueID transparent_meshlet_instances = vir::ValueID::Invalid;
   vir::ValueID visible_meshlet_instances_indices = vir::ValueID::Invalid;
   vir::ValueID meshlet_instance_visibility_mask = vir::ValueID::Invalid;
   vir::ValueID reordered_indices = vir::ValueID::Invalid;
@@ -379,9 +410,12 @@ struct FrameValues {
   vir::ValueID camera = vir::ValueID::Invalid;
   vir::ValueID atmosphere = vir::ValueID::Invalid;
   vir::ValueID lights = vir::ValueID::Invalid;
+  vir::ValueID decals = vir::ValueID::Invalid;
+  vir::ValueID decal_tiles = vir::ValueID::Invalid;
   vir::ValueID exposure = vir::ValueID::Invalid;
   vir::ValueID dirty_mesh_instances = vir::ValueID::Invalid;
   vir::ValueID removed_mesh_bounds = vir::ValueID::Invalid;
+  vir::ValueID skin_jobs = vir::ValueID::Invalid;
   vir::ValueID terrain_patch_visibility_mask = vir::ValueID::Invalid;
   vir::ValueID tlas = vir::ValueID::Invalid;
 };
@@ -399,6 +433,7 @@ struct CullGeometryContext {
   GPU::CullFlag cull_flags = GPU::CullFlag::TestAll;
   vir::ValueID vsm_clipmaps_buffer = vir::ValueID::Invalid;
   vir::ValueID vsm_clipmap_dirty_flags_buffer = vir::ValueID::Invalid;
+  vir::ValueID vsm_mesh_clipmap_masks_buffer = vir::ValueID::Invalid;
 
   // HiZ pyramid attachment consumed by `cull_meshlets_hiz` (only when `use_hiz`).
   vir::ValueID hiz_attachment = vir::ValueID::Invalid;
@@ -409,6 +444,10 @@ struct CullGeometryContext {
   vir::ValueID visibility_buffer = vir::ValueID::Invalid;
   vir::ValueID cull_meshlets_cmd_buffer = vir::ValueID::Invalid;
   vir::ValueID draw_geometry_cmd_buffer = vir::ValueID::Invalid;
+
+  vir::ValueID transparent_meshlet_instances = vir::ValueID::Invalid;
+  vir::ValueID blend_cull_meshlets_cmd_buffer = vir::ValueID::Invalid;
+  vir::ValueID refractor_cull_meshlets_cmd_buffer = vir::ValueID::Invalid;
 };
 
 struct CullGeometryPointSpotContext {
@@ -451,6 +490,44 @@ struct MainGeometryContext {
 
 struct LightGridContext {
   vir::ValueID light_grid_buffer = vir::ValueID::Invalid;
+};
+
+struct DecalCullContext {
+  vir::ValueID depth_attachment = vir::ValueID::Invalid;
+};
+
+struct HeightFogContext {
+  vir::ValueID depth_attachment = vir::ValueID::Invalid;
+  vir::ValueID final_attachment = vir::ValueID::Invalid;
+  // the integrated froxels, or a stand in the shaders never sample without volumetric fog
+  vir::ValueID froxel_attachment = vir::ValueID::Invalid;
+};
+
+struct VolumetricFogContext {
+  vir::ValueID lighting_buffer = vir::ValueID::Invalid;
+  vir::ValueID light_grid_buffer = vir::ValueID::Invalid;
+  vir::ValueID pointspot_views_buffer = vir::ValueID::Invalid;
+  vir::ValueID directional_clipmaps_buffer = vir::ValueID::Invalid;
+  vir::ValueID vsm_page_table_attachment = vir::ValueID::Invalid;
+  vir::ValueID pointspot_page_table_attachment = vir::ValueID::Invalid;
+  vir::ValueID vsm_physical_pages_attachment = vir::ValueID::Invalid;
+
+  // the ambient comes from these where they reach, and from the sky elsewhere
+  vir::ValueID probe_volumes_buffer = vir::ValueID::Invalid;
+  vir::ValueID probe_states_buffer = vir::ValueID::Invalid;
+  vir::ValueID irradiance_attachment = vir::ValueID::Invalid;
+  vir::ValueID distance_attachment = vir::ValueID::Invalid;
+  vir::ValueID sky_cubemap_attachment = vir::ValueID::Invalid;
+
+  vir::ValueID tile_depth_attachment = vir::ValueID::Invalid;
+  vir::ValueID integrated_attachment = vir::ValueID::Invalid;
+};
+
+struct VolumetricFogVariables {
+  vir::ValueID params = vir::ValueID::Invalid;
+  vir::ValueID fog_volumes = vir::ValueID::Invalid;
+  vir::ValueID history = vir::ValueID::Invalid;
+  vir::ValueID previous_history = vir::ValueID::Invalid;
 };
 
 struct TerrainContext {
@@ -524,6 +601,7 @@ struct RMVSMContext {
   vir::ValueID directional_clipmaps_buffer = vir::ValueID::Invalid;
 
   vir::ValueID depth_attachment = vir::ValueID::Invalid;
+  vir::ValueID froxel_tile_depth_attachment = vir::ValueID::Invalid;
   vir::ValueID normal_attachment = vir::ValueID::Invalid;
   vir::ValueID virtual_page_table_attachment = vir::ValueID::Invalid;
   vir::ValueID physical_page_table_attachment = vir::ValueID::Invalid;
@@ -532,6 +610,11 @@ struct RMVSMContext {
   vir::ValueID pointspot_views_buffer = vir::ValueID::Invalid;
   vir::ValueID pointspot_layer_dirty_mask_buffer = vir::ValueID::Invalid;
   vir::ValueID pointspot_page_table_attachment = vir::ValueID::Invalid;
+
+  vir::ValueID refractor_visbuffer_attachment = vir::ValueID::Invalid;
+  vir::ValueID refractor_depth_attachment = vir::ValueID::Invalid;
+  vir::ValueID blend_visbuffer_attachment = vir::ValueID::Invalid;
+  vir::ValueID blend_depth_attachment = vir::ValueID::Invalid;
 };
 
 auto bind_vsm_pointspot_spec_constants(vir::Module& module) -> vir::Module&;
@@ -577,6 +660,8 @@ struct PBRContext {
   vir::ValueID emissive_attachment = vir::ValueID::Invalid;
   vir::ValueID metallic_roughness_occlusion_attachment = vir::ValueID::Invalid;
   vir::ValueID ambient_occlusion_attachment = vir::ValueID::Invalid;
+  // only with contact shadows
+  vir::ValueID contact_visibility_attachment = vir::ValueID::Invalid;
 
   vir::ValueID light_grid_buffer = vir::ValueID::Invalid;
 
@@ -585,6 +670,67 @@ struct PBRContext {
   vir::ValueID vsm_physical_pages_attachment = vir::ValueID::Invalid;
   vir::ValueID vsm_page_table_attachment = vir::ValueID::Invalid;
   vir::ValueID directional_clipmaps_buffer = vir::ValueID::Invalid;
+
+  vir::ValueID lighting_buffer = vir::ValueID::Invalid;
+  // only without an atmosphere, which stands in for the sky
+  vir::ValueID sky_buffer = vir::ValueID::Invalid;
+};
+
+struct RefractorReflectionResources {
+  vir::ValueID camera = vir::ValueID::Invalid;
+  vir::ValueID refractor_visbuffer_attachment = vir::ValueID::Invalid;
+  vir::ValueID refractor_depth_attachment = vir::ValueID::Invalid;
+  vir::ValueID opaque_depth_attachment = vir::ValueID::Invalid;
+  vir::ValueID opaque_normal_attachment = vir::ValueID::Invalid;
+  vir::ValueID depth_hierarchy = vir::ValueID::Invalid;
+  vir::ValueID meshes = vir::ValueID::Invalid;
+  vir::ValueID mesh_instances = vir::ValueID::Invalid;
+  vir::ValueID meshlet_instances = vir::ValueID::Invalid;
+  vir::ValueID transforms = vir::ValueID::Invalid;
+  vir::ValueID materials = vir::ValueID::Invalid;
+  vir::ValueID lighting_buffer = vir::ValueID::Invalid;
+  vir::ValueID reflection_attachment = vir::ValueID::Invalid;
+};
+
+struct TransparencyContext {
+  vir::ValueID draw_cmd_buffer = vir::ValueID::Invalid;
+  vir::ValueID visibility_buffer = vir::ValueID::Invalid;
+  vir::ValueID hiz_attachment = vir::ValueID::Invalid;
+
+  vir::ValueID final_attachment = vir::ValueID::Invalid;
+  vir::ValueID depth_attachment = vir::ValueID::Invalid;
+  vir::ValueID reactive_mask_attachment = vir::ValueID::Invalid;
+
+  vir::ValueID sky_transmittance_lut_attachment = vir::ValueID::Invalid;
+  vir::ValueID sky_aerial_perspective_lut_attachment = vir::ValueID::Invalid;
+  vir::ValueID sky_cubemap_attachment = vir::ValueID::Invalid;
+
+  vir::ValueID lighting_buffer = vir::ValueID::Invalid;
+  vir::ValueID light_grid_buffer = vir::ValueID::Invalid;
+  vir::ValueID pointspot_views_buffer = vir::ValueID::Invalid;
+  vir::ValueID pointspot_page_table_attachment = vir::ValueID::Invalid;
+  vir::ValueID vsm_physical_pages_attachment = vir::ValueID::Invalid;
+  vir::ValueID vsm_page_table_attachment = vir::ValueID::Invalid;
+  vir::ValueID directional_clipmaps_buffer = vir::ValueID::Invalid;
+
+  vir::ValueID probe_volumes_buffer = vir::ValueID::Invalid;
+  vir::ValueID probe_states_buffer = vir::ValueID::Invalid;
+  vir::ValueID irradiance_attachment = vir::ValueID::Invalid;
+  vir::ValueID distance_attachment = vir::ValueID::Invalid;
+
+  vir::ValueID accumulation_attachment = vir::ValueID::Invalid;
+  vir::ValueID revealage_attachment = vir::ValueID::Invalid;
+  vir::ValueID accumulation_front_attachment = vir::ValueID::Invalid;
+  vir::ValueID revealage_front_attachment = vir::ValueID::Invalid;
+
+  vir::ValueID refractor_visbuffer_attachment = vir::ValueID::Invalid;
+  vir::ValueID refractor_depth_attachment = vir::ValueID::Invalid;
+  vir::ValueID transmission_attachment = vir::ValueID::Invalid;
+  vir::ValueID refractor_reflection_attachment = vir::ValueID::Invalid;
+
+  // the atmosphere, or the sky when the scene has none
+  vir::ValueID environment_buffer = vir::ValueID::Invalid;
+  vir::ValueID froxel_attachment = vir::ValueID::Invalid;
 };
 
 struct ProbeVolumeKey {
@@ -656,6 +802,13 @@ struct DebugContext {
   vir::ValueID sssr_confidence_attachment = vir::ValueID::Invalid;
   vir::ValueID sssr_variance_attachment = vir::ValueID::Invalid;
   vir::ValueID sssr_sample_count_attachment = vir::ValueID::Invalid;
+
+  // invalid when the frame has no blend meshes or no refractors, the pass binds stand-ins then
+  vir::ValueID wboit_revealage_attachment = vir::ValueID::Invalid;
+  vir::ValueID wboit_revealage_front_attachment = vir::ValueID::Invalid;
+  vir::ValueID refractor_visbuffer_attachment = vir::ValueID::Invalid;
+  vir::ValueID refractor_depth_attachment = vir::ValueID::Invalid;
+  vir::ValueID reactive_mask_attachment = vir::ValueID::Invalid;
 };
 
 // Reactivity is a coverage value in [0, 1], so overlapping alpha blended draws combine as
@@ -741,6 +894,7 @@ struct ParticleContext {
   vir::ValueID depth_attachment = vir::ValueID::Invalid;
   // alpha blended particles have no usable motion vector, so they mark themselves reactive instead
   vir::ValueID reactive_mask_attachment = vir::ValueID::Invalid;
+  vir::ValueID froxel_attachment = vir::ValueID::Invalid;
 
   vir::ValueID particles_buffer = vir::ValueID::Invalid;
   vir::ValueID sort_keys_buffer = vir::ValueID::Invalid;
@@ -813,6 +967,9 @@ struct ShadowVariables {
   vir::ValueID pointspot_removed_count = vir::ValueID::Invalid;
   vir::ValueID dirty_count = vir::ValueID::Invalid;
   vir::ValueID removed_count = vir::ValueID::Invalid;
+  vir::ValueID page_owners = vir::ValueID::Invalid;
+  vir::ValueID mesh_clipmap_masks = vir::ValueID::Invalid;
+  vir::ValueID is_page_owners_reset = vir::ValueID::Invalid;
 };
 
 struct PBRVariables {
@@ -824,6 +981,7 @@ struct PBRVariables {
   vir::ValueID vbgtao_settings = vir::ValueID::Invalid;
   vir::ValueID vbgtao_denoise_push = vir::ValueID::Invalid;
   vir::ValueID rtao_push = vir::ValueID::Invalid;
+  vir::ValueID contact_shadows = vir::ValueID::Invalid;
   vir::ValueID lighting = vir::ValueID::Invalid;
   vir::ValueID sky = vir::ValueID::Invalid;
 };
@@ -961,8 +1119,8 @@ struct PreparedFrame {
   UploadVariables meshes_upload = {};
   UploadVariables blas_addresses_upload = {};
   UploadVariables skinned_blas_addresses_upload = {};
-  UploadVariables mesh_instances_upload = {};
-  UploadVariables skinning_transforms_upload = {};
+  vir::ValueID mesh_instances_staging = vir::ValueID::Invalid;
+  vir::ValueID skinning_transforms_staging = vir::ValueID::Invalid;
   UploadVariables lights_upload = {};
   vir::ValueID is_meshlet_visibility_reset = vir::ValueID::Invalid;
   vir::ValueID is_terrain_visibility_reset = vir::ValueID::Invalid;
@@ -972,10 +1130,15 @@ struct PreparedFrame {
   vir::ValueID atmosphere = vir::ValueID::Invalid;
   vir::ValueID dirty_mesh_instances = vir::ValueID::Invalid;
   vir::ValueID removed_mesh_bounds = vir::ValueID::Invalid;
+  vir::ValueID skin_jobs = vir::ValueID::Invalid;
   vir::ValueID probe_volumes = vir::ValueID::Invalid;
+  vir::ValueID decals = vir::ValueID::Invalid;
+  vir::ValueID decal_count = vir::ValueID::Invalid;
+  VolumetricFogVariables volumetric_fog = {};
   vir::ValueID sprites = vir::ValueID::Invalid;
 
   vir::ValueID meshlet_instances = vir::ValueID::Invalid;
+  vir::ValueID transparent_meshlet_instances = vir::ValueID::Invalid;
   vir::ValueID visible_meshlet_instances_indices = vir::ValueID::Invalid;
   vir::ValueID reordered_indices = vir::ValueID::Invalid;
   vir::ValueID terrain_visible_patches = vir::ValueID::Invalid;
@@ -1017,6 +1180,7 @@ struct FrameParams {
   FrameShape shape = {};
   const RendererCVar* cvar = nullptr;
   f32 delta_time = 0.0f;
+  f32 time = 0.0f;
   u32 frame_index = 0;
   bool is_upscaling = false;
   glm::uvec2 render_size = {};
@@ -1049,6 +1213,7 @@ struct FrameParams {
 
   // virtual shadow maps
   bool vsm_sun_moved = false;
+  bool is_vsm_page_owners_reset = false;
   GPU::VSMContext vsm = {};
   GPU::VSMPointSpotContext vsm_pointspot = {};
   std::array<GPU::VirtualClipmap, RMVSMContext::MAX_DIRECTIONAL_CLIPMAP_COUNT> vsm_directional_clipmaps = {};
@@ -1089,6 +1254,9 @@ public:
   ) -> void;
 
   auto clear_stages(this RendererInstance& self) -> void;
+
+  // has to run before the scene's world is released, the cached queries are finalized against it
+  auto release_queries(this RendererInstance& self) -> void;
 
   // renders into `target`, which the frame leaves at `vir::Access::FragmentSampled`
   auto render(
@@ -1132,6 +1300,13 @@ public:
   static auto cull_geometry(
     vir::Module& module, RenderContext& render_context, FrameRecording& recording, CullGeometryContext& context
   ) -> void;
+  static auto cull_transparent(
+    vir::Module& module,
+    RenderContext& render_context,
+    FrameRecording& recording,
+    CullGeometryContext& context,
+    bool is_refractor_list
+  ) -> vir::ValueID;
   static auto cull_geometry_pointspot(
     vir::Module& module, RenderContext& render_context, FrameRecording& recording, CullGeometryPointSpotContext& context
   ) -> void;
@@ -1158,9 +1333,30 @@ public:
   auto draw_for_visbuffer_ms(
     this RendererInstance& self, vir::Module& module, FrameRecording& recording, MainGeometryContext& context
   ) -> void;
+  auto draw_transparent_visbuffer(
+    this RendererInstance& self,
+    vir::Module& module,
+    FrameRecording& recording,
+    CullGeometryContext& cull_context,
+    MainGeometryContext& main_context,
+    bool is_refractor_list
+  ) -> std::pair<vir::ValueID, vir::ValueID>;
   auto decode_visbuffer(
     this RendererInstance& self, vir::Module& module, FrameRecording& recording, MainGeometryContext& context
   ) -> void;
+  auto cull_decals(
+    this RendererInstance& self, vir::Module& module, FrameRecording& recording, DecalCullContext& context
+  ) -> void;
+  auto apply_height_fog(
+    this RendererInstance& self, vir::Module& module, FrameRecording& recording, HeightFogContext& context
+  ) -> void;
+  auto record_volumetric_fog(
+    this RendererInstance& self, vir::Module& module, FrameRecording& recording, VolumetricFogContext& context
+  ) -> void;
+  auto record_volumetric_fog_tile_depth(
+    this RendererInstance& self, vir::Module& module, FrameRecording& recording, vir::ValueID& depth_attachment
+  ) -> vir::ValueID;
+  auto allocate_volumetric_fog_resources(this RendererInstance& self, glm::uvec2 render_size) -> void;
   auto draw_virtual_shadowmap(
     this RendererInstance& self, vir::Module& module, FrameRecording& recording, RMVSMContext& context
   ) -> void;
@@ -1212,6 +1408,10 @@ public:
   auto tlas_has_consumer(this const RendererInstance& self, const RendererCVar& cvar) -> bool;
   // baked into the program, so it is part of the frame shape
   auto tlas_handle(this const RendererInstance& self) -> VkAccelerationStructureKHR;
+  // traced on async compute, so the earlier it is recorded the sooner lighting finds it done
+  auto draw_contact_shadows(
+    this RendererInstance& self, vir::Module& module, FrameRecording& recording, vir::ValueID& depth
+  ) -> vir::ValueID;
   auto apply_pbr(
     this RendererInstance& self, vir::Module& module, FrameRecording& recording, PBRContext& context, vir::ValueID dst
   ) -> vir::ValueID;
@@ -1276,6 +1476,23 @@ public:
   static auto record_sssr(
     vir::Module& module, RenderContext& render_context, FrameRecording& recording, SSSRContext& context
   ) -> void;
+  static auto record_sssr_refractor_trace(
+    vir::Module& module,
+    RenderContext& render_context,
+    FrameRecording& recording,
+    RefractorReflectionResources resources
+  ) -> RefractorReflectionResources;
+  auto draw_transparency(
+    this RendererInstance& self, vir::Module& module, FrameRecording& recording, TransparencyContext& context
+  ) -> void;
+  static auto resolve_transparency(vir::Module& module, RenderContext& render_context, TransparencyContext& context)
+    -> void;
+  static auto build_transmission_source(
+    vir::Module& module, RenderContext& render_context, vir::ValueID final_attachment
+  ) -> std::pair<vir::ValueID, vir::ValueID>;
+  auto shade_refractors(
+    this RendererInstance& self, vir::Module& module, FrameRecording& recording, TransparencyContext& context
+  ) -> void;
   static auto generate_sssr_depth_hierarchy(
     vir::Module& module,
     RenderContext& render_context,
@@ -1300,11 +1517,15 @@ public:
 
   FrameProgramStats program_stats = {};
 
+  // renders through this camera entity whatever the scene's own cameras say, the editor's viewport camera
+  flecs::entity_t camera_override = 0;
+
   // read by passes and their variables, filled per frame
   FrameParams frame_params = {};
   FrameData frame_data = {};
 
 private:
+  std::unique_ptr<RendererInstanceQueries> queries;
   SharedResources shared_resources = {};
   std::vector<RenderStageCallback> stage_callbacks;
   std::vector<std::vector<usize>> before_callbacks;
@@ -1367,18 +1588,25 @@ private:
   glm::vec2 current_jitter = {};
   glm::vec2 previous_jitter = {};
   u32 jitter_frame_index = 0;
+  f64 shading_time = 0.0;
+  // shading_time without the hourly wrap, so the fog noise's drift never jumps
+  f64 fog_noise_time = 0.0;
 
   vir::Extent3D sky_view_lut_extent = {.width = 312, .height = 192, .depth = 1};
   vir::Extent3D sky_aerial_perspective_lut_extent = {.width = 32, .height = 32, .depth = 32};
 
   GPU::Camera camera_data = {};
   GPU::Camera previous_camera_data = {};
+  flecs::entity_t previous_camera_entity = 0;
+  // this frame's view is unrelated to the last one, so temporal history reprojected from it is stale
+  bool is_camera_cut = true;
 
   GPU::SceneFlags gpu_scene_flags = {};
 
   GPU::TonemapType tonemap_type = GPU::TonemapType::AgX;
 
   bool directional_light_cast_shadows = true;
+  f32 directional_contact_shadow_strength = 0.0f;
   bool sun_direction_changed = false;
   glm::vec3 light_grid_origin = {};
   glm::vec3 previous_sun_direction = {};
@@ -1388,6 +1616,16 @@ private:
   ankerl::svector<GPU::ProbeVolume, 8> probe_volumes = {};
   ankerl::svector<ProbeVolumeKey, 8> probe_volume_keys = {};
   ankerl::svector<ProbeVolumeScroll, 8> probe_volume_scrolls = {};
+  std::vector<GPU::Decal> decals = {};
+  bool has_warned_decal_limit = false;
+
+  GPU::VolumetricFogParams volumetric_fog_params = {};
+  ankerl::svector<GPU::FogVolume, 8> fog_volumes = {};
+  bool has_warned_fog_volume_limit = false;
+  glm::uvec2 volumetric_fog_render_size = {};
+  bool volumetric_fog_history_valid = false;
+  bool volumetric_fog_history_ping = false;
+  std::array<Texture, 2> volumetric_fog_history{};
   GPU::Atmosphere atmosphere = {};
   GPU::Atmosphere atmosphere_lut_state = {};
   bool atmosphere_lut_state_valid = false;
@@ -1412,6 +1650,11 @@ private:
   BufferID transforms_previous_buffer = BufferID::Invalid;
   BufferID mesh_instances_buffer = BufferID::Invalid;
   BufferID skinning_transforms_buffer = BufferID::Invalid;
+  // false from `update` until that frame submits, so a frame that never ran makes the next one
+  // upload and skin everything instead of only what moved
+  bool is_skinning_synced = false;
+  // the same for the mesh instance buffer, so a frame that never ran makes the next one upload it whole
+  bool is_mesh_instances_synced = false;
   // in the same quantized format as the bind pose, so every downstream consumer works by pointer
   // swap alone
   BufferID skinned_vertices_buffer = BufferID::Invalid;
@@ -1476,6 +1719,8 @@ private:
 
   Texture vsm_virtual_page_table = {};
   Texture vsm_pointspot_virtual_page_table = {};
+  // the page table entry each physical page was last given to
+  BufferID vsm_page_owners_buffer = BufferID::Invalid;
   std::array<glm::ivec2, RMVSMContext::MAX_DIRECTIONAL_CLIPMAP_COUNT> previous_directional_clipmap_offsets = {};
   f32 previous_directional_clipmap_width = 0.0f;
   f32 previous_directional_shadow_distance = 0.0f;

@@ -5,7 +5,9 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <type_traits>
 
+#include "Core/Option.hpp"
 #include "Core/Types.hpp"
 #include "Core/UUID.hpp"
 #include "Utils/Command.hpp"
@@ -22,6 +24,9 @@ enum class EntityPreset : u8 {
   Sun,
   Terrain,
   ProbeVolume,
+  Decal,
+  HeightFog,
+  FogVolume,
   AudioSource,
   AudioListener,
   ParticleSystem,
@@ -41,6 +46,9 @@ constexpr static auto ENTITY_PRESETS = std::array{
   EntityPresetInfo{EntityPreset::Sun, "sun", "sun"},
   EntityPresetInfo{EntityPreset::Terrain, "terrain", "terrain"},
   EntityPresetInfo{EntityPreset::ProbeVolume, "probe_volume", "probe_volume"},
+  EntityPresetInfo{EntityPreset::Decal, "decal", "decal"},
+  EntityPresetInfo{EntityPreset::HeightFog, "height_fog", "height_fog"},
+  EntityPresetInfo{EntityPreset::FogVolume, "fog_volume", "fog_volume"},
   EntityPresetInfo{EntityPreset::AudioSource, "audio_source", "audio_source"},
   EntityPresetInfo{EntityPreset::AudioListener, "audio_listener", "audio_listener"},
   EntityPresetInfo{EntityPreset::ParticleSystem, "particle_system", "particle_system"},
@@ -61,16 +69,22 @@ struct EditTransaction {
 
 auto begin_edit(Editor& editor, Scene& scene, std::string label) -> EditTransaction;
 
+// for the editor's own ui, where an edit that fails goes to the log. Gives what `edit` made, if it makes anything
 template <typename Fn>
 auto edit_scene(Editor& editor, Scene& scene, std::string label, Fn&& edit) {
+  using Value = std::invoke_result_t<Fn, EditTransaction&>::value_type;
+
   auto tx = begin_edit(editor, scene, std::move(label));
-  auto result = edit(tx);
+  auto result = std::forward<Fn>(edit)(tx);
   if (!result) {
     OX_LOG_ERROR("{}", result.error());
   }
 
   tx.commit();
-  return result;
+
+  if constexpr (!std::is_void_v<Value>) {
+    return result ? option<Value>(std::move(*result)) : nullopt;
+  }
 }
 
 // empty when `entity` can be called `name`
@@ -97,8 +111,7 @@ auto paste_component(EditTransaction& tx, flecs::entity source, flecs::entity de
   -> std::expected<void, std::string>;
 auto add_mesh_colliders(EditTransaction& tx, flecs::entity entity) -> std::expected<void, std::string>;
 
-// `before` is a copy of the component taken ahead of the edit, `after` is what to write over it
-auto apply_component_snapshot(
-  EditTransaction& tx, flecs::entity entity, flecs::id component, ComponentBytes before, ComponentBytes after
-) -> std::expected<void, std::string>;
+// writes the fields `json` names, in the form `Scene::component_to_json` gives
+auto set_component_fields(EditTransaction& tx, flecs::entity entity, flecs::id component, std::string_view json)
+  -> std::expected<void, std::string>;
 } // namespace ox

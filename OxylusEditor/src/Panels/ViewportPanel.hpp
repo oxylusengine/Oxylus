@@ -9,7 +9,6 @@
 #include <vir/Resource.hpp>
 
 #include "EditorPanelState.hpp"
-#include "UI/RuntimeConsole.hpp"
 #include "Utils/AsyncResult.hpp"
 #include "Utils/PendingPick.hpp"
 #include "Utils/SceneManager.hpp"
@@ -72,9 +71,6 @@ public:
 
   auto drag_drop(this const ViewportPanel& self) -> void;
 
-  // runs a runtime console command against this viewport's scene and returns the lines it logged
-  auto execute_console(this ViewportPanel& self, std::string_view command) -> std::vector<std::string>;
-
   u64 rendered_frames = 0;
 
   // the PNG lands once the viewport has rendered, copied back without stalling the GPU
@@ -95,6 +91,12 @@ public:
   // uv covers the displayed image, (0, 0) is its top left
   auto request_pick(this ViewportPanel& self, glm::vec2 uv) -> std::shared_ptr<ViewPick>;
 
+  // `visible` only says that the panel is open, its tab can still be behind another one and then it doesn't render
+  auto is_on_screen(this const ViewportPanel& self) -> bool;
+  // screen positions on the displayed image, nullopt when it isn't on screen or the point is outside of it
+  auto uv_to_screen(this const ViewportPanel& self, glm::vec2 uv) -> option<ImVec2>;
+  auto world_to_screen(this const ViewportPanel& self, glm::vec3 position) -> option<ImVec2>;
+
   auto gizmo_state(this const ViewportPanel& self) -> ViewGizmoState;
   auto set_gizmo(
     this ViewportPanel& self,
@@ -114,8 +116,9 @@ public:
   vir::Buffer highlight_indices_buffer = {};
 
 private:
-  auto resolve_pending_pick(this ViewportPanel& self, PendingPick& pick) -> option<u32>;
-  auto finish_view_pick(this ViewportPanel& self, option<u32> texel_3d, option<u32> texel_2d) -> void;
+  // true in the frame the pick is read back
+  auto resolve_pending_pick(this ViewportPanel& self, PendingPick& pick) -> bool;
+  auto finish_view_pick(this ViewportPanel& self) -> void;
   auto record_captures(this ViewportPanel& self) -> void;
   auto poll_captures(this ViewportPanel& self) -> void;
   auto place_camera(this ViewportPanel& self, glm::vec3 position, glm::vec2 yaw_pitch) -> void;
@@ -154,8 +157,6 @@ private:
   bool draw_scene_stats = false;
   // Play was pressed and is held until a debugger attaches
   bool is_waiting_for_debugger = false;
-
-  RuntimeConsole runtime_console = {};
 
   enum class AspectRatio : i32 {
     Auto = 0,

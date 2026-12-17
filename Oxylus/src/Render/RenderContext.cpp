@@ -316,6 +316,10 @@ auto RenderContext::create_context(this RenderContext& self, const Window& windo
     );
   }
 
+  if (!vk10_supported.independentBlend) {
+    OX_LOG_FATAL("The selected device does not support independentBlend, which is required by the renderer.");
+  }
+
   constexpr auto sampled_color = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
   constexpr auto sampled_storage = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
   constexpr auto sampled_storage_color = sampled_storage | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
@@ -425,6 +429,7 @@ auto RenderContext::create_context(this RenderContext& self, const Window& windo
   vk10_features.features.shaderInt64 = true;
   vk10_features.features.vertexPipelineStoresAndAtomics = true;
   vk10_features.features.depthClamp = true;
+  vk10_features.features.shaderClipDistance = true;
 #ifndef OX_PLATFORM_MACOSX
   vk10_features.features.fillModeNonSolid = true;
 #endif
@@ -436,6 +441,7 @@ auto RenderContext::create_context(this RenderContext& self, const Window& windo
   vk10_features.features.shaderStorageImageExtendedFormats = true;
   vk10_features.features.shaderInt16 = true;
   vk10_features.features.tessellationShader = true;
+  vk10_features.features.independentBlend = true;
   // every cooked texture is block compressed, so a device without it can't show any of them
   vk10_features.features.textureCompressionBC = vk10_supported.textureCompressionBC;
   if (!vk10_features.features.textureCompressionBC) {
@@ -545,6 +551,27 @@ auto RenderContext::create_context(this RenderContext& self, const Window& windo
   if (!queue) {
     OX_LOG_FATAL("failed to create graphics timeline ({})", std::to_underlying(queue.error()));
   }
+
+  // async compute, only when a compute family other than graphics exists
+  auto compute_family = self.render_device->device.get_dedicated_queue_index(vkb::QueueType::compute);
+  if (!compute_family) {
+    compute_family = self.render_device->device.get_queue_index(vkb::QueueType::compute);
+  }
+
+  if (compute_family && *compute_family != *family) {
+    const auto compute_queue = (*vir_context)->create_command_queue(*compute_family, vir::DomainFlag::Compute);
+    if (compute_queue) {
+      OX_LOG_INFO("async compute on queue family {}", *compute_family);
+    } else {
+      OX_LOG_INFO(
+        "async compute unavailable, compute queue creation failed ({})",
+        std::to_underlying(compute_queue.error())
+      );
+    }
+  } else {
+    OX_LOG_INFO("async compute unavailable, no compute family separate from graphics");
+  }
+
   const auto initialized = self.initialize_graph(std::move(*vir_context));
   if (!initialized) {
     OX_LOG_FATAL("failed to initialize graph ({})", std::to_underlying(initialized.error()));

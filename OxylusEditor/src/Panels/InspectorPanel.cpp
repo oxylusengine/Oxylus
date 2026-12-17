@@ -1,16 +1,22 @@
 #include "InspectorPanel.hpp"
 
+#include <algorithm>
 #include <ankerl/svector.h>
+#include <array>
 #include <basisu/encoder/basisu_enc.h>
+#include <cfloat>
 #include <filesystem>
 #include <icons/IconsMaterialDesignIcons.h>
 #include <imgui.h>
 #include <imgui_internal.h>
 #include <misc/cpp/imgui_stdlib.h>
+#include <string_view>
+#include <utility>
 
 #include "Actions/EntityActions.hpp"
 #include "AnimationEditorPanel.hpp"
 #include "Asset/AssetFile.hpp"
+#include "Asset/AssetHandle.hpp"
 #include "Asset/AssetImporter.hpp"
 #include "Asset/AssetManager.hpp"
 #include "Asset/AssetMeta.hpp"
@@ -36,6 +42,360 @@
 
 namespace ox {
 static UUID pending_save_material_uuid = {};
+
+enum class ComponentCategory : u8 {
+  General,
+  Rendering,
+  Lighting,
+  Environment,
+  PostProcessing,
+  Animation,
+  Physics,
+  Audio,
+  Scripting,
+  Other,
+};
+
+struct ComponentCategoryInfo {
+  const c8* name;
+  const c8* icon;
+};
+
+static constexpr auto COMPONENT_CATEGORIES = std::to_array<ComponentCategoryInfo>({
+  {"General", ICON_MDI_AXIS_ARROW},
+  {"Rendering", ICON_MDI_CUBE_OUTLINE},
+  {"Lighting", ICON_MDI_LIGHTBULB_OUTLINE},
+  {"Environment", ICON_MDI_TERRAIN},
+  {"Post Processing", ICON_MDI_TUNE_VARIANT},
+  {"Animation", ICON_MDI_ANIMATION_PLAY},
+  {"Physics", ICON_MDI_ATOM},
+  {"Audio", ICON_MDI_VOLUME_HIGH},
+  {"Scripting", ICON_MDI_SCRIPT_TEXT_OUTLINE},
+  {"Other", ICON_MDI_DOTS_HORIZONTAL},
+});
+
+struct ComponentCategoryEntry {
+  std::string_view component_name;
+  ComponentCategory category;
+};
+
+// engine components missing here still show up, under Other
+static constexpr auto COMPONENT_CATEGORY_ENTRIES = std::to_array<ComponentCategoryEntry>({
+  {"TransformComponent", ComponentCategory::General},
+  {"LayerComponent", ComponentCategory::General},
+  {"MeshComponent", ComponentCategory::Rendering},
+  {"SkinnedMeshComponent", ComponentCategory::Rendering},
+  {"SpriteComponent", ComponentCategory::Rendering},
+  {"CameraComponent", ComponentCategory::Rendering},
+  {"DecalComponent", ComponentCategory::Rendering},
+  {"ParticleSystemComponent", ComponentCategory::Rendering},
+  {"LightComponent", ComponentCategory::Lighting},
+  {"ContactShadows", ComponentCategory::Lighting},
+  {"ProbeVolumeComponent", ComponentCategory::Lighting},
+  {"SkyComponent", ComponentCategory::Environment},
+  {"AtmosphereComponent", ComponentCategory::Environment},
+  {"TerrainComponent", ComponentCategory::Environment},
+  {"AutoExposureComponent", ComponentCategory::PostProcessing},
+  {"TonemappingComponent", ComponentCategory::PostProcessing},
+  {"ColorGradingComponent", ComponentCategory::PostProcessing},
+  {"VignetteComponent", ComponentCategory::PostProcessing},
+  {"ChromaticAberrationComponent", ComponentCategory::PostProcessing},
+  {"FilmGrainComponent", ComponentCategory::PostProcessing},
+  {"LetterboxComponent", ComponentCategory::PostProcessing},
+  {"ScreenFadeComponent", ComponentCategory::PostProcessing},
+  {"AnimatorComponent", ComponentCategory::Animation},
+  {"SpriteAnimationComponent", ComponentCategory::Animation},
+  {"CinematicPlayerComponent", ComponentCategory::Animation},
+  {"RigidBodyComponent", ComponentCategory::Physics},
+  {"BoxColliderComponent", ComponentCategory::Physics},
+  {"SphereColliderComponent", ComponentCategory::Physics},
+  {"CapsuleColliderComponent", ComponentCategory::Physics},
+  {"TaperedCapsuleColliderComponent", ComponentCategory::Physics},
+  {"CylinderColliderComponent", ComponentCategory::Physics},
+  {"MeshColliderComponent", ComponentCategory::Physics},
+  {"CharacterControllerComponent", ComponentCategory::Physics},
+  {"VehicleComponent", ComponentCategory::Physics},
+  {"VehicleWheelComponent", ComponentCategory::Physics},
+  {"AudioSourceComponent", ComponentCategory::Audio},
+  {"AudioListenerComponent", ComponentCategory::Audio},
+  {"ScriptComponent", ComponentCategory::Scripting},
+});
+
+struct AddComponentEntry {
+  flecs::id component = {};
+  const c8* display_name = nullptr;
+  const c8* type_name = nullptr;
+  ComponentCategory category = ComponentCategory::Other;
+  bool is_present = false;
+};
+
+// module children also include enums and the namespace entities of scoped type names
+static auto is_addable_component(flecs::entity component) -> bool {
+  return component.has<flecs::Component>() && !component.has<flecs::Enum>() && !component.has<flecs::Bitmask>();
+}
+
+// a component a script defined lives outside every imported module
+static auto component_category(const ComponentDB& component_db, flecs::entity component) -> ComponentCategory {
+  const auto parent = component.parent();
+  const auto is_module_component = std::ranges::find(component_db.imported_modules, parent) !=
+                                   component_db.imported_modules.end();
+  if (!is_module_component) {
+    return ComponentCategory::Scripting;
+  }
+
+  const auto name = std::string_view(component.name().c_str());
+  const auto entry = std::ranges::find(COMPONENT_CATEGORY_ENTRIES, name, &ComponentCategoryEntry::component_name);
+  return entry != COMPONENT_CATEGORY_ENTRIES.end() ? entry->category : ComponentCategory::Other;
+}
+
+// "TaperedCapsuleColliderComponent" -> "Tapered Capsule Collider"
+static auto component_display_name(std::string_view name, memory::ScopedStack& stack) -> const c8* {
+  constexpr auto suffix = std::string_view("Component");
+  if (name.size() > suffix.size() && name.ends_with(suffix)) {
+    name.remove_suffix(suffix.size());
+  }
+
+  const auto is_upper = [](c8 c) {
+    return c >= 'A' && c <= 'Z';
+  };
+  const auto is_lower = [](c8 c) {
+    return c >= 'a' && c <= 'z';
+  };
+
+  auto buffer = stack.alloc<c8>(name.size() * 2 + 1);
+  usize length = 0;
+  for (usize i = 0; i < name.size(); i++) {
+    const auto c = name[i];
+    if (i > 0 && is_upper(c)) {
+      const auto previous = name[i - 1];
+      const auto is_acronym_end = is_upper(previous) && i + 1 < name.size() && is_lower(name[i + 1]);
+      if (is_lower(previous) || is_acronym_end) {
+        buffer[length++] = ' ';
+      }
+    }
+
+    buffer[length++] = c == '_' ? ' ' : c;
+  }
+
+  buffer[length] = '\0';
+  return buffer.data();
+}
+
+static auto add_component_filter_callback(ImGuiInputTextCallbackData* data) -> i32 {
+  if (data->EventFlag == ImGuiInputTextFlags_CallbackHistory) {
+    *static_cast<i32*>(data->UserData) += data->EventKey == ImGuiKey_UpArrow ? -1 : 1;
+  }
+
+  return 0;
+}
+
+static auto draw_add_component_popup(Scene& scene, flecs::entity entity) -> void {
+  ZoneScoped;
+
+  static ImGuiTextFilter filter = {};
+  static i32 highlighted = 0;
+  static bool is_refocus_pending = false;
+
+  memory::ScopedStack stack;
+
+  if (ImGui::IsWindowAppearing()) {
+    filter.Clear();
+    highlighted = 0;
+    is_refocus_pending = true;
+  }
+
+  if (is_refocus_pending) {
+    ImGui::SetKeyboardFocusHere();
+    is_refocus_pending = false;
+  }
+
+  i32 highlight_step = 0;
+  ImGui::SetNextItemWidth(-FLT_MIN);
+  const auto is_submitted = ImGui::InputTextWithHint(
+    "##add_component_filter",
+    ICON_MDI_MAGNIFY " Search components...",
+    filter.InputBuf,
+    IM_ARRAYSIZE(filter.InputBuf),
+    ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CallbackHistory,
+    add_component_filter_callback,
+    &highlight_step
+  );
+  if (ImGui::IsItemEdited()) {
+    filter.Build();
+    highlighted = 0;
+  }
+
+  auto& component_db = scene.component_db;
+  const auto components = component_db.get_components();
+  auto entries = stack.alloc<AddComponentEntry>(components.size());
+  usize entry_count = 0;
+  for (const auto component : components) {
+    const auto component_entity = component.entity();
+    const auto category = component_category(component_db, component_entity);
+    // a script component without fields is a plain tag
+    if (category != ComponentCategory::Scripting && !is_addable_component(component_entity)) {
+      continue;
+    }
+
+    const auto* type_name = component_entity.name().c_str();
+    entries[entry_count++] = {
+      .component = component,
+      .display_name = component_display_name(type_name, stack),
+      .type_name = type_name,
+      .category = category,
+      .is_present = entity.has(component),
+    };
+  }
+
+  auto sorted = entries.first(entry_count);
+  std::ranges::sort(sorted, [](const AddComponentEntry& a, const AddComponentEntry& b) {
+    if (a.category != b.category) {
+      return a.category < b.category;
+    }
+
+    return ImStricmp(a.display_name, b.display_name) < 0;
+  });
+
+  const auto add_entry = [&scene, entity](const AddComponentEntry& entry) {
+    edit_scene(App::mod<Editor>(), scene, fmt::format("add {}", entry.display_name), [&](EditTransaction& tx) {
+      return add_component(tx, entity, entry.component);
+    });
+    ImGui::CloseCurrentPopup();
+  };
+
+  ImGui::Separator();
+
+  if (!filter.IsActive()) {
+    for (usize begin = 0; begin < sorted.size();) {
+      const auto category = sorted[begin].category;
+      auto end = begin;
+      while (end < sorted.size() && sorted[end].category == category) {
+        end++;
+      }
+
+      const auto& info = COMPONENT_CATEGORIES[std::to_underlying(category)];
+      if (ImGui::BeginMenu(stack.format_char("{} {}", info.icon, info.name))) {
+        for (const auto& entry : sorted.subspan(begin, end - begin)) {
+          ImGui::PushID(entry.type_name);
+          if (ImGui::MenuItem(entry.display_name, nullptr, entry.is_present, !entry.is_present)) {
+            add_entry(entry);
+          }
+
+          ImGui::SetItemTooltip("%s", entry.type_name);
+          ImGui::PopID();
+        }
+
+        ImGui::EndMenu();
+      }
+
+      begin = end;
+    }
+
+    return;
+  }
+
+  auto matches = stack.alloc<const AddComponentEntry*>(sorted.size());
+  usize match_count = 0;
+  i32 addable_count = 0;
+  for (const auto& entry : sorted) {
+    const auto* category_name = COMPONENT_CATEGORIES[std::to_underlying(entry.category)].name;
+    if (
+      filter.PassFilter(entry.display_name) || filter.PassFilter(entry.type_name) || filter.PassFilter(category_name)
+    ) {
+      matches[match_count++] = &entry;
+      addable_count += entry.is_present ? 0 : 1;
+    }
+  }
+
+  if (addable_count > 0) {
+    highlighted = ((highlighted + highlight_step) % addable_count + addable_count) % addable_count;
+  }
+
+  ImGui::SetNextWindowSizeConstraints({0.0f, 0.0f}, {FLT_MAX, UI::scale(360.0f)});
+  if (ImGui::BeginChild("##add_component_results", {0.0f, 0.0f}, ImGuiChildFlags_AutoResizeY)) {
+    if (match_count == 0) {
+      ImGui::TextDisabled("No components match");
+    }
+
+    const AddComponentEntry* previous_entry = nullptr;
+    i32 addable_index = 0;
+    for (const auto* entry : matches.first(match_count)) {
+      if (!previous_entry || previous_entry->category != entry->category) {
+        const auto& info = COMPONENT_CATEGORIES[std::to_underlying(entry->category)];
+        ImGui::SeparatorText(stack.format_char("{} {}", info.icon, info.name));
+      }
+
+      previous_entry = entry;
+
+      ImGui::PushID(entry->type_name);
+      if (entry->is_present) {
+        ImGui::Selectable(
+          stack.format_char("{} " ICON_MDI_CHECK, entry->display_name),
+          false,
+          ImGuiSelectableFlags_Disabled
+        );
+      } else {
+        const auto is_highlighted = addable_index == highlighted;
+        if (ImGui::Selectable(entry->display_name, is_highlighted) || (is_highlighted && is_submitted)) {
+          add_entry(*entry);
+        }
+
+        if (is_highlighted && highlight_step != 0) {
+          ImGui::SetScrollHereY();
+        }
+
+        addable_index++;
+      }
+
+      ImGui::SetItemTooltip("%s", entry->type_name);
+      ImGui::PopID();
+    }
+  }
+
+  ImGui::EndChild();
+
+  if (is_submitted && addable_count == 0) {
+    is_refocus_pending = true;
+  }
+}
+
+// two rows of eight, layer 0 first
+static auto draw_layer_mask(const c8* label, u16* mask) -> bool {
+  UI::begin_property_grid(label, "One checkbox per layer, layer 0 is the default one");
+
+  auto is_changed = false;
+  for (u32 bit = 0; bit < 16; bit++) {
+    if (bit % 8 != 0) {
+      ImGui::SameLine(0.0f, ImGui::GetStyle().ItemInnerSpacing.x);
+    }
+
+    ImGui::PushID(static_cast<i32>(bit));
+    auto is_set = ((*mask >> bit) & 1u) != 0;
+    if (ImGui::Checkbox("##layer", &is_set)) {
+      *mask = static_cast<u16>(*mask ^ (1u << bit));
+      is_changed = true;
+    }
+
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+      ImGui::SetTooltip("Layer %u", bit);
+    }
+
+    ImGui::PopID();
+  }
+
+  UI::end_property_grid();
+  return is_changed;
+}
+
+static auto collect_layered_descendants(flecs::entity entity, ankerl::svector<flecs::entity, 32>& descendants) -> void {
+  entity.children([&descendants](flecs::entity child) {
+    if (child.has<LayerComponent>()) {
+      descendants.push_back(child);
+    }
+
+    collect_layered_descendants(child, descendants);
+  });
+}
 
 // strip layout the importer and the grading bake share, the entry for (r, g, b) at pixel (b * N + r, g)
 static auto save_neutral_lut() -> void {
@@ -196,13 +556,40 @@ static auto draw_scene_script(const Scene& scene, const std::string& type_name) 
 struct EntityInspector : IEntitySerializer {
   UndoRedoSystem& undo_redo_system;
   InspectorPanel& inspector_panel;
+  flecs::entity inspected_entity;
+  flecs::id_t component_id;
+  const u8* component_base;
   bool modified;
 
-  EntityInspector(flecs::world& world_, UndoRedoSystem& undo_redo_system_, InspectorPanel& inspector_panel_)
+  EntityInspector(
+    flecs::world& world_,
+    UndoRedoSystem& undo_redo_system_,
+    InspectorPanel& inspector_panel_,
+    flecs::entity entity_,
+    flecs::id_t component_id_,
+    const void* component_base_
+  )
       : IEntitySerializer(world_),
         undo_redo_system(undo_redo_system_),
         inspector_panel(inspector_panel_),
+        inspected_entity(entity_),
+        component_id(component_id_),
+        component_base(static_cast<const u8*>(component_base_)),
         modified(false) {}
+
+  template <typename T>
+  auto record_change(this EntityInspector& self, std::string_view name, const T* field, const T& old_value) -> void {
+    const auto offset = static_cast<usize>(reinterpret_cast<const u8*>(field) - self.component_base);
+    self.undo_redo_system.execute_command<ComponentFieldChangeCommand<T>>(
+      self.inspected_entity,
+      self.component_id,
+      offset,
+      old_value,
+      *field,
+      std::string(name)
+    );
+    self.modified = true;
+  }
 
   auto on_primitive(std::string_view name, Primitive primitive) -> void override {
     std::visit(
@@ -211,88 +598,77 @@ struct EntityInspector : IEntitySerializer {
         [&](bool* v) {
           auto old_v = *v;
           if (UI::property(name.data(), v)) {
-            undo_redo_system //
-              .set_merge_enabled(false)
-              .execute_command<PropertyChangeCommand<bool>>(v, old_v, *v, std::string(name))
-              .set_merge_enabled(true);
-            modified = true;
+            undo_redo_system.set_merge_enabled(false);
+            record_change(name, v, old_v);
+            undo_redo_system.set_merge_enabled(true);
           }
         },
         [&](c8* v) {
           auto old_v = *v;
           if (UI::property(name.data(), v)) {
-            undo_redo_system.execute_command<PropertyChangeCommand<c8>>(v, old_v, *v, std::string(name));
-            modified = true;
+            record_change(name, v, old_v);
           }
         },
         [&](i8* v) {
           auto old_v = *v;
           if (UI::property(name.data(), v)) {
-            undo_redo_system.execute_command<PropertyChangeCommand<i8>>(v, old_v, *v, std::string(name));
-            modified = true;
+            record_change(name, v, old_v);
           }
         },
         [&](u8* v) {
           auto old_v = *v;
           if (UI::property(name.data(), v)) {
-            undo_redo_system.execute_command<PropertyChangeCommand<u8>>(v, old_v, *v, std::string(name));
-            modified = true;
+            record_change(name, v, old_v);
           }
         },
         [&](i16* v) {
           auto old_v = *v;
           if (UI::property(name.data(), v)) {
-            undo_redo_system.execute_command<PropertyChangeCommand<i16>>(v, old_v, *v, std::string(name));
-            modified = true;
+            record_change(name, v, old_v);
           }
         },
         [&](u16* v) {
           auto old_v = *v;
-          if (UI::property(name.data(), v)) {
-            undo_redo_system.execute_command<PropertyChangeCommand<u16>>(v, old_v, *v, std::string(name));
-            modified = true;
+          // DecalComponent::layer_mask and LayerComponent::layer, the two layer bitmasks
+          const auto is_layer_mask = name == "layer_mask" || name == "layer";
+          if (is_layer_mask ? draw_layer_mask(name.data(), v) : UI::property(name.data(), v)) {
+            record_change(name, v, old_v);
           }
         },
         [&](i32* v) {
           auto old_v = *v;
           if (UI::property(name.data(), v)) {
-            undo_redo_system.execute_command<PropertyChangeCommand<i32>>(v, old_v, *v, std::string(name));
-            modified = true;
+            record_change(name, v, old_v);
           }
         },
         [&](u32* v) {
           auto old_v = *v;
           if (UI::property(name.data(), v)) {
-            undo_redo_system.execute_command<PropertyChangeCommand<u32>>(v, old_v, *v, std::string(name));
-            modified = true;
+            record_change(name, v, old_v);
           }
         },
         [&](i64* v) {
           auto old_v = *v;
           if (UI::property(name.data(), v)) {
-            undo_redo_system.execute_command<PropertyChangeCommand<i64>>(v, old_v, *v, std::string(name));
-            modified = true;
+            record_change(name, v, old_v);
           }
         },
         [&](u64* v) {
           auto old_v = *v;
           if (UI::property(name.data(), v)) {
-            undo_redo_system.execute_command<PropertyChangeCommand<u64>>(v, old_v, *v, std::string(name));
-            modified = true;
+            record_change(name, v, old_v);
           }
         },
         [&](f32* v) {
           auto old_v = *v;
           if (UI::property(name.data(), v)) {
-            undo_redo_system.execute_command<PropertyChangeCommand<f32>>(v, old_v, *v, std::string(name));
-            modified = true;
+            record_change(name, v, old_v);
           }
         },
         [&](f64* v) {
           auto old_v = *v;
           if (UI::property(name.data(), v)) {
-            undo_redo_system.execute_command<PropertyChangeCommand<f64>>(v, old_v, *v, std::string(name));
-            modified = true;
+            record_change(name, v, old_v);
           }
         },
       },
@@ -323,22 +699,19 @@ struct EntityInspector : IEntitySerializer {
         auto* v = static_cast<glm::vec2*>(base);
         auto old_v = *v;
         if (UI::draw_vec2_control(name.data(), *v)) {
-          undo_redo_system.execute_command<PropertyChangeCommand<glm::vec2>>(v, old_v, *v, std::string(name));
-          modified = true;
+          record_change(name, v, old_v);
         }
       } else if (ops->type == world.entity<glm::vec3>()) {
         auto* v = static_cast<glm::vec3*>(base);
         auto old_v = *v;
         if (UI::draw_vec3_control(name.data(), *v)) {
-          undo_redo_system.execute_command<PropertyChangeCommand<glm::vec3>>(v, old_v, *v, std::string(name));
-          modified = true;
+          record_change(name, v, old_v);
         }
       } else if (ops->type == world.entity<glm::vec4>()) {
         auto* v = static_cast<glm::vec4*>(base);
         auto old_v = *v;
         if (UI::property_vector(name.data(), *v)) {
-          undo_redo_system.execute_command<PropertyChangeCommand<glm::vec4>>(v, old_v, *v, std::string(name));
-          modified = true;
+          record_change(name, v, old_v);
         }
       } else if (ops->type == world.entity<glm::quat>()) {
         auto* v = static_cast<glm::quat*>(base);
@@ -351,12 +724,13 @@ struct EntityInspector : IEntitySerializer {
         if (UI::draw_vec3_control(name.data(), *inspector_panel.euler_cache)) {
           auto old_v_cmd = *v;
           *v = glm::quat(glm::radians(inspector_panel.euler_cache.value()));
-          undo_redo_system.execute_command<PropertyChangeCommand<glm::quat>>(v, old_v_cmd, *v, std::string(name));
-
-          modified = true;
+          record_change(name, v, old_v_cmd);
         }
       } else {
+        UI::text(name, "");
+        ImGui::PushID(name.data());
         serialize_ops(ops + 1, op_count - 1, base);
+        ImGui::PopID();
       }
     } else {
       // root level serialization
@@ -367,19 +741,30 @@ struct EntityInspector : IEntitySerializer {
   auto on_opaque_value(
     std::string_view name, flecs::entity_t field_type, void* field_ptr, flecs::entity_t opaque_type, const void* value
   ) -> void override {
-    if (field_type != world.entity<UUID>()) {
+    const auto* asset_tag = flecs::entity(world, field_type).try_get<AssetRefTag>();
+    if (asset_tag == nullptr) {
       return;
     }
 
-    auto* uuid = static_cast<UUID*>(field_ptr);
+    // every handle type is an AssetRef underneath
+    auto* ref = static_cast<AssetRef*>(field_ptr);
+    auto uuid = ref->uuid();
 
-    // The asset field and whatever editor its asset brings with it are both too tall for a property
-    // row, so they go between two property tables rather than inside one.
+    // the asset field and whatever editor its asset brings with it are both too tall for a property row, so they go
+    // between two property tables rather than inside one
     UI::end_properties();
 
-    modified |= inspector_panel.draw_asset_field(name, asset_field_type(component_type, name), *uuid);
-    modified |= inspector_panel.draw_animation_clip_selector(*uuid);
-    inspector_panel.draw_asset_contents(*uuid);
+    // the helpers count only what they pick. The ref gives back its own reference, because a ref
+    // keeps its uuid without holding one when the load failed
+    auto is_changed = inspector_panel.draw_asset_field(name, asset_tag->type, uuid, ref, false);
+    is_changed |= inspector_panel.draw_animation_clip_selector(uuid, is_changed);
+    if (is_changed) {
+      *ref = AssetRef();
+      ref->take_over(uuid);
+      modified = true;
+    }
+
+    inspector_panel.draw_asset_contents(uuid);
 
     UI::begin_properties();
   }
@@ -468,7 +853,7 @@ auto InspectorPanel::handle_editor_context(this InspectorPanel& self) -> void {
 }
 
 auto InspectorPanel::draw_material_properties(
-  ReadGuard<Material> material, const UUID& material_uuid, const std::filesystem::path& default_path
+  Material* material, const UUID& material_uuid, const std::filesystem::path& default_path
 ) -> bool {
   if (material_uuid) {
     const auto& window = App::get_window();
@@ -553,6 +938,39 @@ auto InspectorPanel::draw_material_properties(
 
   bool dirty = false;
 
+  const auto preset_width = ImGui::GetContentRegionAvail().x / 2.0f;
+  if (UI::button("Glass preset", {preset_width, 0.0f})) {
+    material->alpha_mode = AlphaMode::Opaque;
+    material->shading_model = ShadingModel::Standard;
+    material->transmission_factor = 1.0f;
+    material->ior = 1.5f;
+    material->roughness_factor = 0.05f;
+    material->metallic_factor = 0.0f;
+    material->thickness_factor = 0.0f;
+    material->attenuation_color = {1.0f, 1.0f, 1.0f};
+    material->attenuation_distance = 0.0f;
+    material->double_sided = true;
+    dirty = true;
+  }
+
+  ImGui::SameLine();
+
+  if (UI::button("Water preset", {preset_width, 0.0f})) {
+    const auto defaults = Material{};
+    material->shading_model = ShadingModel::Water;
+    material->transmission_factor = 1.0f;
+    material->ior = 1.33f;
+    material->roughness_factor = 0.02f;
+    material->metallic_factor = 0.0f;
+    material->attenuation_color = {0.45f, 0.85f, 0.80f};
+    material->attenuation_distance = 4.0f;
+    material->water_scatter_color = defaults.water_scatter_color;
+    material->water_flow = defaults.water_flow;
+    material->water_detail_scale = defaults.water_detail_scale;
+    material->water_shore_fade = defaults.water_shore_fade;
+    dirty = true;
+  }
+
   UI::begin_properties(UI::default_properties_flags);
 
   const char* alpha_modes[] = {"Opaque", "Mask", "Blend"};
@@ -560,6 +978,8 @@ auto InspectorPanel::draw_material_properties(
   if (material->alpha_mode == AlphaMode::Mask) {
     dirty |= UI::property("Alpha cutoff", &material->alpha_cutoff, 0.0f, 1.0f);
   }
+
+  dirty |= UI::property("Two-sided", &material->double_sided);
 
   const char* samplers[] = {
     "LinearRepeated",
@@ -593,13 +1013,10 @@ auto InspectorPanel::draw_material_properties(
         return UUID(nullptr);
       }
 
-      auto& asset_man = App::mod<AssetManager>();
-      if (!asset_man.load_asset(picked->uuid, TextureLoadInfo{.is_srgb = is_srgb})) {
+      // loaded without a reference: the material takes its own when the edit is committed with
+      // set_material, which also gives back the old texture's
+      if (!App::mod<AssetManager>().load_asset(picked->uuid, TextureLoadInfo{.is_srgb = is_srgb}, false)) {
         return UUID(nullptr);
-      }
-
-      if (uuid) {
-        asset_man.unload_asset(uuid);
       }
 
       return picked->uuid;
@@ -626,6 +1043,31 @@ auto InspectorPanel::draw_material_properties(
   dirty |= texture_slot("Occlusion", material->occlusion_texture, false);
   dirty |= UI::property("Occlusion Strength", &material->occlusion_strength, 0.0f, 1.0f);
 
+  ImGui::SeparatorText("Transmission");
+  dirty |= UI::property("Transmission Factor", &material->transmission_factor, 0.0f, 1.0f);
+  dirty |= texture_slot("Transmission", material->transmission_texture, false);
+  dirty |= UI::property("IOR", &material->ior, 1.0f, 3.0f);
+  dirty |= UI::property("Thickness Factor", &material->thickness_factor, 0.0f, 1000.0f);
+  dirty |= texture_slot("Thickness", material->thickness_texture, false);
+  dirty |= UI::property_vector("Attenuation Color", material->attenuation_color, true, false);
+  dirty |= UI::property(
+    "Attenuation Distance",
+    &material->attenuation_distance,
+    0.0f,
+    1000.0f,
+    "0 means no attenuation"
+  );
+
+  const char* shading_models[] = {"Standard", "Water"};
+  dirty |= UI::property("Shading model", reinterpret_cast<int*>(&material->shading_model), shading_models, 2);
+  if (material->shading_model == ShadingModel::Water) {
+    dirty |= UI::property_vector("Water Scatter Color", material->water_scatter_color, true, false);
+    dirty |=
+      UI::property_vector<glm::vec2>("Water Flow", material->water_flow, false, false, nullptr, 0.01f, -10.0f, 10.0f);
+    dirty |= UI::property("Water Detail Scale", &material->water_detail_scale, 0.0f, 100.0f);
+    dirty |= UI::property("Water Shore Fade", &material->water_shore_fade, 0.0f, 100.0f);
+  }
+
   UI::end_properties();
 
   return dirty;
@@ -639,6 +1081,13 @@ void InspectorPanel::draw_component_context_menu(bool& is_remove_requested, flec
   auto reset_component_txt = stack.format("{} Reset Component", ICON_MDI_RELOAD);
   auto copy_component_txt = stack.format("{} Copy Component", ICON_MDI_CONTENT_COPY);
   auto paste_component_txt = stack.format("{} Paste Component", ICON_MDI_CONTENT_PASTE);
+
+  if (fid.is_entity() && scene_ && scene_->component_db.is_component_known(fid)) {
+    if (ImGui::MenuItem("Find Entities With This Component")) {
+      App::mod<Editor>().editor_panel_registry.get<SceneHierarchyPanel>().find_component(fid.entity());
+    }
+    ImGui::Separator();
+  }
 
   if (ImGui::MenuItem(remove_component_txt.data())) {
     is_remove_requested = true;
@@ -671,7 +1120,11 @@ void InspectorPanel::draw_components(this InspectorPanel& self, flecs::entity en
   auto& editor = App::mod<Editor>();
   auto& undo_redo_system = editor.undo_redo_system;
 
-  ImGui::PushItemWidth(ImGui::GetContentRegionAvail().x - (ImGui::CalcTextSize(ICON_MDI_PLUS).x + UI::scale(20.0f)));
+  const auto add_component_label = ICON_MDI_PLUS " Add";
+
+  ImGui::PushItemWidth(
+    ImGui::GetContentRegionAvail().x - (ImGui::CalcTextSize(add_component_label).x + UI::scale(20.0f))
+  );
   std::string new_name = entity.name().c_str();
   if (self.rename_entity_)
     ImGui::SetKeyboardFocusHere();
@@ -685,42 +1138,13 @@ void InspectorPanel::draw_components(this InspectorPanel& self, flecs::entity en
   ImGui::PopItemWidth();
   ImGui::SameLine();
 
-  if (UI::button(ICON_MDI_PLUS)) {
+  if (UI::button(add_component_label)) {
     ImGui::OpenPopup("add_component");
   }
 
-  const auto components = self.scene_->component_db.get_components();
-
+  ImGui::SetNextWindowSizeConstraints({UI::scale(260.0f), 0.0f}, {FLT_MAX, FLT_MAX});
   if (ImGui::BeginPopup("add_component")) {
-    static ImGuiTextFilter add_component_filter = {};
-    float filter_cursor_pos_x = ImGui::GetCursorPosX();
-
-    if (ImGui::IsWindowAppearing()) {
-      ImGui::SetKeyboardFocusHere();
-    }
-    add_component_filter.Draw("##scripts_filter_", ImGui::GetContentRegionAvail().x);
-    if (!add_component_filter.IsActive()) {
-      ImGui::SameLine();
-      ImGui::SetCursorPosX(filter_cursor_pos_x + ImGui::GetFontSize() * 0.5f);
-      auto search_txt = fmt::format("  {} Search components...", ICON_MDI_MAGNIFY);
-      ImGui::TextUnformatted(search_txt.c_str());
-    }
-
-    for (auto& component : components) {
-      auto component_entity = component.entity();
-      auto component_name = component_entity.name();
-
-      if (add_component_filter.IsActive() && !add_component_filter.PassFilter(component_name.c_str())) {
-        continue;
-      }
-
-      if (ImGui::MenuItem(component_name)) {
-        edit_scene(editor, *self.scene_, "add component", [&](EditTransaction& tx) {
-          return add_component(tx, entity, component);
-        });
-        ImGui::CloseCurrentPopup();
-      }
-    }
+    draw_add_component_popup(*self.scene_, entity);
     ImGui::EndPopup();
   }
 
@@ -773,14 +1197,54 @@ void InspectorPanel::draw_components(this InspectorPanel& self, flecs::entity en
       UI::begin_properties(properties_flags);
 
       auto world = entity.world();
-      auto inspector = EntityInspector(world, *undo_redo_system.get(), self);
       auto* component = entity.get_mut(fid);
+      auto inspector = EntityInspector(world, *undo_redo_system.get(), self, entity, fid, component);
       inspector.serialize(ty, component);
       if (inspector.modified) {
         entity.modified(fid);
       }
 
       UI::end_properties();
+
+      if (fid == world.id<LayerComponent>()) {
+        auto is_parent = false;
+        entity.children([&is_parent](flecs::entity) { is_parent = true; });
+        static constexpr auto APPLY_LAYER_TOOLTIP = "Copies this layer onto every descendant with a LayerComponent.\n"
+                                                    "An imported model keeps each mesh on its own child entity.";
+        if (
+          is_parent &&
+          UI::button(stack.format_char("{} Apply to children", ICON_MDI_FILE_TREE), {}, APPLY_LAYER_TOOLTIP)
+        ) {
+          auto descendants = ankerl::svector<flecs::entity, 32>{};
+          collect_layered_descendants(entity, descendants);
+
+          const auto layer = entity.get<LayerComponent>().layer;
+          auto group = undo_redo_system->begin_group("apply layer to children");
+          for (const auto child : descendants) {
+            const auto old_layer = child.get<LayerComponent>().layer;
+            if (old_layer == layer) {
+              continue;
+            }
+
+            // by value rather than through a pointer into flecs storage, which moves when archetypes change
+            group->add_command<LambdaCommand>(
+              [child, layer] {
+                if (child.is_alive()) {
+                  child.set<LayerComponent>({.layer = layer});
+                }
+              },
+              [child, old_layer] {
+                if (child.is_alive()) {
+                  child.set<LayerComponent>({.layer = old_layer});
+                }
+              },
+              "apply layer"
+            );
+          }
+
+          undo_redo_system->execute_group(std::move(group));
+        }
+      }
 
       if (fid == world.id<ColorGradingComponent>()) {
         static constexpr auto
@@ -804,7 +1268,12 @@ void InspectorPanel::draw_components(this InspectorPanel& self, flecs::entity en
 }
 
 auto InspectorPanel::draw_asset_field(
-  this InspectorPanel& self, const std::string_view label, const AssetType field_type, UUID& uuid
+  this InspectorPanel& self,
+  const std::string_view label,
+  const AssetType field_type,
+  UUID& uuid,
+  const void* field_id,
+  const bool is_previous_counted
 ) -> bool {
   ZoneScoped;
   memory::ScopedStack stack;
@@ -831,13 +1300,16 @@ auto InspectorPanel::draw_asset_field(
                                        : "Models are added to the scene from the content browser, not assigned here";
 
   auto changed = false;
+  // whatever this call picks is counted, so a second change in the same call gives that one back
+  auto is_counted = is_previous_counted;
+  const auto* const field = field_id != nullptr ? field_id : &uuid;
 
-  ImGui::PushID(&uuid);
+  ImGui::PushID(field);
   ImGui::SeparatorText(stack.format_char("{} {}", asset_type_icon(picker_type), label));
 
   // Any file dropped here is imported first, so dragging straight from the content browser works
   // even for a file the registry has never seen.
-  const auto accept_drop = [&asset_man, &uuid, &changed, pickable] {
+  const auto accept_drop = [&asset_man, &uuid, &changed, &is_counted, pickable] {
     if (!pickable || !ImGui::BeginDragDropTarget()) {
       return;
     }
@@ -849,11 +1321,12 @@ auto InspectorPanel::draw_asset_field(
       ) {
         // Must not hold a registry read guard while unloading: unload_asset() takes the registry
         // write lock. unload_asset() no-ops on missing/unloaded assets.
-        if (uuid) {
+        if (uuid && is_counted) {
           asset_man.unload_asset(uuid);
         }
         uuid = imported;
         changed = true;
+        is_counted = true;
       }
     }
     ImGui::EndDragDropTarget();
@@ -895,7 +1368,9 @@ auto InspectorPanel::draw_asset_field(
   ImGui::BeginDisabled(!uuid || !pickable);
   if (UI::button(stack.format_char("{} Clear", ICON_MDI_CLOSE))) {
     // The field owns one reference, the same way picking and dropping do, so clearing gives it back.
-    asset_man.unload_asset(uuid);
+    if (is_counted) {
+      asset_man.unload_asset(uuid);
+    }
     uuid = UUID(nullptr);
     changed = true;
   }
@@ -903,20 +1378,21 @@ auto InspectorPanel::draw_asset_field(
   ImGui::EndGroup();
 
   if (browse) {
-    self.asset_picker_field = &uuid;
+    self.asset_picker_field = field;
   }
 
-  if (self.asset_picker_field == &uuid) {
+  if (self.asset_picker_field == field) {
     auto open = true;
     const auto picked = self.asset_browser
                           .render_picker(stack.format_char("Pick {}###AssetPicker", label), &open, picker_type, uuid);
 
     if (picked && picked->uuid != uuid && asset_man.load_asset(picked->uuid)) {
-      if (uuid) {
+      if (uuid && is_counted) {
         asset_man.unload_asset(uuid);
       }
       uuid = picked->uuid;
       changed = true;
+      is_counted = true;
     }
 
     if (!open) {
@@ -929,7 +1405,8 @@ auto InspectorPanel::draw_asset_field(
   return changed;
 }
 
-auto InspectorPanel::draw_animation_clip_selector(this InspectorPanel& self, UUID& uuid) -> bool {
+auto InspectorPanel::draw_animation_clip_selector(this InspectorPanel& self, UUID& uuid, const bool is_previous_counted)
+  -> bool {
   ZoneScoped;
   memory::ScopedStack stack;
 
@@ -994,7 +1471,7 @@ auto InspectorPanel::draw_animation_clip_selector(this InspectorPanel& self, UUI
     return false;
   }
 
-  if (uuid) {
+  if (uuid && is_previous_counted) {
     asset_man.unload_asset(uuid);
   }
 
@@ -1096,10 +1573,12 @@ auto InspectorPanel::draw_asset_contents(this InspectorPanel& self, const UUID& 
         break;
       }
 
-      const auto material_dirty = draw_material_properties(std::move(material), uuid, path);
+      // the payload is immutable, so the edit goes into a copy that replaces it, which also marks it
+      // dirty and moves the material's texture references over
+      auto edited = material.copy();
       material.reset();
-      if (material_dirty) {
-        asset_man.set_material_dirty(material_id);
+      if (draw_material_properties(&edited, uuid, path)) {
+        asset_man.set_material(uuid, edited);
         editor.thumbnail_manager.invalidate_material(uuid);
       }
       break;
@@ -1165,7 +1644,7 @@ auto InspectorPanel::draw_asset_info(
 }
 
 auto InspectorPanel::draw_audio_asset(
-  this InspectorPanel& self, const std::filesystem::path& path, ReadGuard<AudioSource> audio
+  this InspectorPanel& self, const std::filesystem::path& path, AssetView<AudioSource> audio
 ) -> void {
   ZoneScoped;
   memory::ScopedStack stack;

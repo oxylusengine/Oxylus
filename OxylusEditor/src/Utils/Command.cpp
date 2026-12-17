@@ -1,23 +1,10 @@
 #include "Utils/Command.hpp"
 
-#include <ankerl/svector.h>
-#include <cstring>
-#include <new>
-
-#include "Asset/AssetManager.hpp"
-#include "Core/App.hpp"
-#include "Scene/EntitySerializer.hpp"
-
 namespace ox {
 constexpr c8 PATH_SEPARATOR = '\n';
 constexpr auto UNRESOLVABLE_PATH = std::string_view("\x01");
 
 static auto is_null_entity(flecs::entity entity) -> bool { return entity.id() == 0; }
-
-static auto collect_uuid_slots(flecs::world& world, flecs::id_t component, const ComponentBytes& bytes)
-  -> ankerl::svector<UuidField, 4> {
-  return collect_uuid_fields(world, flecs::id(world.c_ptr(), component).type_id(), bytes.data());
-}
 
 static auto resolve_entity(const Scene* scene, const EntityRemap* remap, flecs::entity_t id, std::string_view command)
   -> flecs::entity {
@@ -218,138 +205,6 @@ auto restore_entity(Scene& scene, EntityRemap& remap, const EntitySnapshot& snap
   return restored;
 }
 
-ComponentBytes::ComponentBytes(ComponentBytes&& other) noexcept
-    : data_(std::exchange(other.data_, nullptr)),
-      component_(other.component_),
-      info_(other.info_) {}
-
-auto ComponentBytes::operator=(ComponentBytes&& other) noexcept -> ComponentBytes& {
-  if (this != &other) {
-    release();
-    data_ = std::exchange(other.data_, nullptr);
-    component_ = other.component_;
-    info_ = other.info_;
-  }
-
-  return *this;
-}
-
-ComponentBytes::~ComponentBytes() { release(); }
-
-auto ComponentBytes::release(this ComponentBytes& self) -> void {
-  if (self.data_ == nullptr) {
-    return;
-  }
-
-  if (self.info_.hooks.dtor != nullptr) {
-    self.info_.hooks.dtor(self.data_, 1, &self.info_);
-  }
-
-  ::operator delete(self.data_, std::align_val_t(self.info_.alignment));
-  self.data_ = nullptr;
-}
-
-auto ComponentBytes::copy_of(flecs::entity entity, flecs::id_t component) -> ComponentBytes {
-  auto world = entity.world();
-  return copy_of(world, component, entity.get(component));
-}
-
-auto ComponentBytes::copy_of(flecs::world& world, flecs::id_t component, const void* source) -> ComponentBytes {
-  auto bytes = ComponentBytes{};
-
-  const auto* info = ecs_get_type_info(world.c_ptr(), component);
-  if (info == nullptr || info->size <= 0 || source == nullptr) {
-    return bytes;
-  }
-
-  if ((info->hooks.flags & ECS_TYPE_HOOK_COPY_CTOR_ILLEGAL) != 0) {
-    OX_LOG_WARN("Component '{}' can't be copied", info->name != nullptr ? info->name : "?");
-    return bytes;
-  }
-
-  bytes.info_ = *info;
-  bytes.component_ = component;
-  bytes.data_ = ::operator new(static_cast<usize>(info->size), std::align_val_t(info->alignment));
-  if (info->hooks.copy_ctor != nullptr) {
-    info->hooks.copy_ctor(bytes.data_, source, 1, &bytes.info_);
-  } else {
-    std::memcpy(bytes.data_, source, static_cast<usize>(info->size));
-  }
-
-  return bytes;
-}
-
-auto ComponentBytes::clone(this const ComponentBytes& self) -> ComponentBytes {
-  auto bytes = ComponentBytes{};
-  if (self.data_ == nullptr) {
-    return bytes;
-  }
-
-  bytes.info_ = self.info_;
-  bytes.component_ = self.component_;
-  bytes.data_ = ::operator new(static_cast<usize>(self.info_.size), std::align_val_t(self.info_.alignment));
-  if (self.info_.hooks.copy_ctor != nullptr) {
-    self.info_.hooks.copy_ctor(bytes.data_, self.data_, 1, &bytes.info_);
-  } else {
-    std::memcpy(bytes.data_, self.data_, static_cast<usize>(self.info_.size));
-  }
-
-  return bytes;
-}
-
-auto write_component_bytes(flecs::entity entity, flecs::id_t component, const ComponentBytes& next) -> void {
-  ZoneScoped;
-
-  if (next.is_empty()) {
-    if (!entity.has(component)) {
-      entity.add(component);
-    }
-
-    return;
-  }
-
-  auto world = entity.world();
-  auto& asset_man = App::mod<AssetManager>();
-
-  const auto current = ComponentBytes::copy_of(entity, component);
-  const auto current_slots = collect_uuid_slots(world, component, current);
-
-  auto written = next.clone();
-  const auto written_slots = collect_uuid_slots(world, component, written);
-
-  auto replaced = ankerl::svector<UUID, 4>{};
-  for (const auto& slot : written_slots) {
-    auto previous = UUID(nullptr);
-    for (const auto& current_slot : current_slots) {
-      if (current_slot.offset == slot.offset) {
-        previous = current_slot.uuid;
-        break;
-      }
-    }
-
-    if (slot.uuid == previous) {
-      continue;
-    }
-
-    // an asset that no longer exists can't be taken back, so the field keeps what it holds
-    if (slot.uuid && !asset_man.load_asset(slot.uuid)) {
-      OX_LOG_WARN("Asset {} can't be loaded anymore, leaving the field as it is", slot.uuid.str());
-      *reinterpret_cast<UUID*>(static_cast<u8*>(written.mut_data()) + slot.offset) = previous;
-      continue;
-    }
-
-    if (previous) {
-      replaced.push_back(previous);
-    }
-  }
-
-  ecs_set_id(world.c_ptr(), entity.id(), component, written.size(), written.data());
-
-  for (const auto& uuid : replaced) {
-    asset_man.unload_asset(uuid);
-  }
-}
-
 EntityDeleteCommand::EntityDeleteCommand(Scene* scene, EntityRemap* remap, flecs::entity entity, std::string id)
     : scene_(scene),
       remap_(remap),
@@ -535,24 +390,17 @@ auto ComponentSnapshot::of(flecs::entity entity, flecs::id_t component) -> Compo
     return {};
   }
 
-  return {.is_present = true, .bytes = ComponentBytes::copy_of(entity, component)};
+  return {.json = Scene::component_to_json(entity, flecs::entity(entity.world(), component))};
 }
 
-static auto apply_component_snapshot_to(flecs::entity entity, flecs::id_t component, const ComponentSnapshot& state)
-  -> void {
-  if (!state.is_present) {
-    if (entity.has(component)) {
-      entity.remove(component);
-    }
-
-    return;
+static auto apply_component_snapshot(
+  Scene& scene, flecs::entity entity, flecs::id_t component, const ComponentSnapshot& state
+) -> void {
+  if (state.json.has_value()) {
+    scene.json_to_component(entity, flecs::entity(entity.world(), component), *state.json);
+  } else {
+    entity.remove(component);
   }
-
-  if (!entity.has(component)) {
-    entity.add(component);
-  }
-
-  write_component_bytes(entity, component, state.bytes);
 }
 
 ComponentSnapshotCommand::ComponentSnapshotCommand(
@@ -576,7 +424,7 @@ auto ComponentSnapshotCommand::execute() -> void {
   ZoneScoped;
 
   if (auto entity = resolve_entity(scene_, remap_, entity_, id_); !is_null_entity(entity)) {
-    apply_component_snapshot_to(entity, component_, after_);
+    apply_component_snapshot(*scene_, entity, component_, after_);
   }
 }
 
@@ -584,7 +432,7 @@ auto ComponentSnapshotCommand::undo() -> void {
   ZoneScoped;
 
   if (auto entity = resolve_entity(scene_, remap_, entity_, id_); !is_null_entity(entity)) {
-    apply_component_snapshot_to(entity, component_, before_);
+    apply_component_snapshot(*scene_, entity, component_, before_);
   }
 }
 } // namespace ox

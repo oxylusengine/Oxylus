@@ -28,6 +28,16 @@ target("SmokeGame")
         source_roots = { scripts_dir },
     })
 
+    -- the editor's fonts for the UI showcase, copied in so the repo holds one set. RmlUi reads them as plain files, so
+    -- they skip the cook
+    after_build(function (target)
+        local fonts = path.join(os.scriptdir(), "..", "..", "OxylusEditor", "Assets", "Fonts")
+        local output = path.join(target:targetdir(), "Assets", "Fonts")
+        for _, name in ipairs({ "FiraSans-Regular.ttf", "FiraSans-Bold.ttf", "FiraMono-Regular.ttf", "OFL.txt" }) do
+            os.cp(path.join(fonts, name), path.join(output, name))
+        end
+    end)
+
     set_prefixdir("/", { bindir = ".", libdir = "." })
 
     after_install(function (target)

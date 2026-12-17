@@ -81,7 +81,8 @@ auto ProjectPanel::load_project_for_editor(this ProjectPanel& self, const std::f
 auto ProjectPanel::close_launcher(this ProjectPanel& self) -> void {
   self.panel_error.clear();
   self.creating_project = false;
-  self.close_requested = true;
+  // a hidden launcher has nothing to close, and the request would shut it the next time it opens
+  self.close_requested = self.visible;
 }
 
 auto ProjectPanel::show_error(this ProjectPanel& self, std::string message) -> void {
@@ -108,7 +109,6 @@ auto ProjectPanel::new_project(
     return false;
   }
 
-  self.close_launcher();
   return true;
 }
 

@@ -6,9 +6,10 @@ local vulkan_headers_version = "1.4.335+0"
 local vma_version = "v3.1.0"
 local unordered_dense_version = "v4.8.1"
 local svector_version = "v1.0.3"
-local tracy_version = "v0.13.1"
+local tracy_version = "v0.15.0"
 local tracy_configs = {
   tracy_enable = has_config("profile"),
+  shared = has_config("profile"),
   on_demand = true,
   callstack = true,
   callstack_inlines = false,
@@ -49,7 +50,7 @@ packages = {
   },
   ["vk-bootstrap v1.4.354"] = { system = false, debug = is_mode("debug") },
   ["vulkan-headers " .. vulkan_headers_version] = { system = false },
-  ["vir 2026.11.05"] = {
+  ["vir 2026.12.10.1"] = {
     debug = is_mode("debug"),
     system = false,
     -- vir's logging macros use __VA_OPT__, which MSVC's traditional preprocessor rejects

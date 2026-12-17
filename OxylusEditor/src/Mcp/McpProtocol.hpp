@@ -16,6 +16,7 @@ struct McpCallRequest {
   std::string id = "null";
 };
 
+// an http answer, or a tool call the main thread has to answer
 struct McpReply {
   u32 status = 200;
   std::string body = {};
@@ -25,9 +26,9 @@ struct McpReply {
 auto mcp_handle_post(
   std::string_view body,
   option<std::string_view> version_header,
-  std::span<const McpToolEntry> tools,
+  std::span<const McpTool> tools,
   std::string_view server_version
 ) -> McpReply;
 
-auto mcp_tool_response(const McpCallRequest& call, const McpResult& result) -> std::string;
+auto mcp_tool_response(const McpCallRequest& call, const ToolAnswer& answer) -> std::string;
 } // namespace ox

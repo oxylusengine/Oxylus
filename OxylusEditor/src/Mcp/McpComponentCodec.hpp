@@ -8,17 +8,20 @@
 
 #include "Core/UUID.hpp"
 #include "Scene/Scene.hpp"
-#include "Utils/Command.hpp"
 #include "Utils/JsonWriter.hpp"
 
 namespace ox {
-// writes the component as one JSON object value, `{}` when `data` is nullptr
-auto component_to_json(JsonWriter& writer, flecs::world& world, flecs::id component, const void* data) -> void;
+// Agents read and write components in a friendlier form than scene files use: enums by name, assets by path, vectors
+// as arrays and rotations as euler angles. Applying an edit is left to `Scene::json_to_component`
 
-// `target` is a clone of the live component and is edited in place, the result is the list of warnings
-auto patch_component(
-  Scene& scene, flecs::entity entity, flecs::id component, simdjson::dom::element patch, ComponentBytes& target
-) -> std::expected<std::vector<std::string>, std::string>;
+// writes one JSON object value and adds the assets its fields name to `assets`
+auto write_component(
+  JsonWriter& writer, flecs::world& world, flecs::id component, const void* data, std::vector<UUID>& assets
+) -> void;
 
-auto component_schema_json(JsonWriter& writer, Scene& scene, flecs::id component) -> void;
+// checks every field an agent gave and translates them to what `Scene::json_to_component` reads
+auto translate_component_patch(Scene& scene, flecs::id component, simdjson::dom::object patch)
+  -> std::expected<std::string, std::string>;
+
+auto write_component_schema(JsonWriter& writer, Scene& scene, flecs::id component) -> void;
 } // namespace ox

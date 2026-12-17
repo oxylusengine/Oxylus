@@ -85,7 +85,7 @@ auto McpHttp::start(this McpHttp& self, McpServer& server, u16 port, std::string
 
       auto reply = mcp_handle_post(req.body, version_header, server.tools, server_version);
       if (reply.call.has_value()) {
-        const auto timeout_ms = server.tools[reply.call->tool_index].tool.timeout_ms;
+        const auto timeout_ms = server.tools[reply.call->tool_index].info.timeout_ms;
         auto body = server.submit_and_wait(
           std::move(reply.call.value()),
           std::chrono::milliseconds(timeout_ms + WAIT_SLACK_MS)

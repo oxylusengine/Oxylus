@@ -56,6 +56,8 @@ auto EditorCVar::init(this EditorCVar& self) -> void {
   self.cvar_mcp_port.init(self.system, "editor.mcp_port", "first port the MCP server tries to listen on", 7780);
   self.cvar_mcp_token.init(self.system, "editor.mcp_token", "bearer token MCP clients must send, empty for none", "");
   self.cvar_mcp_follow.init(self.system, "editor.mcp_follow", "mutating MCP tools select what they touched", 1);
+  self.cvar_mcp_cursor
+    .init(self.system, "editor.mcp_cursor", "show a cursor where an agent works, edits wait for it to get there", 1);
 }
 
 auto EditorCVar::load(this EditorCVar& self) -> void {
@@ -116,6 +118,8 @@ auto EditorCVar::load(this EditorCVar& self) -> void {
     self.cvar_mcp_token.set(std::string(v->get()));
   if (auto v = config["mcp_follow"].as_boolean())
     self.cvar_mcp_follow.set(v->get());
+  if (auto v = config["mcp_cursor"].as_boolean())
+    self.cvar_mcp_cursor.set(v->get());
 
   return;
 }
@@ -152,6 +156,7 @@ auto EditorCVar::save(this EditorCVar& self) -> void {
        {"mcp_port", self.cvar_mcp_port.get()},
        {"mcp_token", self.cvar_mcp_token.get()},
        {"mcp_follow", self.cvar_mcp_follow.as_bool()},
+       {"mcp_cursor", self.cvar_mcp_cursor.as_bool()},
      }}
   };
 

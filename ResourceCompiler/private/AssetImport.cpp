@@ -11,12 +11,14 @@
 #include <memory>
 #include <mutex>
 #include <ranges>
+#include <shared_mutex>
 #include <simdjson.h>
 #include <span>
 #include <utility>
 
 #include "Asset/AssetManifest.hpp"
 #include "Core/VFS.hpp"
+#include "GltfUri.hpp"
 #include "Memory/Hasher.hpp"
 #include "Memory/Stack.hpp"
 #include "OS/File.hpp"
@@ -332,6 +334,86 @@ auto owns_meta_file(const std::filesystem::path& path) -> bool {
   return file_type == AssetFileType::None || file_type == AssetFileType::Meta;
 }
 
+struct ExternalBufferKey {
+  std::filesystem::path path = {};
+  usize size = 0;
+  i64 mtime = 0;
+
+  auto operator==(const ExternalBufferKey&) const -> bool = default;
+};
+
+struct ExternalBufferKeyHash {
+  using is_avalanching = void;
+
+  auto operator()(const ExternalBufferKey& key) const -> u64 {
+    auto hash = std::hash<std::filesystem::path>{}(key.path);
+    hash = ankerl::unordered_dense::detail::wyhash::mix(hash, key.size);
+
+    return ankerl::unordered_dense::detail::wyhash::mix(hash, static_cast<u64>(key.mtime));
+  }
+};
+
+static auto external_buffer_hashes = ankerl::unordered_dense::map<ExternalBufferKey, u64, ExternalBufferKeyHash>();
+static auto external_buffer_mutex = std::shared_mutex();
+
+// hashes one file a glTF points at. A file that is missing or can't be read hashes to a fixed value, so the model still
+// cooks and reports the problem itself, and fixing the file changes the hash
+static auto external_buffer_hash(const std::filesystem::path& path) -> u64 {
+  auto error = std::error_code{};
+  const auto size = std::filesystem::file_size(path, error);
+  if (error) {
+    return 0_u64;
+  }
+
+  const auto mtime = std::filesystem::last_write_time(path, error).time_since_epoch().count();
+  if (error) {
+    return 0_u64;
+  }
+
+  const auto key = ExternalBufferKey{.path = path, .size = static_cast<usize>(size), .mtime = static_cast<i64>(mtime)};
+  {
+    auto lock = std::shared_lock(external_buffer_mutex);
+    if (const auto it = external_buffer_hashes.find(key); it != external_buffer_hashes.end()) {
+      return it->second;
+    }
+  }
+
+  auto hash = 0_u64;
+  if (auto file = File(path, FileAccess::Read); file && file.size != 0) {
+    hash = ankerl::unordered_dense::detail::wyhash::hash(file.map(), file.size);
+  }
+
+  auto lock = std::unique_lock(external_buffer_mutex);
+  external_buffer_hashes.insert_or_assign(key, hash);
+
+  return hash;
+}
+
+// mixes the bytes of every external buffer a .gltf names, in buffer order, without loading any of them through fastgltf
+static auto mix_external_buffers(u64 hash, const std::filesystem::path& path, std::string_view gltf_json) -> u64 {
+  auto contents = simdjson::padded_string(gltf_json);
+  auto parser = simdjson::ondemand::parser();
+  auto doc = parser.iterate(contents);
+  auto buffers = doc["buffers"].get_array();
+  if (buffers.error()) {
+    return hash;
+  }
+
+  for (auto buffer : buffers) {
+    auto uri = buffer["uri"].get_string();
+    if (uri.error() || uri.value_unsafe().starts_with("data:")) {
+      continue;
+    }
+
+    const auto file_path = gltf_uri_path(path.parent_path(), uri.value_unsafe());
+    // mixing a zero would zero the whole hash, so a missing or empty file stands in as a fixed odd value
+    const auto buffer_hash = external_buffer_hash(file_path);
+    hash = ankerl::unordered_dense::detail::wyhash::mix(hash, buffer_hash != 0 ? buffer_hash : 0x9E3779B97F4A7C15_u64);
+  }
+
+  return hash;
+}
+
 auto source_hash(const std::filesystem::path& path) -> u64 {
   ZoneScoped;
 
@@ -341,6 +423,10 @@ auto source_hash(const std::filesystem::path& path) -> u64 {
   }
 
   auto hash = file.size == 0 ? 0_u64 : ankerl::unordered_dense::detail::wyhash::hash(file.map(), file.size);
+  if (file.size != 0 && path.extension() == ".gltf") {
+    hash = mix_external_buffers(hash, path, std::string_view(static_cast<const c8*>(file.map()), file.size));
+  }
+
   hash = ankerl::unordered_dense::detail::wyhash::mix(hash, ASSET_COMPILER_VERSION);
   hash = ankerl::unordered_dense::detail::wyhash::mix(hash, AssetFileHeader::VERSION);
 
@@ -395,18 +481,31 @@ auto write_material_asset_meta(JsonWriter& writer, const UUID& uuid, const Mater
   writer["alpha_mode"] = std::to_underlying(material.alpha_mode);
   writer["alpha_cutoff"] = material.alpha_cutoff;
   writer["flip_normal_y"] = material.flip_normal_y;
+  writer["double_sided"] = material.double_sided;
+  writer["transmission_factor"] = material.transmission_factor;
+  writer["ior"] = material.ior;
+  writer["thickness_factor"] = material.thickness_factor;
+  writer["attenuation_color"] = material.attenuation_color;
+  writer["attenuation_distance"] = material.attenuation_distance;
+  writer["shading_model"] = std::to_underlying(material.shading_model);
+  writer["water_scatter_color"] = material.water_scatter_color;
+  writer["water_flow"] = material.water_flow;
+  writer["water_detail_scale"] = material.water_detail_scale;
+  writer["water_shore_fade"] = material.water_shore_fade;
   writer["albedo_texture"] = material.albedo_texture.str().c_str();
   writer["normal_texture"] = material.normal_texture.str().c_str();
   writer["emissive_texture"] = material.emissive_texture.str().c_str();
   writer["metallic_roughness_texture"] = material.metallic_roughness_texture.str().c_str();
   writer["occlusion_texture"] = material.occlusion_texture.str().c_str();
+  writer["transmission_texture"] = material.transmission_texture.str().c_str();
+  writer["thickness_texture"] = material.thickness_texture.str().c_str();
 
   writer.end_obj();
 
   return true;
 }
 
-static auto read_material_asset_meta(simdjson::ondemand::value json, Material& material) -> void {
+static auto read_material_asset_meta(Session& session, simdjson::ondemand::value json, Material& material) -> void {
   ZoneScoped;
 
   const auto read_f32 = [&json](std::string_view key, f32& value) {
@@ -416,11 +515,20 @@ static auto read_material_asset_meta(simdjson::ondemand::value json, Material& m
     }
   };
 
-  const auto read_enum = [&json]<typename T>(std::string_view key, T& value) {
+  const auto read_enum = [&json, &session]<typename T>(std::string_view key, T& value, u64 count) {
     auto result = json[key].get_uint64();
-    if (!result.error()) {
-      value = static_cast<T>(result.value_unsafe());
+    if (result.error()) {
+      return;
     }
+
+    if (result.value_unsafe() >= count) {
+      session.push_error(
+        fmt::format("Material has an invalid `{}` of {}, using the default.", key, result.value_unsafe())
+      );
+      return;
+    }
+
+    value = static_cast<T>(result.value_unsafe());
   };
 
   const auto read_bool = [&json](std::string_view key, bool& value) {
@@ -456,8 +564,9 @@ static auto read_material_asset_meta(simdjson::ondemand::value json, Material& m
     }
   };
 
-  read_enum("sampling_mode", material.sampling_mode);
-  read_enum("alpha_mode", material.alpha_mode);
+  read_enum("sampling_mode", material.sampling_mode, 5);
+  read_enum("alpha_mode", material.alpha_mode, 3);
+  read_enum("shading_model", material.shading_model, 2);
   read_vec("albedo_color", material.albedo_color);
   read_vec("uv_size", material.uv_size);
   read_vec("uv_offset", material.uv_offset);
@@ -468,31 +577,42 @@ static auto read_material_asset_meta(simdjson::ondemand::value json, Material& m
   read_f32("occlusion_strength", material.occlusion_strength);
   read_f32("alpha_cutoff", material.alpha_cutoff);
   read_bool("flip_normal_y", material.flip_normal_y);
+  read_bool("double_sided", material.double_sided);
+  read_f32("transmission_factor", material.transmission_factor);
+  read_f32("ior", material.ior);
+  read_f32("thickness_factor", material.thickness_factor);
+  read_vec("attenuation_color", material.attenuation_color);
+  read_f32("attenuation_distance", material.attenuation_distance);
+  read_vec("water_scatter_color", material.water_scatter_color);
+  read_vec("water_flow", material.water_flow);
+  read_f32("water_detail_scale", material.water_detail_scale);
+  read_f32("water_shore_fade", material.water_shore_fade);
   read_uuid("albedo_texture", material.albedo_texture);
   read_uuid("normal_texture", material.normal_texture);
   read_uuid("emissive_texture", material.emissive_texture);
   read_uuid("metallic_roughness_texture", material.metallic_roughness_texture);
   read_uuid("occlusion_texture", material.occlusion_texture);
+  read_uuid("transmission_texture", material.transmission_texture);
+  read_uuid("thickness_texture", material.thickness_texture);
 }
 
-auto read_material_asset_json(std::string_view json, Material& material) -> std::expected<void, std::string> {
+auto parse_material_asset_meta(Session& session, std::string_view json_text, Material& material) -> bool {
   ZoneScoped;
 
-  const auto padded = simdjson::padded_string(json);
-  simdjson::ondemand::parser parser;
-  auto doc = parser.iterate(padded);
+  auto contents = simdjson::padded_string(json_text);
+  auto parser = simdjson::ondemand::parser();
+  auto doc = parser.iterate(contents);
   if (doc.error()) {
-    return std::unexpected(std::string(simdjson::error_message(doc.error())));
+    return false;
   }
 
-  auto value = doc.get_value();
-  if (value.error() || value.type().value_unsafe() != simdjson::ondemand::json_type::object) {
-    return std::unexpected("a material is a json object");
+  auto root = doc.get_value();
+  if (root.error()) {
+    return false;
   }
 
-  read_material_asset_meta(value.value_unsafe(), material);
-
-  return {};
+  read_material_asset_meta(session, root.value_unsafe(), material);
+  return true;
 }
 
 static auto read_meta_file(Session& session, const std::filesystem::path& path) -> std::unique_ptr<MetaFile> {
@@ -630,7 +750,7 @@ static auto read_model_meta(Session& session, const std::filesystem::path& meta_
       }
 
       auto material = Material{};
-      read_material_asset_meta(material_json.value_unsafe(), material);
+      read_material_asset_meta(session, material_json.value_unsafe(), material);
 
       meta.material_uuids.push_back(material_uuid);
       meta.materials.push_back(material);
@@ -731,8 +851,21 @@ static auto write_texture_meta(
 static auto compile_model(Importer& importer, const std::filesystem::path& path, ImportedModelMeta& meta) -> bool {
   ZoneScoped;
 
-  auto compiled = importer.session.process(ModelCompileRequest{.path = path, .name = path.filename().string()});
+  // opened before the compile, which hands every mesh to it as soon as it is built, so the model is never in memory
+  // whole. Nothing reaches the pack at `pack_path` until `finish`: every way out of here before then, a failed compile
+  // included, drops the writer, which removes its temp file and leaves the pack that was there
+  const auto pack_path = cooked_path(importer, meta.uuid);
+  auto writer = AssetFileWriter();
+  if (auto begun = writer.begin(pack_path); !begun) {
+    importer.session.push_error(fmt::format("Couldn't write the model pack for '{}': {}", path, begun.error()));
+    return false;
+  }
+
+  auto compiled = importer.session.process(
+    ModelCompileRequest{.path = path, .name = path.filename().string(), .mesh_writer = &writer}
+  );
   if (!compiled.has_value()) {
+    writer.abort();
     importer.session.push_error(fmt::format("Failed to compile model '{}'.", path));
     return false;
   }
@@ -854,8 +987,8 @@ static auto compile_model(Importer& importer, const std::filesystem::path& path,
 
   auto file = AssetFile{.source_hash = meta.source_hash};
   file.add_entry(std::move(model), PackedUUID::pack(meta.uuid));
-  if (!file.pack(cooked_path(importer, meta.uuid))) {
-    importer.session.push_error(fmt::format("Couldn't write the model pack for '{}'.", path));
+  if (auto finished = writer.finish(file.entries, file.source_hash); !finished) {
+    importer.session.push_error(fmt::format("Couldn't write the model pack for '{}': {}", path, finished.error()));
     return false;
   }
 
@@ -1268,7 +1401,7 @@ static auto import_from_meta(Importer& importer, const std::filesystem::path& me
   if (asset.type == AssetType::Material) {
     auto material = Material{};
     if (auto material_json = meta_json->doc["material"]; !material_json.error()) {
-      read_material_asset_meta(material_json.value_unsafe(), material);
+      read_material_asset_meta(importer.session, material_json.value_unsafe(), material);
     }
 
     asset.material = material;
