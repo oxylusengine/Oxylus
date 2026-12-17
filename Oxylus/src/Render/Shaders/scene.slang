@@ -463,20 +463,40 @@ public extension MeshletBounds {
         return cone_cutoff / 127.0;
     }
 
-    public func get_aabb_center() -> f32x3 {
-        return f32x3(
-            com::dequantize_half(aabb_center.x),
-            com::dequantize_half(aabb_center.y),
-            com::dequantize_half(aabb_center.z)
+    // a static mesh's boxes are snorm16 relative to the mesh bounds, a skinned mesh's are half floats in mesh space
+    // (see `MeshletBounds`). `mesh` is the mesh the meshlet belongs to, skinned or not, which still carries the
+    // bind pose's skin pointers
+    public func get_aabb_center(in Mesh mesh) -> f32x3 {
+        if (mesh.skin_joint_indices != nullptr) {
+            return f32x3(
+                com::dequantize_half(aabb_center.x),
+                com::dequantize_half(aabb_center.y),
+                com::dequantize_half(aabb_center.z)
+            );
+        }
+
+        let snorm_center = f32x3(
+            com::dequantize_snorm16(aabb_center.x),
+            com::dequantize_snorm16(aabb_center.y),
+            com::dequantize_snorm16(aabb_center.z)
         );
+
+        return mesh.bounds.aabb_center + snorm_center * (mesh.bounds.aabb_extent * 0.5);
     }
 
-    public func get_aabb_extent() -> f32x3 {
-        return f32x3(
-            com::dequantize_half(aabb_extent.x),
-            com::dequantize_half(aabb_extent.y),
-            com::dequantize_half(aabb_extent.z)
-        );
+    public func get_aabb_extent(in Mesh mesh) -> f32x3 {
+        if (mesh.skin_joint_indices != nullptr) {
+            return f32x3(
+                com::dequantize_half(aabb_extent.x),
+                com::dequantize_half(aabb_extent.y),
+                com::dequantize_half(aabb_extent.z)
+            );
+        }
+
+        // stored as the half extent in units of half the mesh extent, so the full extent is that fraction of it
+        let fraction = f32x3(f32(u32(aabb_extent.x)), f32(u32(aabb_extent.y)), f32(u32(aabb_extent.z))) / 32767.0;
+
+        return fraction * mesh.bounds.aabb_extent;
     }
 };
 
@@ -529,12 +549,25 @@ public extension Mesh {
         this.bounds = instance.skinned_bounds;
     }
 
+    // a static mesh stores snorm16 relative to its bounds, a skinned one (and the skinned copy an instance of it
+    // swaps in, which keeps the skin pointers) stores half floats in mesh space
     public func decode_position(u32 index) -> f32x3 {
-        return f32x3(
-            com::dequantize_half(vertex_positions[index].x),
-            com::dequantize_half(vertex_positions[index].y),
-            com::dequantize_half(vertex_positions[index].z)
+        let packed = vertex_positions[index];
+        if (skin_joint_indices != nullptr) {
+            return f32x3(
+                com::dequantize_half(packed.x),
+                com::dequantize_half(packed.y),
+                com::dequantize_half(packed.z)
+            );
+        }
+
+        let snorm_position = f32x3(
+            com::dequantize_snorm16(packed.x),
+            com::dequantize_snorm16(packed.y),
+            com::dequantize_snorm16(packed.z)
         );
+
+        return bounds.aabb_center + snorm_position * (bounds.aabb_extent * 0.5);
     }
 
     public func decode_normal(u32 index) -> f32x3 {

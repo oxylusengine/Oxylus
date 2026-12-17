@@ -37,6 +37,18 @@ static auto percent_encode_path(std::string_view path) -> std::string {
 
 auto os::mem_page_size() -> u64 { return sysconf(_SC_PAGESIZE); }
 
+auto os::mem_physical_total() -> u64 {
+  ZoneScoped;
+
+  const auto pages = sysconf(_SC_PHYS_PAGES);
+  const auto page_size = sysconf(_SC_PAGESIZE);
+  if (pages <= 0 || page_size <= 0) {
+    return 0;
+  }
+
+  return static_cast<u64>(pages) * static_cast<u64>(page_size);
+}
+
 auto os::mem_reserve(u64 size) -> void* {
   ZoneScoped;
 

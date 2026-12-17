@@ -331,8 +331,9 @@ protected:
   auto build_scene() -> void {
     auto bounds = std::array<GPU::MeshletBounds, 8>{};
     for (auto& meshlet_bounds : bounds) {
-      meshlet_bounds.aabb_center = {glm::packHalf1x16(0.0f), glm::packHalf1x16(0.0f), glm::packHalf1x16(0.0f)};
-      meshlet_bounds.aabb_extent = {glm::packHalf1x16(1.0f), glm::packHalf1x16(1.0f), glm::packHalf1x16(1.0f)};
+      // snorm16 relative to the mesh bounds below: a centre on theirs and a box as wide as they are
+      meshlet_bounds.aabb_center = {0, 0, 0};
+      meshlet_bounds.aabb_extent = {32767, 32767, 32767};
       // a cutoff of 1.0 skips the cone test
       meshlet_bounds.cone_cutoff = 127;
     }
@@ -583,10 +584,11 @@ protected:
   // and a normal cone pointing along `cone_axis_z`. material 0 is single sided, material 1 double sided
   auto build_facing_scene(i8 cone_axis_z) -> FacingScene {
     auto result = FacingScene{};
+    // snorm16 relative to the mesh bounds below, whose half extent is 10 x 10 x 0.5 around the origin
     const auto positions = std::array{
-      glm::u16vec4(glm::packHalf1x16(0.0f), glm::packHalf1x16(0.0f), glm::packHalf1x16(0.0f), 0),
-      glm::u16vec4(glm::packHalf1x16(10.0f), glm::packHalf1x16(0.0f), glm::packHalf1x16(0.0f), 0),
-      glm::u16vec4(glm::packHalf1x16(0.0f), glm::packHalf1x16(10.0f), glm::packHalf1x16(0.0f), 0),
+      glm::u16vec4(0, 0, 0, 0),
+      glm::u16vec4(32767, 0, 0, 0),
+      glm::u16vec4(0, 32767, 0, 0),
     };
     result.positions = upload<glm::u16vec4>(positions);
 
@@ -605,8 +607,9 @@ protected:
     result.meshlets = upload<GPU::Meshlet>(meshlets);
 
     auto bounds = GPU::MeshletBounds{};
-    bounds.aabb_center = {glm::packHalf1x16(0.0f), glm::packHalf1x16(0.0f), glm::packHalf1x16(0.0f)};
-    bounds.aabb_extent = {glm::packHalf1x16(1.0f), glm::packHalf1x16(1.0f), glm::packHalf1x16(1.0f)};
+    // snorm16 relative to the mesh bounds below, whose extent is 20 x 20 x 1: a box about one unit across
+    bounds.aabb_center = {0, 0, 0};
+    bounds.aabb_extent = {1638, 1638, 32767};
     bounds.cone_axis_z = cone_axis_z;
     bounds.cone_cutoff = 0;
     result.bounds = upload<GPU::MeshletBounds>(std::array{bounds});
@@ -628,7 +631,7 @@ protected:
     mesh.vertex_count = 3;
     mesh.lod_count = 1;
     mesh.lods = result.lod.device_address;
-    mesh.bounds = {.aabb_center = glm::vec3(0.0f), .aabb_extent = glm::vec3(1.0f)};
+    mesh.bounds = {.aabb_center = glm::vec3(0.0f), .aabb_extent = glm::vec3(20.0f, 20.0f, 1.0f)};
     result.mesh = upload<GPU::Mesh>(std::array{mesh});
 
     auto materials = std::array<GPU::Material, 2>{};

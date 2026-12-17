@@ -1,6 +1,8 @@
+#include <atomic>
 #include <fstream>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include <thread>
 
 #include "Animation/AnimationClip.hpp"
 #include "Animation/Skeleton.hpp"
@@ -24,10 +26,12 @@ protected:
   static auto make_model() -> ModelData {
     auto model = ModelData{};
     model.name = "tree";
+    model.legacy_mesh_indices = {0, 0, 1};
 
     auto mesh = ModelData::Mesh{};
     mesh.name = "trunk";
     mesh.vertex_positions_offset = 64;
+    mesh.blas_transform_offset = 48;
     mesh.vertex_count = 1234;
     mesh.lod_count = 3;
     mesh.lod_metadata_offset = 4096;
@@ -43,7 +47,6 @@ protected:
     mesh.lods[2].error = 0.125f;
     mesh.blob = {1, 2, 3, 4, 5};
     mesh.collision_positions = {1.0f, 2.0f, 3.0f};
-    mesh.collision_indices = {0, 1, 2};
     mesh.material_index = 0;
     model.meshes.push_back(std::move(mesh));
 
@@ -155,11 +158,13 @@ TEST_F(AssetFileTest, PacksAndUnpacksEveryPayloadType) {
   const auto* model = std::get_if<ModelData>(&read->entries[0].data);
   ASSERT_NE(model, nullptr);
   EXPECT_EQ(model->name, "tree");
+  EXPECT_THAT(model->legacy_mesh_indices, ::testing::ElementsAre(0u, 0u, 1u));
   ASSERT_EQ(model->meshes.size(), 1u);
   EXPECT_EQ(model->meshes[0].name, "trunk");
   EXPECT_EQ(model->meshes[0].vertex_count, 1234u);
   EXPECT_EQ(model->meshes[0].lod_metadata_offset, 4096u);
   EXPECT_TRUE(model->meshes[0].has_texture_coords);
+  EXPECT_EQ(model->meshes[0].blas_transform_offset, 48_u64);
   EXPECT_FLOAT_EQ(model->meshes[0].bounds_center[1], 2.5f);
   EXPECT_FLOAT_EQ(model->meshes[0].bounds_extent[2], 7.25f);
   EXPECT_EQ(model->meshes[0].lods.size(), GPU::Mesh::MAX_LODS);
@@ -168,7 +173,6 @@ TEST_F(AssetFileTest, PacksAndUnpacksEveryPayloadType) {
   EXPECT_FLOAT_EQ(model->meshes[0].lods[2].error, 0.125f);
   EXPECT_THAT(model->meshes[0].blob, ::testing::ElementsAre(1, 2, 3, 4, 5));
   EXPECT_THAT(model->meshes[0].collision_positions, ::testing::ElementsAre(1.0f, 2.0f, 3.0f));
-  EXPECT_THAT(model->meshes[0].collision_indices, ::testing::ElementsAre(0u, 1u, 2u));
   EXPECT_EQ(model->meshes[0].material_index, 0u);
   ASSERT_EQ(model->materials.size(), 1u);
   EXPECT_EQ(model->materials[0].name, "bark");
@@ -324,6 +328,35 @@ TEST_F(AssetFileTest, RejectsAPackFromAnOtherVersion) {
   EXPECT_FALSE(AssetFile::unpack(path).has_value());
 }
 
+// the pack is written beside its target and renamed over it, so a write that fails can't cost the pack already there
+TEST_F(AssetFileTest, FailedWriteLeavesTheOldPackIntact) {
+  auto good = AssetFile{.source_hash = 11};
+  good.add_entry(make_texture());
+
+  const auto path = directory / "keep.oxpack";
+  ASSERT_TRUE(good.pack(path));
+  const auto size_before = std::filesystem::file_size(path);
+
+  // a directory where the temp file goes can't be opened for writing
+  auto temp_path = path;
+  temp_path += ".tmp";
+  std::filesystem::create_directories(temp_path);
+
+  auto replacement = AssetFile{.source_hash = 22};
+  replacement.add_entry(make_texture());
+  replacement.add_entry(make_texture());
+  EXPECT_FALSE(replacement.pack(path));
+
+  EXPECT_EQ(std::filesystem::file_size(path), size_before);
+  EXPECT_EQ(AssetFile::read_source_hash(path).value_or(0), 11u);
+  EXPECT_TRUE(AssetFile::unpack(path).has_value());
+
+  std::filesystem::remove_all(temp_path);
+  EXPECT_TRUE(replacement.pack(path));
+  EXPECT_EQ(AssetFile::read_source_hash(path).value_or(0), 22u);
+  EXPECT_FALSE(std::filesystem::exists(temp_path));
+}
+
 TEST_F(AssetFileTest, RejectsAPackWithABadSignature) {
   auto file = AssetFile{};
   file.add_entry(make_texture());
@@ -406,8 +439,9 @@ TEST_F(AssetFileTest, RejectsACorruptCompressedPayload) {
     auto in = std::ifstream(path, std::ios::binary);
     bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
   }
-  // the header is the magic, the version, the flags and the source hash, the zstd frame starts right after
-  constexpr auto header_size = sizeof(u32) + sizeof(u16) + sizeof(u32) + sizeof(u64);
+  // the header is the magic, the version, the flags, the source hash and where the metadata is, the first zstd frame
+  // starts right after
+  constexpr auto header_size = AssetFileHeader::SERIALIZED_SIZE;
   ASSERT_GT(bytes.size(), header_size + 4);
   for (auto i = header_size; i < header_size + 4; i++) {
     bytes[i] = 0xFF;
@@ -459,4 +493,459 @@ TEST_F(AssetFileTest, PacksAndUnpacksAScene) {
 TEST_F(AssetFileTest, RoundTripsAPackedUUID) {
   const auto uuid = UUID::generate_random();
   EXPECT_EQ(PackedUUID::pack(uuid).unpack(), uuid);
+}
+
+// a mesh whose blob is [head | LOD0 indices | tail] with the indices where `lods[0]` says, filled with bytes that tell
+// every position apart
+static auto make_chunked_mesh(std::string name, u32 head, u32 index_count, u32 tail, u32 collision_floats, u8 seed)
+  -> ModelData::Mesh {
+  auto mesh = ModelData::Mesh{};
+  mesh.name = std::move(name);
+  mesh.vertex_count = 8;
+  mesh.lod_count = 1;
+  mesh.lods[0].indices = head;
+  mesh.lods[0].indices_count = index_count;
+  mesh.blob.resize(head + index_count * sizeof(u32) + tail);
+  for (auto i = 0_sz; i < mesh.blob.size(); i++) {
+    mesh.blob[i] = static_cast<u8>(seed + i * 7 + (i >> 8));
+  }
+
+  for (auto i = 0_u32; i < collision_floats; i++) {
+    mesh.collision_positions.push_back(static_cast<f32>(seed) + static_cast<f32>(i) * 0.5f);
+  }
+
+  return mesh;
+}
+
+static auto make_chunked_model() -> ModelData {
+  auto model = ModelData{};
+  model.name = "chunked";
+  // indices in the middle, at the very start, at the very end, none at all, and an empty mesh
+  model.meshes.push_back(make_chunked_mesh("middle", 64, 300, 4096, 99, 1));
+  model.meshes.push_back(make_chunked_mesh("front", 0, 12, 100, 3, 2));
+  model.meshes.push_back(make_chunked_mesh("back", 256, 30, 0, 0, 3));
+  model.meshes.push_back(make_chunked_mesh("no_indices", 40, 0, 5000, 12, 4));
+  model.meshes.push_back(make_chunked_mesh("empty", 0, 0, 0, 0, 5));
+  model.mesh_groups.push_back({.name = "root", .mesh_indices = {0, 1, 2, 3, 4}});
+
+  return model;
+}
+
+static auto read_file_bytes(const std::filesystem::path& path) -> std::vector<u8> {
+  auto in = std::ifstream(path, std::ios::binary);
+
+  return std::vector<u8>(std::istreambuf_iterator<c8>(in), std::istreambuf_iterator<c8>());
+}
+
+static auto get_model(const AssetFile& file, usize index = 0) -> const ModelData* {
+  return std::get_if<ModelData>(&file.entries[index].data);
+}
+
+TEST_F(AssetFileTest, ChunkedPackRoundTripsThroughUnpack) {
+  for (const auto flags : {AssetFileFlags::Zstd, AssetFileFlags::None}) {
+    const auto input = make_chunked_model();
+    auto file = AssetFile{.flags = flags, .source_hash = 77};
+    file.add_entry(make_chunked_model());
+    file.add_entry(make_texture());
+
+    const auto path = directory / "chunked.oxpack";
+    ASSERT_TRUE(file.pack(path));
+
+    const auto read = AssetFile::unpack(path);
+    ASSERT_TRUE(read.has_value());
+    EXPECT_EQ(read->source_hash, 77u);
+    ASSERT_EQ(read->entries.size(), 2u);
+    const auto* model = get_model(*read);
+    ASSERT_NE(model, nullptr);
+    ASSERT_EQ(model->meshes.size(), input.meshes.size());
+    for (auto i = 0_sz; i < input.meshes.size(); i++) {
+      EXPECT_EQ(model->meshes[i].name, input.meshes[i].name);
+      EXPECT_EQ(model->meshes[i].blob, input.meshes[i].blob) << input.meshes[i].name;
+      EXPECT_EQ(model->meshes[i].collision_positions, input.meshes[i].collision_positions) << input.meshes[i].name;
+      EXPECT_EQ(model->meshes[i].lods[0].indices, input.meshes[i].lods[0].indices);
+      EXPECT_EQ(model->meshes[i].lods[0].indices_count, input.meshes[i].lods[0].indices_count);
+      EXPECT_EQ(model->meshes[i].blob_chunk, AssetChunk{});
+      EXPECT_EQ(model->meshes[i].lod0_indices_chunk, AssetChunk{});
+    }
+
+    const auto* texture = std::get_if<TextureData>(&read->entries[1].data);
+    ASSERT_NE(texture, nullptr);
+    EXPECT_THAT(texture->mips[0].pixels, ::testing::ElementsAre(0xAA, 0xBB));
+  }
+}
+
+TEST_F(AssetFileTest, ChunkedPackRoundTripsThroughOpenDeferred) {
+  for (const auto flags : {AssetFileFlags::Zstd, AssetFileFlags::None}) {
+    const auto input = make_chunked_model();
+    auto file = AssetFile{.flags = flags, .source_hash = 5};
+    file.add_entry(make_chunked_model());
+
+    const auto path = directory / "deferred.oxpack";
+    ASSERT_TRUE(file.pack(path));
+
+    auto deferred = AssetFile::open_deferred(path);
+    ASSERT_TRUE(deferred.has_value());
+    ASSERT_NE(deferred->reader, nullptr);
+    EXPECT_EQ(deferred->file.source_hash, 5u);
+    EXPECT_EQ(deferred->reader->header().source_hash, 5u);
+    const auto* model = get_model(deferred->file);
+    ASSERT_NE(model, nullptr);
+    ASSERT_EQ(model->meshes.size(), input.meshes.size());
+
+    for (auto i = 0_sz; i < input.meshes.size(); i++) {
+      const auto& expected = input.meshes[i];
+      const auto& mesh = model->meshes[i];
+      SCOPED_TRACE(expected.name);
+      EXPECT_TRUE(mesh.blob.empty());
+      EXPECT_TRUE(mesh.collision_positions.empty());
+
+      const auto layout = mesh.chunked_layout();
+      ASSERT_TRUE(layout.has_value());
+      EXPECT_EQ(layout->blob_size(), expected.blob.size());
+      EXPECT_EQ(
+        layout->head_size,
+        expected.lods[0].indices_count == 0 ? expected.blob.size() : expected.lods[0].indices
+      );
+      EXPECT_EQ(mesh.lod0_indices_chunk.size, expected.lods[0].indices_count * sizeof(u32));
+
+      // the three chunks, each on its own
+      const auto head = std::span<const u8>(expected.blob).first(layout->head_size);
+      const auto indices = std::span<const u8>(expected.blob).subspan(layout->head_size, layout->indices_size);
+      const auto tail = std::span<const u8>(expected.blob).last(layout->tail_size);
+      auto indices_read = std::vector<u8>(mesh.lod0_indices_chunk.size);
+      ASSERT_TRUE(deferred->reader->read_chunk(mesh.lod0_indices_chunk, indices_read).has_value());
+      EXPECT_TRUE(std::ranges::equal(indices_read, indices));
+
+      auto blob_part = std::vector<u8>(mesh.blob_chunk.size);
+      ASSERT_TRUE(deferred->reader->read_chunk(mesh.blob_chunk, blob_part).has_value());
+      auto head_and_tail = std::vector<u8>(head.begin(), head.end());
+      head_and_tail.insert(head_and_tail.end(), tail.begin(), tail.end());
+      EXPECT_EQ(blob_part, head_and_tail);
+
+      // and the blob put back together
+      auto blob = std::vector<u8>(layout->blob_size());
+      ASSERT_TRUE(deferred->reader->read_mesh_blob(mesh, blob).has_value());
+      EXPECT_EQ(blob, expected.blob);
+
+      const auto collision = deferred->reader->read_mesh_collision_positions(mesh);
+      ASSERT_TRUE(collision.has_value());
+      EXPECT_EQ(*collision, expected.collision_positions);
+
+      // a destination of the wrong size is refused rather than overrun
+      auto small = std::vector<u8>(layout->blob_size() + 1);
+      EXPECT_FALSE(deferred->reader->read_mesh_blob(mesh, small).has_value());
+    }
+  }
+}
+
+TEST_F(AssetFileTest, PackOutputIsDeterministic) {
+  auto first = AssetFile{.source_hash = 1};
+  first.add_entry(make_chunked_model());
+  first.add_entry(make_model());
+  first.add_entry(make_texture());
+  auto second = AssetFile{.source_hash = 1};
+  second.add_entry(make_chunked_model());
+  second.add_entry(make_model());
+  second.add_entry(make_texture());
+
+  ASSERT_TRUE(first.pack(directory / "a.oxpack"));
+  ASSERT_TRUE(second.pack(directory / "b.oxpack"));
+  // and the same file packed again
+  ASSERT_TRUE(first.pack(directory / "c.oxpack"));
+
+  const auto a = read_file_bytes(directory / "a.oxpack");
+  EXPECT_FALSE(a.empty());
+  EXPECT_EQ(a, read_file_bytes(directory / "b.oxpack"));
+  EXPECT_EQ(a, read_file_bytes(directory / "c.oxpack"));
+}
+
+TEST_F(AssetFileTest, WriterTakesChunksFromManyThreads) {
+  constexpr auto thread_count = 8;
+  constexpr auto chunks_per_thread = 12;
+
+  const auto path = directory / "threads.oxpack";
+  auto writer = AssetFileWriter();
+  ASSERT_TRUE(writer.begin(path).has_value());
+
+  struct Written {
+    AssetChunk chunk = {};
+    std::vector<u8> bytes = {};
+  };
+  auto written = std::vector<std::vector<Written>>(thread_count);
+  auto meshes = std::vector<ModelData::Mesh>(thread_count);
+  auto expected_meshes = std::vector<ModelData::Mesh>(thread_count);
+  auto failures = std::atomic<u32>(0);
+
+  auto threads = std::vector<std::thread>();
+  for (auto t = 0_u32; t < thread_count; t++) {
+    threads.emplace_back([&, t] {
+      for (auto c = 0_u32; c < chunks_per_thread; c++) {
+        auto bytes = std::vector<u8>(1000 + t * 331 + c * 977);
+        for (auto i = 0_sz; i < bytes.size(); i++) {
+          bytes[i] = static_cast<u8>(t * 31 + c * 17 + i / 3);
+        }
+
+        const auto chunk = writer.append_chunk(bytes);
+        if (!chunk) {
+          failures++;
+          continue;
+        }
+
+        written[t].push_back({.chunk = *chunk, .bytes = std::move(bytes)});
+      }
+
+      expected_meshes[t] = make_chunked_mesh("mesh" + std::to_string(t), 32, 100 + t, 500, 30 + t, static_cast<u8>(t));
+      meshes[t] = expected_meshes[t];
+      if (!writer.append_mesh(meshes[t], true)) {
+        failures++;
+      }
+    });
+  }
+
+  for (auto& thread : threads) {
+    thread.join();
+  }
+  ASSERT_EQ(failures.load(), 0u);
+
+  auto model = ModelData{.name = "threaded"};
+  model.meshes = meshes;
+  for (const auto& mesh : model.meshes) {
+    EXPECT_TRUE(mesh.blob.empty());
+  }
+
+  auto entries = std::vector<AssetFileEntry>();
+  entries.push_back({.type = AssetType::Model, .data = std::move(model)});
+  ASSERT_TRUE(writer.finish(entries, 9).has_value());
+  EXPECT_FALSE(std::filesystem::exists(directory / "threads.oxpack.tmp"));
+
+  const auto deferred = AssetFile::open_deferred(path);
+  ASSERT_TRUE(deferred.has_value());
+  EXPECT_EQ(deferred->file.source_hash, 9u);
+  for (const auto& per_thread : written) {
+    EXPECT_EQ(per_thread.size(), static_cast<usize>(chunks_per_thread));
+    for (const auto& item : per_thread) {
+      auto read = std::vector<u8>(item.chunk.size);
+      ASSERT_TRUE(deferred->reader->read_chunk(item.chunk, read).has_value());
+      EXPECT_EQ(read, item.bytes);
+    }
+  }
+
+  const auto* read_model = get_model(deferred->file);
+  ASSERT_NE(read_model, nullptr);
+  ASSERT_EQ(read_model->meshes.size(), static_cast<usize>(thread_count));
+  for (auto t = 0_sz; t < thread_count; t++) {
+    auto blob = std::vector<u8>(expected_meshes[t].blob.size());
+    ASSERT_TRUE(deferred->reader->read_mesh_blob(read_model->meshes[t], blob).has_value());
+    EXPECT_EQ(blob, expected_meshes[t].blob);
+    const auto collision = deferred->reader->read_mesh_collision_positions(read_model->meshes[t]);
+    ASSERT_TRUE(collision.has_value());
+    EXPECT_EQ(*collision, expected_meshes[t].collision_positions);
+  }
+
+  // the same pack read whole
+  const auto unpacked = AssetFile::unpack(path);
+  ASSERT_TRUE(unpacked.has_value());
+  EXPECT_EQ(get_model(*unpacked)->meshes[3].blob, expected_meshes[3].blob);
+}
+
+TEST_F(AssetFileTest, MeshesCompressedOnThreadsAndAppendedInOrderMatchSequentialAppends) {
+  constexpr auto mesh_count = 6_u32;
+  const auto make_meshes = [] {
+    auto meshes = std::vector<ModelData::Mesh>();
+    for (auto i = 0_u32; i < mesh_count; i++) {
+      meshes.push_back(make_chunked_mesh("mesh" + std::to_string(i), 32, 100 + i * 7, 500, 30 + i, static_cast<u8>(i)));
+    }
+
+    return meshes;
+  };
+
+  const auto finish =
+    [&](AssetFileWriter& writer, std::vector<ModelData::Mesh> meshes, const std::filesystem::path& path) {
+      auto entries = std::vector<AssetFileEntry>();
+      entries.push_back({.type = AssetType::Model, .data = ModelData{.name = "ordered", .meshes = std::move(meshes)}});
+      ASSERT_TRUE(writer.finish(entries, 3).has_value());
+      ASSERT_TRUE(std::filesystem::exists(path));
+    };
+
+  const auto sequential_path = directory / "sequential.oxpack";
+  {
+    auto writer = AssetFileWriter();
+    ASSERT_TRUE(writer.begin(sequential_path).has_value());
+    auto meshes = make_meshes();
+    for (auto& mesh : meshes) {
+      ASSERT_TRUE(writer.append_mesh(mesh, false).has_value());
+    }
+
+    finish(writer, std::move(meshes), sequential_path);
+  }
+
+  const auto threaded_path = directory / "threaded.oxpack";
+  {
+    auto writer = AssetFileWriter();
+    ASSERT_TRUE(writer.begin(threaded_path).has_value());
+    auto meshes = make_meshes();
+    auto compressed = std::vector<CompressedMesh>(mesh_count);
+    auto failures = std::atomic<u32>(0);
+
+    // compressed in the reverse of the order they are written in, each on its own thread
+    auto threads = std::vector<std::thread>();
+    for (auto i = mesh_count; i-- > 0;) {
+      threads.emplace_back([&, i] {
+        auto result = writer.compress_mesh(meshes[i], true);
+        if (result) {
+          compressed[i] = std::move(*result);
+        } else {
+          failures++;
+        }
+      });
+    }
+
+    for (auto& thread : threads) {
+      thread.join();
+    }
+
+    ASSERT_EQ(failures.load(), 0u);
+    for (auto i = 0_u32; i < mesh_count; i++) {
+      EXPECT_TRUE(meshes[i].blob.empty());
+      ASSERT_TRUE(writer.append_compressed_mesh(compressed[i], meshes[i]).has_value());
+    }
+
+    finish(writer, std::move(meshes), threaded_path);
+  }
+
+  EXPECT_EQ(read_file_bytes(sequential_path), read_file_bytes(threaded_path));
+}
+
+TEST_F(AssetFileTest, RejectsATruncatedChunkedPackThroughBothPaths) {
+  auto file = AssetFile{};
+  file.add_entry(make_chunked_model());
+  const auto path = directory / "cut.oxpack";
+  ASSERT_TRUE(file.pack(path));
+  const auto size = std::filesystem::file_size(path);
+
+  for (const auto cut : {size - 8, size / 2, 10_u64, 0_u64}) {
+    std::filesystem::copy_file(path, directory / "copy.oxpack", std::filesystem::copy_options::overwrite_existing);
+    std::filesystem::resize_file(directory / "copy.oxpack", cut);
+    EXPECT_FALSE(AssetFile::unpack(directory / "copy.oxpack").has_value()) << cut;
+    EXPECT_FALSE(AssetFile::open_deferred(directory / "copy.oxpack").has_value()) << cut;
+  }
+}
+
+TEST_F(AssetFileTest, RejectsAChunkRefOutsideTheFileThroughBothPaths) {
+  const auto bad_chunks = std::to_array<AssetChunk>({
+    {.offset = 1_u64 << 40, .stored_size = 16, .size = 16},
+    {.offset = 4, .stored_size = 16, .size = 16},
+    {.offset = ~0_u64 - 4, .stored_size = 16, .size = 16},
+    {.offset = AssetFileHeader::SERIALIZED_SIZE, .stored_size = ~0_u64, .size = 16},
+  });
+
+  for (const auto& bad : bad_chunks) {
+    const auto path = directory / "outside.oxpack";
+    auto writer = AssetFileWriter();
+    ASSERT_TRUE(writer.begin(path).has_value());
+    auto mesh = make_chunked_mesh("bad", 0, 0, 16, 0, 1);
+    ASSERT_TRUE(writer.append_mesh(mesh, true).has_value());
+    mesh.blob_chunk = bad;
+    auto model = ModelData{};
+    model.meshes.push_back(mesh);
+    auto entries = std::vector<AssetFileEntry>();
+    entries.push_back({.type = AssetType::Model, .data = std::move(model)});
+    ASSERT_TRUE(writer.finish(entries).has_value());
+
+    EXPECT_FALSE(AssetFile::unpack(path).has_value()) << bad.offset;
+    EXPECT_FALSE(AssetFile::open_deferred(path).has_value()) << bad.offset;
+  }
+
+  // a reader that opened fine still refuses a bad ref handed to it afterwards
+  auto file = AssetFile{};
+  file.add_entry(make_chunked_model());
+  const auto path = directory / "good.oxpack";
+  ASSERT_TRUE(file.pack(path));
+  const auto deferred = AssetFile::open_deferred(path);
+  ASSERT_TRUE(deferred.has_value());
+  auto out = std::vector<u8>(16);
+  for (const auto& bad : bad_chunks) {
+    EXPECT_FALSE(deferred->reader->read_chunk(bad, out).has_value());
+  }
+  EXPECT_FALSE(deferred->reader->read_chunk(AssetChunk{}, out).has_value());
+}
+
+TEST_F(AssetFileTest, FailsCleanlyOnACorruptChunk) {
+  auto file = AssetFile{};
+  file.add_entry(make_chunked_model());
+  const auto path = directory / "garbled_chunk.oxpack";
+  ASSERT_TRUE(file.pack(path));
+
+  auto deferred = AssetFile::open_deferred(path);
+  ASSERT_TRUE(deferred.has_value());
+  const auto chunk = get_model(deferred->file)->meshes[0].blob_chunk;
+  ASSERT_GT(chunk.stored_size, 16u);
+  // the mapping has to go before the file can be rewritten
+  deferred.reset();
+
+  auto bytes = read_file_bytes(path);
+  // the frame header is intact so the ref still validates, its blocks are what goes
+  for (auto i = chunk.offset + 12; i < chunk.offset + chunk.stored_size; i++) {
+    bytes[i] = 0xFF;
+  }
+  {
+    auto out = std::ofstream(path, std::ios::binary | std::ios::trunc);
+    out.write(reinterpret_cast<const c8*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+  }
+
+  EXPECT_FALSE(AssetFile::unpack(path).has_value());
+  const auto garbled = AssetFile::open_deferred(path);
+  ASSERT_TRUE(garbled.has_value());
+  const auto& mesh = get_model(garbled->file)->meshes[0];
+  auto blob = std::vector<u8>(mesh.blob_chunk.size + mesh.lod0_indices_chunk.size);
+  EXPECT_FALSE(garbled->reader->read_mesh_blob(mesh, blob).has_value());
+  auto part = std::vector<u8>(mesh.blob_chunk.size);
+  EXPECT_FALSE(garbled->reader->read_chunk(mesh.blob_chunk, part).has_value());
+}
+
+TEST_F(AssetFileTest, UnfinishedWriterLeavesNoTempFileAndTheOldPack) {
+  auto good = AssetFile{.source_hash = 11};
+  good.add_entry(make_texture());
+  const auto path = directory / "keep.oxpack";
+  ASSERT_TRUE(good.pack(path));
+  const auto size_before = std::filesystem::file_size(path);
+
+  auto temp_path = path;
+  temp_path += ".tmp";
+  {
+    auto writer = AssetFileWriter();
+    ASSERT_TRUE(writer.begin(path).has_value());
+    const auto bytes = std::vector<u8>(1000, 3);
+    ASSERT_TRUE(writer.append_chunk(bytes).has_value());
+    EXPECT_TRUE(std::filesystem::exists(temp_path));
+  }
+
+  EXPECT_FALSE(std::filesystem::exists(temp_path));
+  EXPECT_EQ(std::filesystem::file_size(path), size_before);
+  EXPECT_EQ(AssetFile::read_source_hash(path).value_or(0), 11u);
+
+  // an explicit abort does the same, and a spent writer refuses more work
+  auto writer = AssetFileWriter();
+  ASSERT_TRUE(writer.begin(path).has_value());
+  writer.abort();
+  EXPECT_FALSE(std::filesystem::exists(temp_path));
+  EXPECT_FALSE(writer.append_chunk(std::vector<u8>(8, 1)).has_value());
+  EXPECT_FALSE(writer.finish({}).has_value());
+  EXPECT_EQ(std::filesystem::file_size(path), size_before);
+}
+
+TEST_F(AssetFileTest, RefusesToPackADeferredMesh) {
+  auto file = AssetFile{};
+  file.add_entry(make_chunked_model());
+  const auto path = directory / "source.oxpack";
+  ASSERT_TRUE(file.pack(path));
+
+  auto deferred = AssetFile::open_deferred(path);
+  ASSERT_TRUE(deferred.has_value());
+  const auto other = directory / "copy.oxpack";
+  std::filesystem::copy_file(path, other);
+  const auto size_before = std::filesystem::file_size(other);
+  EXPECT_FALSE(deferred->file.pack(other));
+  EXPECT_EQ(std::filesystem::file_size(other), size_before);
+  EXPECT_FALSE(std::filesystem::exists(directory / "copy.oxpack.tmp"));
 }

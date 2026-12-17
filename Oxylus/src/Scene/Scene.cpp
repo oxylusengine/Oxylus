@@ -61,6 +61,10 @@
 namespace ox {
 static SceneScriptHost* scene_script_host = nullptr;
 
+// how a saved MeshComponent's mesh_index counts a model's meshes. 2 counts each glTF primitive once however many nodes
+// use it, a scene without the field predates that and gets remapped through `Model::legacy_mesh_indices`
+constexpr static auto SCENE_MESH_NUMBERING = 2_u32;
+
 struct UnresolvedComponent {
   std::string name = {};
   std::string json = {};
@@ -3680,7 +3684,7 @@ auto build_mesh_collider_shape(
       return {};
     }
 
-    if (mesh_component.mesh_index >= model->collision_meshes.size()) {
+    if (mesh_component.mesh_index >= model->gpu_meshes.size()) {
       OX_LOG_ERROR(
         "MeshColliderComponent on '{}' points at mesh {}, which does not exist.",
         mesh_entity.name().c_str(),
@@ -3694,7 +3698,17 @@ auto build_mesh_collider_shape(
       return {};
     }
 
-    const auto& collision = model->collision_meshes[mesh_component.mesh_index];
+    // the first request of a pack's mesh decodes it, which takes a while for a big one
+    const auto collision_mesh = model->collision_mesh(mesh_component.mesh_index);
+    if (!collision_mesh) {
+      OX_LOG_ERROR(
+        "MeshColliderComponent on '{}' couldn't load the triangles of its mesh.",
+        mesh_entity.name().c_str()
+      );
+      return {};
+    }
+
+    const auto& collision = *collision_mesh;
     if (collision.positions.empty() || collision.indices.size() < 3) {
       OX_LOG_ERROR("MeshColliderComponent on '{}' has no triangles.", mesh_entity.name().c_str());
       return {};
@@ -4409,10 +4423,7 @@ auto Scene::render(
         ctx.variables["rmlui visible"] = variables.is_visible;
       },
       [view = self.rml_view.get()](vir::Program& program, const StageVariables& variables) {
-        view->bind(
-          program,
-          {.image = variables.at("rmlui output"), .is_visible = variables.at("rmlui visible")}
-        );
+        view->bind(program, {.image = variables.at("rmlui output"), .is_visible = variables.at("rmlui visible")});
       }
     );
   }
@@ -4701,6 +4712,7 @@ auto Scene::to_json(this const Scene& self) -> JsonWriter {
   writer.begin_obj();
 
   writer["name"] = self.scene_name;
+  writer["mesh_numbering"] = SCENE_MESH_NUMBERING;
 
   self.renderer_cvar.to_json(writer);
 
@@ -4773,6 +4785,11 @@ auto Scene::from_json(this Scene& self, const std::string& json) -> bool {
   if (!config_json.error()) {
     self.renderer_cvar.from_json(config_json.value());
   }
+
+  // only for this load: `load_requested_assets` also runs for duplicates and copies, whose JSON is current
+  auto mesh_numbering = doc["mesh_numbering"].get_uint64();
+  self.legacy_mesh_numbering = mesh_numbering.error() || mesh_numbering.value_unsafe() < SCENE_MESH_NUMBERING;
+  OX_DEFER(&) { self.legacy_mesh_numbering = false; };
 
   auto& asset_man = App::mod<AssetManager>();
 
@@ -4883,6 +4900,32 @@ auto Scene::load_requested_assets(this Scene& self, std::span<const UUID> reques
     if (is_present && is_last_of_component) {
       entity.modified(pending.component);
     }
+  }
+
+  // a scene saved before models shared one mesh among their nodes names meshes by the old per-node
+  // numbering. Its models are in now, so map each index, reattaching any mesh that already went up
+  if (self.legacy_mesh_numbering) {
+    self.world.query_builder<MeshComponent>().build().each([&self, &asset_man](flecs::entity e, MeshComponent& mc) {
+      if (!mc.model_uuid) {
+        return;
+      }
+
+      auto mesh_index = mc.mesh_index;
+      if (
+        auto model = asset_man.get_model(mc.model_uuid.uuid()); model && mesh_index < model->legacy_mesh_indices.size()
+      ) {
+        mesh_index = model->legacy_mesh_indices[mesh_index];
+      }
+
+      if (mesh_index == mc.mesh_index) {
+        return;
+      }
+
+      mc.mesh_index = mesh_index;
+      if (self.entity_to_mesh_instance_map.contains(e)) {
+        self.attach_mesh(e, mc.model_uuid.uuid(), mc.mesh_index, mc.material_uuid.uuid(), mc.cast_shadows);
+      }
+    });
   }
 
   // Assets are only requested after every entity exists, so meshes whose model was still unloaded

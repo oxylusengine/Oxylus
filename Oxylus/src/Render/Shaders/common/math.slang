@@ -200,6 +200,13 @@ public func dequantize_half(u16 h) -> f32 {
     return asfloat(s | r);
 }
 
+// the 16 bit signed normalized read a BLAS does for R16G16B16A16_SNORM, so rasterized and traced positions agree
+public func dequantize_snorm16(u16 value) -> f32 {
+    let signed_value = (i32(value) << 16) >> 16;
+
+    return max(f32(signed_value) / 32767.0, -1.0);
+}
+
 // port of meshopt_quantizeHalf, so vertices written by the skinning pass decode bit-identically to
 // the ones the importer quantized
 public func quantize_half(f32 v) -> u16 {

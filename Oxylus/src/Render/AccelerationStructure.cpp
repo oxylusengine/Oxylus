@@ -19,7 +19,7 @@
 #include "Utils/Log.hpp"
 
 namespace ox {
-constexpr static auto BLAS_VERTEX_FORMAT = vir::Format::RGBA16Sfloat;
+// both formats a build takes are four 16 bit components, so one stride serves them
 constexpr static auto BLAS_VERTEX_STRIDE = 8_u64;
 // fixed by the spec rather than a device limit: VkAccelerationStructureCreateInfoKHR::offset must be
 // a multiple of 256 and there is nothing to query it from. Scratch is the opposite case and reads
@@ -62,13 +62,13 @@ static auto make_triangle_geometry(const BLASBuildInfo& info) -> VkAccelerationS
          {
            .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR,
            .pNext = nullptr,
-           .vertexFormat = static_cast<VkFormat>(BLAS_VERTEX_FORMAT),
+           .vertexFormat = static_cast<VkFormat>(info.vertex_format),
            .vertexData = {.deviceAddress = info.vertex_positions},
            .vertexStride = BLAS_VERTEX_STRIDE,
            .maxVertex = info.vertex_count - 1,
            .indexType = VK_INDEX_TYPE_UINT32,
            .indexData = {.deviceAddress = info.indices},
-           .transformData = {},
+           .transformData = {.deviceAddress = info.transform},
          }},
     .flags = VK_GEOMETRY_OPAQUE_BIT_KHR,
   };
@@ -532,6 +532,8 @@ auto SkinnedBLASPool::sync(
     const auto& skinned = instances[i];
     const auto info = BLASBuildInfo{
       .vertex_positions = arena_address + static_cast<u64>(skinned.vertex_offset) * BLAS_VERTEX_STRIDE,
+      // the skinning pass writes half floats in mesh space, so there is nothing to decode
+      .vertex_format = vir::Format::RGBA16Sfloat,
       .indices = skinned.index_address,
       .vertex_count = skinned.vertex_count,
       .index_count = skinned.index_count,
@@ -580,6 +582,8 @@ auto SkinnedBLASPool::sync(
     const auto& skinned = instances[pending[k]];
     const auto info = BLASBuildInfo{
       .vertex_positions = arena_address + static_cast<u64>(skinned.vertex_offset) * BLAS_VERTEX_STRIDE,
+      // the skinning pass writes half floats in mesh space, so there is nothing to decode
+      .vertex_format = vir::Format::RGBA16Sfloat,
       .indices = skinned.index_address,
       .vertex_count = skinned.vertex_count,
       .index_count = skinned.index_count,
@@ -834,6 +838,7 @@ auto stage_skinned_blas_builds(RenderContext& render_context, SkinnedBLASPool& p
       .geometries = {make_triangle_geometry(
         BLASBuildInfo{
           .vertex_positions = entry.vertex_positions,
+          .vertex_format = vir::Format::RGBA16Sfloat,
           .indices = entry.indices,
           .vertex_count = entry.vertex_count,
           .index_count = entry.index_count,

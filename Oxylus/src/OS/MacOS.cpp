@@ -17,6 +17,18 @@ auto os::mem_page_size() -> u64 {
   return sysconf(_SC_PAGESIZE);
 }
 
+auto os::mem_physical_total() -> u64 {
+  ZoneScoped;
+
+  auto bytes = u64{};
+  auto size = sizeof(bytes);
+  if (sysctlbyname("hw.memsize", &bytes, &size, nullptr, 0) != 0) {
+    return 0;
+  }
+
+  return bytes;
+}
+
 auto os::mem_reserve(u64 size) -> void* {
   ZoneScoped;
   return mmap(nullptr, size, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);

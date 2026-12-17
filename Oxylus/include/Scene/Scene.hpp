@@ -510,6 +510,9 @@ private:
 
   bool running = false;
   bool deserializing_entity = false;
+  // set by `from_json` for a scene saved before models shared one mesh among the nodes that use it, so
+  // `load_requested_assets` maps each MeshComponent's index through its model's `legacy_mesh_indices`
+  bool legacy_mesh_numbering = false;
 
   std::vector<PendingAssetRef> pending_asset_refs = {};
 

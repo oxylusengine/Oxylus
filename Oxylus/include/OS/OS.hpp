@@ -37,6 +37,8 @@ enum class FileDescriptor : uptr { Invalid = 0 };
 namespace os {
 // Memory
 auto mem_page_size() -> u64;
+// bytes of physical memory in the machine, 0 when the system won't say
+auto mem_physical_total() -> u64;
 auto mem_reserve(u64 size) -> void*;
 auto mem_release(void* data, u64 size = 0) -> void;
 auto mem_commit(void* data, u64 size) -> bool;
