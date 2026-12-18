@@ -93,6 +93,11 @@ auto File::write_data(const void* data, usize data_size) -> u64 {
 auto File::map() -> void* {
   ZoneScoped;
 
+  // a second view would replace the only pointer to the first, which then never gets unmapped
+  if (this->mapped_data.has_value()) {
+    return this->mapped_data.value();
+  }
+
   auto result = os::file_map(this->handle.value(), this->size);
   if (result.has_value()) {
     this->mapped_data = result.value();

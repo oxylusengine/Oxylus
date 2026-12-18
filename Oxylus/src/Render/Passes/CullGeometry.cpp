@@ -199,6 +199,17 @@ auto RendererInstance::cull_geometry(
 
   const auto cull_camera = context.use_hpb ? prepared.cull.shadow_camera : prepared.cull.camera;
 
+  // terrain patches are clusters already, with mesh shaders their task shader culls them like the meshlets
+  if (context.terrain != nullptr) {
+    if (!recording.shape.use_mesh_shaders) {
+      cull_terrain(module, render_context, recording, context);
+    }
+
+    if (!recording.shape.has_meshes) {
+      return;
+    }
+  }
+
   // --- Stage 1: cull_meshes (only on the first cull of a sequence) ---
   if (context.init_cull_meshes) {
     const auto visibility = GPU::MeshletInstanceVisibility{};

@@ -14,6 +14,7 @@
 #include "Memory/Stack.hpp"
 #include "OS/File.hpp"
 #include "Utils/Log.hpp"
+#include "Utils/StringUtils.hpp"
 
 namespace ox {
 // without an app (the engine tests) nothing is mounted and every path stays physical
@@ -178,6 +179,19 @@ auto AssetManager::to_asset_type_sv(AssetType type) -> std::string_view {
     case AssetType::UI            : return "UI";
     default                       : return {};
   }
+}
+
+auto AssetManager::from_asset_type_sv(const std::string_view name) -> option<AssetType> {
+  ZoneScoped;
+
+  for (u32 i = 0; i < ASSET_TYPE_COUNT; i++) {
+    const auto type = static_cast<AssetType>(i);
+    if (StringUtils::iequals(to_asset_type_sv(type), name)) {
+      return type;
+    }
+  }
+
+  return nullopt;
 }
 
 auto AssetManager::create_asset(this AssetManager& self, const AssetType type, const std::filesystem::path& path)

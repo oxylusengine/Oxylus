@@ -60,10 +60,12 @@ auto RendererInstance::bind_terrain_variables(
     }
   );
 
-  auto cull_camera = self.frame_params.cull_camera;
-  cull_camera.mesh_instance_count = terrain.patch_count.x * terrain.patch_count.y;
-  program.set_bytes(variables.cull_camera, cull_camera);
-  program.set(variables.patch_total, terrain.patch_count.x * terrain.patch_count.y);
+  const auto patch_total = terrain.patch_count.x * terrain.patch_count.y;
+  program.set(variables.patch_total, patch_total);
+  program.set(
+    variables.task_groups,
+    (patch_total + GPU::TERRAIN_PATCHES_PER_TASK - 1_u32) / GPU::TERRAIN_PATCHES_PER_TASK
+  );
 
   const auto& brush = terrain.brush;
   const auto height_scale = glm::max(terrain.height_scale(), 1e-3f);
@@ -349,119 +351,62 @@ auto RendererInstance::apply_terrain_brush(
 }
 
 auto RendererInstance::cull_terrain(
-  vir::Module& module, RenderContext& render_context, FrameRecording& recording, TerrainContext& context
+  vir::Module& module, RenderContext& render_context, FrameRecording& recording, CullGeometryContext& context
 ) -> void {
   ZoneScoped;
   auto& prepared = recording.prepared;
+  auto& terrain = *context.terrain;
   memory::ScopedStack stack;
 
-  auto& variables = prepared.terrain;
-  if (variables.cull_camera == vir::ValueID::Invalid) {
-    variables.cull_camera = module.declare_bytes_var("terrain cull camera", sizeof(GPU::CullCamera));
-  }
-  if (variables.patch_total == vir::ValueID::Invalid) {
-    variables.patch_total = module.declare_u32_var("terrain cull patch total", 0);
+  if (prepared.terrain.patch_total == vir::ValueID::Invalid) {
+    prepared.terrain.patch_total = module.declare_u32_var("terrain cull patch total", 0);
   }
 
   const auto is_late = static_cast<bool>(context.cull_flags & GPU::CullFlag::LatePass);
-  const auto name = stack.format("terrain cull {}", is_late ? "late" : "early");
-
+  const auto* pass_name = is_late ? "late" : "early";
   const auto
     draw_command = VkDrawIndirectCommand{.vertexCount = 4, .instanceCount = 0, .firstVertex = 0, .firstInstance = 0};
-  context.draw_cmd_buffer = module.transient_buffer({
+  terrain.draw_cmd_buffer = module.transient_buffer({
     .size = sizeof(draw_command),
     .usage = TRANSIENT_BUFFER_USAGE,
     .location = vir::MemoryLocation::GpuOnly,
-    .name = std::string(stack.format("terrain draw command {}", is_late ? "late" : "early")),
+    .name = std::string(stack.format("terrain draw command {}", pass_name)),
   });
-  context.draw_cmd_buffer = module.update_buffer(
-    context.draw_cmd_buffer,
+  terrain.draw_cmd_buffer = module.update_buffer(
+    terrain.draw_cmd_buffer,
     std::span{reinterpret_cast<const u8*>(&draw_command), sizeof(draw_command)}
   );
 
   std::tie(
-    context.terrain_buffer,
-    context.patch_minmax_attachment,
+    terrain.terrain_buffer,
+    terrain.patch_minmax_attachment,
     context.hiz_attachment,
-    context.visible_patches_buffer,
-    context.patch_visibility_mask_buffer,
-    context.draw_cmd_buffer
+    terrain.visible_patches_buffer,
+    terrain.patch_visibility_mask_buffer,
+    terrain.draw_cmd_buffer
   ) = std::tuple_cat( //
     module
       .begin_compute(
-        {{context.terrain_buffer, vir::Access::ComputeUniformRead},
-         {context.patch_minmax_attachment, vir::Access::ComputeSampled},
+        {{terrain.terrain_buffer, vir::Access::ComputeUniformRead},
+         {terrain.patch_minmax_attachment, vir::Access::ComputeSampled},
          {context.hiz_attachment, vir::Access::ComputeSampled},
-         {context.visible_patches_buffer, vir::Access::ComputeRW},
-         {context.patch_visibility_mask_buffer, vir::Access::ComputeRW},
-         {context.draw_cmd_buffer, vir::Access::ComputeRW}}
+         {terrain.visible_patches_buffer, vir::Access::ComputeRW},
+         {terrain.patch_visibility_mask_buffer, vir::Access::ComputeRW},
+         {terrain.draw_cmd_buffer, vir::Access::ComputeRW}}
       )
-      .with_name(name)
+      .with_name(stack.format("vis cull terrain {}", pass_name))
       .bind_compute_pipeline(render_context.pipeline("terrain_cull"))
-      .bind_buffer(0, 0, context.terrain_buffer)
-      .bind_image(0, 1, context.patch_minmax_attachment)
+      .bind_buffer(0, 0, terrain.terrain_buffer)
+      .bind_image(0, 1, terrain.patch_minmax_attachment)
       .bind_image(0, 2, context.hiz_attachment)
-      .bind_buffer(0, 3, context.visible_patches_buffer)
-      .bind_buffer(0, 4, context.patch_visibility_mask_buffer)
-      .bind_buffer(0, 5, context.draw_cmd_buffer)
+      .bind_buffer(0, 3, terrain.visible_patches_buffer)
+      .bind_buffer(0, 4, terrain.patch_visibility_mask_buffer)
+      .bind_buffer(0, 5, terrain.draw_cmd_buffer)
       .bind_sampler(0, 6, render_context.cached_sampler_handle(MinReductionSamplerClamped))
       .specialize_constant(0, std::to_underlying(context.cull_flags))
-      .push_constants_from(prepared.terrain.cull_camera)
+      .push_constants_from(prepared.cull.camera)
       .dispatch_invocations(prepared.terrain.patch_total, 1, 1)
       .end_compute()
-  );
-}
-
-auto RendererInstance::draw_terrain_for_visbuffer(
-  this RendererInstance& self, vir::Module& module, FrameRecording& recording, TerrainContext& context
-) -> void {
-  ZoneScoped;
-  auto& values = recording.values;
-  memory::ScopedStack stack;
-
-  auto& render_context = *self.renderer.render_context;
-  const auto is_late = static_cast<bool>(context.cull_flags & GPU::CullFlag::LatePass);
-  static constexpr auto uniform_access = vir::Access::VertexUniformRead | vir::Access::TessellationControlUniformRead |
-                                         vir::Access::TessellationEvaluationUniformRead;
-  static constexpr auto patch_access = vir::Access::VertexRead | vir::Access::TessellationControlRead |
-                                       vir::Access::TessellationEvaluationRead;
-  static constexpr auto sampled_access = vir::Access::VertexSampled | vir::Access::TessellationControlSampled |
-                                         vir::Access::TessellationEvaluationSampled;
-
-  std::tie(
-    std::ignore,
-    values.camera,
-    context.terrain_buffer,
-    context.visible_patches_buffer,
-    context.heightmap_attachment,
-    context.visbuffer_attachment,
-    context.depth_attachment
-  ) = std::tuple_cat( //
-    module
-      .begin_rendering(
-        {{context.draw_cmd_buffer, vir::Access::IndirectRead},
-         {values.camera, uniform_access},
-         {context.terrain_buffer, uniform_access},
-         {context.visible_patches_buffer, patch_access},
-         {context.heightmap_attachment, sampled_access},
-         {context.visbuffer_attachment, vir::Access::ColorRW},
-         {context.depth_attachment, vir::Access::DepthStencilRW}}
-      )
-      .with_name(stack.format("terrain vis encode {}", is_late ? "late" : "early"))
-      .bind_graphics_pipeline(render_context.pipeline("terrain_visbuffer"))
-      .set_rasterization({.cull_mode = VK_CULL_MODE_BACK_BIT})
-      .set_depth({.is_test_enabled = true, .is_write_enabled = true, .compare_op = VK_COMPARE_OP_GREATER_OR_EQUAL})
-      .set_primitive_topology(VK_PRIMITIVE_TOPOLOGY_PATCH_LIST)
-      .set_patch_control_points(4)
-      .set_viewport(0, vir::Rect2D::framebuffer())
-      .set_scissor(0, vir::Rect2D::framebuffer())
-      .bind_buffer(0, 0, values.camera)
-      .bind_buffer(0, 1, context.terrain_buffer)
-      .bind_buffer(0, 2, context.visible_patches_buffer)
-      .bind_image(0, 3, context.heightmap_attachment)
-      .bind_sampler(0, 4, render_context.cached_sampler_handle(LinearSamplerClamped))
-      .draw_indirect(context.draw_cmd_buffer, 1)
-      .end_rendering()
   );
 }
 

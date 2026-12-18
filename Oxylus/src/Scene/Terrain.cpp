@@ -482,7 +482,8 @@ auto Terrain::bake(this Terrain& self, RenderContext& render_context) -> void {
   const auto no_stamps = std::array{GPU::TerrainStamp{}};
   const auto stamps = self.stamps.empty() ? std::span<const GPU::TerrainStamp>(no_stamps)
                                           : std::span<const GPU::TerrainStamp>(self.stamps);
-  const auto edit_clear = vir::ClearValue::rgba_f32(0.0f, 0.0f, 0.0f, 1.0f);
+  // alpha of the splat edits is how much a texel was painted, so it has to start at zero
+  const auto edit_clear = vir::ClearValue::rgba_f32(0.0f, 0.0f, 0.0f, 0.0f);
 
   auto module = vir::Module{};
   auto maps = TerrainMapValues{

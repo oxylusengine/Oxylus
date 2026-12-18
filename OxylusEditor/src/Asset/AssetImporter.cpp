@@ -3,8 +3,10 @@
 #include <ResourceCompiler.hpp>
 #include <ankerl/unordered_dense.h>
 #include <shared_mutex>
+#include <variant>
 
 #include "Asset/AssetManager.hpp"
+#include "Asset/Material.hpp"
 #include "Core/App.hpp"
 #include "Core/VFS.hpp"
 #include "Utils/Log.hpp"
@@ -133,7 +135,19 @@ auto import_asset(
   for (const auto& asset : result.assets) {
     asset_man.register_asset(asset.uuid, asset.type, asset.path, asset.source_path);
     if (asset.material.has_value()) {
+      const auto previous = asset_man.get_pending_load_info(asset.uuid);
+      const auto* previous_material = std::get_if<Material>(&previous);
+      const auto is_changed = previous_material != nullptr && *previous_material != *asset.material;
       asset_man.set_pending_load_info(asset.uuid, *asset.material);
+      // a loaded material keeps its payload, so one the source changed has to replace it. The rest are left alone,
+      // they may hold edits nobody saved. Imports run on workers too, and only the main thread writes materials
+      if (is_changed) {
+        App::defer_to_next_frame([&asset_man, uuid = asset.uuid, material = *asset.material] {
+          if (asset_man.is_loaded(uuid)) {
+            asset_man.set_material(uuid, material);
+          }
+        });
+      }
     }
     record_asset_source(asset.uuid, asset.origin, asset.name);
   }

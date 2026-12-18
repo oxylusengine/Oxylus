@@ -1,6 +1,7 @@
 import common;
 import gpu;
 import scene;
+import terrain_patch;
 import visbuffer;
 
 #include <defines.slang>
@@ -29,22 +30,12 @@ func sample_height(f32x2 world_xz) -> f32 {
     return terrain.decode_height(heightmap.SampleLevel(heightmap_sampler, uv, 0.0));
 }
 
-func edge_tessellation(f32x3 p0, f32x3 p1) -> f32 {
-    let center = (p0 + p1) * 0.5;
-    let radius = distance(p0, p1) * 0.5;
-    let view_distance = max(distance(center, camera.position.xyz) - radius, camera.near_clip);
-    let projection_scale = camera.resolution.y * 0.5 / tan(radians(camera.fov) * 0.5);
-    let projected_pixels = 2.0 * radius * projection_scale / view_distance;
-
-    return clamp(projected_pixels / terrain.target_edge_pixels, 1.0, terrain.max_tessellation);
-}
-
 [[shader("vertex")]]
 func vs_main(u32 vertex_index: SV_VertexID, u32 instance_index: SV_InstanceID) -> VertexOutput {
     const f32x2 corners[4] = { f32x2(0, 0), f32x2(1, 0), f32x2(1, 1), f32x2(0, 1) };
 
     let patch_index = visible_patches[instance_index];
-    let patch = u32x2(patch_index % terrain.patch_count.x, patch_index / terrain.patch_count.x);
+    let patch = terrain_patch_coord(terrain, patch_index);
     let world_xz = terrain.patch_corner(patch, u32x2(corners[vertex_index]));
 
     VertexOutput output;
@@ -54,10 +45,10 @@ func vs_main(u32 vertex_index: SV_VertexID, u32 instance_index: SV_InstanceID) -
 }
 
 func hs_constants(InputPatch<VertexOutput, 4> patch) -> PatchConstants {
-    let edge_u0 = edge_tessellation(patch[0].world_position, patch[3].world_position);
-    let edge_v0 = edge_tessellation(patch[0].world_position, patch[1].world_position);
-    let edge_u1 = edge_tessellation(patch[1].world_position, patch[2].world_position);
-    let edge_v1 = edge_tessellation(patch[3].world_position, patch[2].world_position);
+    let edge_u0 = terrain_edge_tessellation(terrain, camera, patch[0].world_position, patch[3].world_position);
+    let edge_v0 = terrain_edge_tessellation(terrain, camera, patch[0].world_position, patch[1].world_position);
+    let edge_u1 = terrain_edge_tessellation(terrain, camera, patch[1].world_position, patch[2].world_position);
+    let edge_v1 = terrain_edge_tessellation(terrain, camera, patch[3].world_position, patch[2].world_position);
 
     PatchConstants output;
     output.edges[0] = edge_u0;

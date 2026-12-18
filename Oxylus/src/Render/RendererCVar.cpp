@@ -6,6 +6,28 @@ namespace ox {
 constexpr static auto CONTACT_SHADOW_STEPS = 32;
 constexpr static auto CONTACT_SHADOW_LENGTH = 0.35f;
 
+using JsonValue = simdjson::simdjson_result<simdjson::ondemand::value>;
+
+// a missing or mistyped key leaves the cvar as it is. These are functions because simdjson's temporaries otherwise pile
+// up in the caller, which took most of a thread's stack in unoptimized builds
+static auto read(JsonValue& object, const std::string_view key, const AutoCVar_Int& cvar) -> void {
+  auto value = object[key];
+  auto boolean = false;
+  auto integer = 0_i64;
+  if (!value.get_bool().get(boolean)) {
+    cvar.set(boolean ? 1 : 0);
+  } else if (!value.get_int64().get(integer)) {
+    cvar.set(static_cast<i32>(integer));
+  }
+}
+
+static auto read(JsonValue& object, const std::string_view key, const AutoCVar_Float& cvar) -> void {
+  auto number = 0.0;
+  if (!object[key].get_double().get(number)) {
+    cvar.set(static_cast<f32>(number));
+  }
+}
+
 RendererCVar::RendererCVar() { init(); }
 
 auto RendererCVar::init(this RendererCVar& self) -> void {
@@ -308,123 +330,108 @@ auto RendererCVar::from_json(this const RendererCVar& self, simdjson::ondemand::
 
   auto debug_obj = json["debug"];
   if (!debug_obj.error()) {
-    self.cvar_enable_debug_renderer.set(debug_obj["enable_debug_renderer"].get_bool());
-    self.cvar_draw_bounding_boxes.set(debug_obj["draw_bounding_boxes"].get_bool());
-    self.cvar_enable_physics_debug_renderer.set(debug_obj["enable_physics_debug_renderer"].get_bool());
+    read(debug_obj, "enable_debug_renderer", self.cvar_enable_debug_renderer);
+    read(debug_obj, "draw_bounding_boxes", self.cvar_draw_bounding_boxes);
+    read(debug_obj, "enable_physics_debug_renderer", self.cvar_enable_physics_debug_renderer);
   }
 
   auto color_obj = json["color"];
   if (!color_obj.error()) {
-    self.cvar_tonemapper.set(static_cast<i32>(color_obj["tonemapper"].get_int64()));
-    self.cvar_exposure.set(static_cast<f32>(color_obj["exposure"].get_double()));
-    self.cvar_gamma.set(static_cast<f32>(color_obj["gamma"].get_double()));
+    read(color_obj, "tonemapper", self.cvar_tonemapper);
+    read(color_obj, "exposure", self.cvar_exposure);
+    read(color_obj, "gamma", self.cvar_gamma);
   }
 
   auto gtao_obj = json["gtao"];
   if (!gtao_obj.error()) {
-    self.cvar_vbgtao_enable.set(gtao_obj["enabled"].get_bool());
-    self.cvar_vbgtao_quality_level.set(static_cast<i32>(gtao_obj["quality_level"].get_int64()));
-    self.cvar_vbgtao_thickness.set(static_cast<f32>(gtao_obj["thickness"]->get_double()));
-    self.cvar_vbgtao_radius.set(static_cast<f32>(gtao_obj["radius"].get_double()));
-    self.cvar_vbgtao_final_power.set(static_cast<f32>(gtao_obj["final_power"].get_double()));
+    read(gtao_obj, "enabled", self.cvar_vbgtao_enable);
+    read(gtao_obj, "quality_level", self.cvar_vbgtao_quality_level);
+    read(gtao_obj, "thickness", self.cvar_vbgtao_thickness);
+    read(gtao_obj, "radius", self.cvar_vbgtao_radius);
+    read(gtao_obj, "final_power", self.cvar_vbgtao_final_power);
   }
 
   auto raytracing_obj = json["raytracing"];
   if (!raytracing_obj.error()) {
-    if (auto budget = raytracing_obj["skinned_rebuild_budget"]; !budget.error()) {
-      self.cvar_rt_skinned_rebuild_budget.set(static_cast<i32>(budget.get_int64()));
-    }
-    if (auto max_refits = raytracing_obj["skinned_max_refits"]; !max_refits.error()) {
-      self.cvar_rt_skinned_max_refits.set(static_cast<i32>(max_refits.get_int64()));
-    }
-
-    if (auto budget = raytracing_obj["static_build_budget"]; !budget.error()) {
-      self.cvar_rt_static_build_budget.set(static_cast<i32>(budget.get_int64()));
-    }
+    read(raytracing_obj, "skinned_rebuild_budget", self.cvar_rt_skinned_rebuild_budget);
+    read(raytracing_obj, "skinned_max_refits", self.cvar_rt_skinned_max_refits);
+    read(raytracing_obj, "static_build_budget", self.cvar_rt_static_build_budget);
   }
 
   auto rtao_obj = json["rtao"];
   if (!rtao_obj.error()) {
-    self.cvar_rtao_enable.set(rtao_obj["enabled"].get_bool());
-    self.cvar_rtao_ray_count.set(static_cast<i32>(rtao_obj["ray_count"].get_int64()));
-    self.cvar_rtao_radius.set(static_cast<f32>(rtao_obj["radius"].get_double()));
-    self.cvar_rtao_power.set(static_cast<f32>(rtao_obj["power"].get_double()));
+    read(rtao_obj, "enabled", self.cvar_rtao_enable);
+    read(rtao_obj, "ray_count", self.cvar_rtao_ray_count);
+    read(rtao_obj, "radius", self.cvar_rtao_radius);
+    read(rtao_obj, "power", self.cvar_rtao_power);
   }
 
   auto sssr_obj = json["sssr"];
   if (!sssr_obj.error()) {
-    self.cvar_sssr_enable.set(sssr_obj["enabled"].get_bool());
-    self.cvar_sssr_roughness_threshold.set(static_cast<f32>(sssr_obj["roughness_threshold"].get_double()));
-    self.cvar_sssr_depth_thickness.set(static_cast<f32>(sssr_obj["depth_thickness"].get_double()));
-    self.cvar_sssr_max_traversal_intersections.set(
-      static_cast<i32>(sssr_obj["max_traversal_intersections"].get_int64())
-    );
-    self.cvar_sssr_min_traversal_occupancy.set(static_cast<i32>(sssr_obj["min_traversal_occupancy"].get_int64()));
-    self.cvar_sssr_most_detailed_mip.set(static_cast<i32>(sssr_obj["most_detailed_mip"].get_int64()));
-    self.cvar_sssr_samples_per_quad.set(static_cast<i32>(sssr_obj["samples_per_quad"].get_int64()));
-    self.cvar_sssr_temporal_variance_guided.set(sssr_obj["temporal_variance_guided"].get_bool());
-    self.cvar_sssr_variance_threshold.set(static_cast<f32>(sssr_obj["variance_threshold"].get_double()));
-    self.cvar_sssr_temporal_stability.set(static_cast<f32>(sssr_obj["temporal_stability"].get_double()));
+    read(sssr_obj, "enabled", self.cvar_sssr_enable);
+    read(sssr_obj, "roughness_threshold", self.cvar_sssr_roughness_threshold);
+    read(sssr_obj, "depth_thickness", self.cvar_sssr_depth_thickness);
+    read(sssr_obj, "max_traversal_intersections", self.cvar_sssr_max_traversal_intersections);
+    read(sssr_obj, "min_traversal_occupancy", self.cvar_sssr_min_traversal_occupancy);
+    read(sssr_obj, "most_detailed_mip", self.cvar_sssr_most_detailed_mip);
+    read(sssr_obj, "samples_per_quad", self.cvar_sssr_samples_per_quad);
+    read(sssr_obj, "temporal_variance_guided", self.cvar_sssr_temporal_variance_guided);
+    read(sssr_obj, "variance_threshold", self.cvar_sssr_variance_threshold);
+    read(sssr_obj, "temporal_stability", self.cvar_sssr_temporal_stability);
   }
 
   auto ddgi_obj = json["ddgi"];
   if (!ddgi_obj.error()) {
-    self.cvar_ddgi_enable.set(ddgi_obj["enabled"].get_bool());
-    self.cvar_ddgi_rays_per_probe.set(static_cast<i32>(ddgi_obj["rays_per_probe"].get_int64()));
-    self.cvar_ddgi_max_ray_distance.set(static_cast<f32>(ddgi_obj["max_ray_distance"].get_double()));
-    self.cvar_ddgi_max_ray_radiance.set(static_cast<f32>(ddgi_obj["max_ray_radiance"].get_double()));
-    self.cvar_ddgi_update_max_interval.set(static_cast<i32>(ddgi_obj["update_max_interval"].get_int64()));
-    self.cvar_ddgi_update_full_rate_distance.set(static_cast<f32>(ddgi_obj["update_full_rate_distance"].get_double()));
-    self.cvar_ddgi_probe_relocation.set(ddgi_obj["probe_relocation"].get_bool());
-    self.cvar_ddgi_min_frontface_distance.set(static_cast<f32>(ddgi_obj["min_frontface_distance"].get_double()));
-    self.cvar_ddgi_shadow_ray_offset.set(static_cast<f32>(ddgi_obj["shadow_ray_offset"].get_double()));
-    self.cvar_ddgi_normal_bias.set(static_cast<f32>(ddgi_obj["normal_bias"].get_double()));
-    self.cvar_ddgi_view_bias.set(static_cast<f32>(ddgi_obj["view_bias"].get_double()));
-    self.cvar_ddgi_hysteresis.set(static_cast<f32>(ddgi_obj["hysteresis"].get_double()));
-    self.cvar_ddgi_max_brightness_step.set(static_cast<f32>(ddgi_obj["max_brightness_step"].get_double()));
-    self.cvar_ddgi_firefly_ratio.set(static_cast<f32>(ddgi_obj["firefly_ratio"].get_double()));
-    self.cvar_ddgi_hysteresis_dark_bias.set(static_cast<f32>(ddgi_obj["hysteresis_dark_bias"].get_double()));
-    self.cvar_ddgi_intensity.set(static_cast<f32>(ddgi_obj["intensity"].get_double()));
-    self.cvar_ddgi_probe_debug_radius.set(static_cast<f32>(ddgi_obj["probe_debug_radius"].get_double()));
-    auto distance_culling_obj = ddgi_obj["distance_culling"];
-    if (!distance_culling_obj.error())
-      self.cvar_ddgi_distance_culling.set(distance_culling_obj.get_bool());
+    read(ddgi_obj, "enabled", self.cvar_ddgi_enable);
+    read(ddgi_obj, "rays_per_probe", self.cvar_ddgi_rays_per_probe);
+    read(ddgi_obj, "max_ray_distance", self.cvar_ddgi_max_ray_distance);
+    read(ddgi_obj, "max_ray_radiance", self.cvar_ddgi_max_ray_radiance);
+    read(ddgi_obj, "update_max_interval", self.cvar_ddgi_update_max_interval);
+    read(ddgi_obj, "update_full_rate_distance", self.cvar_ddgi_update_full_rate_distance);
+    read(ddgi_obj, "probe_relocation", self.cvar_ddgi_probe_relocation);
+    read(ddgi_obj, "min_frontface_distance", self.cvar_ddgi_min_frontface_distance);
+    read(ddgi_obj, "shadow_ray_offset", self.cvar_ddgi_shadow_ray_offset);
+    read(ddgi_obj, "normal_bias", self.cvar_ddgi_normal_bias);
+    read(ddgi_obj, "view_bias", self.cvar_ddgi_view_bias);
+    read(ddgi_obj, "hysteresis", self.cvar_ddgi_hysteresis);
+    read(ddgi_obj, "max_brightness_step", self.cvar_ddgi_max_brightness_step);
+    read(ddgi_obj, "firefly_ratio", self.cvar_ddgi_firefly_ratio);
+    read(ddgi_obj, "hysteresis_dark_bias", self.cvar_ddgi_hysteresis_dark_bias);
+    read(ddgi_obj, "intensity", self.cvar_ddgi_intensity);
+    read(ddgi_obj, "probe_debug_radius", self.cvar_ddgi_probe_debug_radius);
+    read(ddgi_obj, "distance_culling", self.cvar_ddgi_distance_culling);
   }
 
   auto bloom_obj = json["bloom"];
   if (!bloom_obj.error()) {
-    self.cvar_bloom_threshold.set(static_cast<f32>(bloom_obj["threshold"].get_double()));
-    self.cvar_bloom_soft_threshold.set(static_cast<f32>(bloom_obj["soft_threshold"].get_double()));
-    self.cvar_bloom_radius.set(static_cast<f32>(bloom_obj["radius"].get_double()));
-    auto intensity_obj = bloom_obj["intensity"];
-    if (!intensity_obj.error())
-      self.cvar_bloom_intensity.set(static_cast<f32>(intensity_obj.get_double()));
-    auto clamp_obj = bloom_obj["clamp"];
-    if (!clamp_obj.error())
-      self.cvar_bloom_clamp.set(static_cast<f32>(clamp_obj.get_double()));
+    read(bloom_obj, "threshold", self.cvar_bloom_threshold);
+    read(bloom_obj, "soft_threshold", self.cvar_bloom_soft_threshold);
+    read(bloom_obj, "radius", self.cvar_bloom_radius);
+    read(bloom_obj, "intensity", self.cvar_bloom_intensity);
+    read(bloom_obj, "clamp", self.cvar_bloom_clamp);
   }
 
   auto particles_obj = json["particles"];
   if (!particles_obj.error()) {
-    self.cvar_particles_enable.set(particles_obj["enabled"].get_bool());
-    self.cvar_particle_sort.set(particles_obj["sort"].get_bool());
+    read(particles_obj, "enabled", self.cvar_particles_enable);
+    read(particles_obj, "sort", self.cvar_particle_sort);
   }
 
   auto fxaa_obj = json["fxaa"];
   if (!fxaa_obj.error()) {
-    self.cvar_fxaa_enable.set(fxaa_obj["enabled"].get_bool());
+    read(fxaa_obj, "enabled", self.cvar_fxaa_enable);
   }
 
   auto upscaler_obj = json["upscaler"];
   if (!upscaler_obj.error()) {
-    self.cvar_upscaler_backend.set(static_cast<i32>(upscaler_obj["backend"].get_int64()));
-    self.cvar_upscaler_quality.set(static_cast<i32>(upscaler_obj["quality"].get_int64()));
-    self.cvar_upscaler_sharpness.set(static_cast<f32>(upscaler_obj["sharpness"].get_double()));
+    read(upscaler_obj, "backend", self.cvar_upscaler_backend);
+    read(upscaler_obj, "quality", self.cvar_upscaler_quality);
+    read(upscaler_obj, "sharpness", self.cvar_upscaler_sharpness);
   }
 
   auto cs_obj = json["contact_shadows"];
   if (!cs_obj.error()) {
-    self.cvar_contact_shadows_enabled.set(cs_obj["enabled"].get_bool());
+    read(cs_obj, "enabled", self.cvar_contact_shadows_enabled);
     const auto steps = static_cast<i32>(cs_obj["steps"].get_int64());
     const auto thickness = static_cast<f32>(cs_obj["thickness"].get_double());
     const auto length = static_cast<f32>(cs_obj["length"].get_double());

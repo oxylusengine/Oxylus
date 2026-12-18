@@ -79,3 +79,27 @@ TEST_F(FileTest, SeekMovesWhereTheNextReadStarts) {
   ASSERT_EQ(file.read(bytes.data(), bytes.size()), 3);
   EXPECT_EQ(std::string_view(bytes.data(), bytes.size()), "123");
 }
+
+TEST_F(FileTest, MappingTwiceLeavesNothingMappedAfterClose) {
+  const auto path = directory / "mapped.txt";
+  {
+    auto file = File(path, FileAccess::Write);
+    ASSERT_TRUE(static_cast<bool>(file));
+    file.write(std::string_view("before"));
+  }
+
+  {
+    auto file = File(path, FileAccess::Read);
+    ASSERT_TRUE(static_cast<bool>(file));
+    const auto* first = file.map();
+    ASSERT_NE(first, nullptr);
+    EXPECT_EQ(file.map(), first);
+  }
+
+  // windows refuses to truncate a file somebody still has mapped, so this is what a leaked view breaks
+  auto file = File(path, FileAccess::Write);
+  ASSERT_TRUE(static_cast<bool>(file));
+  EXPECT_EQ(file.write(std::string_view("now")), 3);
+  file.close();
+  EXPECT_EQ(File::to_string(path), "now");
+}

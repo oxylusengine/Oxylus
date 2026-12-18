@@ -8,6 +8,7 @@
 #include <gtest/gtest.h>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -285,4 +286,25 @@ TEST(LutImport, CubeWithMissingRowFails) {
 
   auto error = std::error_code{};
   std::filesystem::remove_all(root, error);
+}
+
+// not a lut, but it wants the same png writer: the usage nobody stated comes from the file name
+TEST(TextureUsageInference, PackedMapNamesCookLinear) {
+  for (const auto& [name, format] : {
+         std::pair{"wood_arm.png", vir::Format::BC7UnormBlock},
+         std::pair{"wood_ORM.png", vir::Format::BC7UnormBlock},
+         std::pair{"wood_charm.png", vir::Format::BC7SrgbBlock},
+         std::pair{"wood_diff.png", vir::Format::BC7SrgbBlock},
+       }) {
+    const auto root = fresh_root("ox_test_packed_map");
+    write_bytes(root / "Assets" / name, encode_png(256, 16, neutral_strip_rgba(16)));
+
+    const auto result = cook(root);
+    EXPECT_TRUE(result.errors.empty()) << name;
+    ASSERT_EQ(result.textures.size(), 1_sz) << name;
+    EXPECT_EQ(result.textures[0].vk_format, static_cast<u32>(format)) << name;
+
+    auto error = std::error_code{};
+    std::filesystem::remove_all(root, error);
+  }
 }

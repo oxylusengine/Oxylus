@@ -841,6 +841,8 @@ OX_BITMASK(CullFlag)
 // --- Terrain ---
 
 OX_CONST u32 TERRAIN_MAX_LAYERS = 4;
+// one task shader workgroup culls this many patches, one word of the visibility mask
+OX_CONST u32 TERRAIN_PATCHES_PER_TASK = 32;
 
 struct TerrainErosion {
   f32 scale = 0.15f;

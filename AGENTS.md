@@ -226,9 +226,9 @@ observer loads or unloads by hand.
   `readonly AssetId`, and scripts change them through native setters (`Decal.SetMaterial`,
   `Audio.SetSound`).
 - A new component field that names an asset is an `AssetHandle<T>`, bound with `bind_asset_handle<T>` in
-  `Scene/Components.cpp` if the type is new, along with its `AssetType`, which the inspector filters by.
-  That reflects it as a UUID string in scene files, as an asset field in the inspector and as
-  `readonly AssetId` in C#.
+  `Scene/Components.cpp` if the type is new, along with its `AssetType`, which is how the inspector and the
+  MCP tools know what a field accepts. That reflects it as a UUID string in scene files, as an asset field
+  in the inspector and as `readonly AssetId` in C#.
 
 **Scene loading defers handle fields.** While a scene is read, a handle field only records its UUID
 (`AssetRef::set_unresolved`) and queues itself in `Scene::pending_asset_refs`. `load_requested_assets`
@@ -574,6 +574,41 @@ preference:
 
 - Always check the guard (`if (!guard) ...`) before dereferencing; a failed lookup yields a null
   guard, not an exception.
+
+## MCP server
+
+The editor hosts an MCP server (Streamable HTTP on 127.0.0.1, default port 7780) that lets agents drive it. The
+code lives in `OxylusEditor/src/Mcp/`: `McpHttp.cpp` is the only file that includes httplib, `McpProtocol.cpp` is
+JSON-RPC and the MCP methods, and tools sit in `Mcp/Tools/*.cpp`. `OxylusMcpBridge/` builds `oxmcp`, a stdio proxy
+to that endpoint with `--launch` and `--selftest`, and it must never link the engine.
+
+- **One copy of every operation, on the type that owns it.** Panels and tools call the same code. Scene lookups
+  belong on `SceneManager`, opening and saving scenes on `Editor`, camera, gizmo, pick and capture on
+  `ViewportPanel`, raycasts on `Scene`, serialization on the asset type. `OxylusEditor/src/Actions/` holds only
+  multi-step edits that no single type owns, such as undoable entity and component edits, file moves that carry
+  sidecars, project creation and play/stop. Never add a function that only forwards to another one. Before
+  writing a helper, look for an existing one in the engine and extend it.
+- Action errors are shown to the person in the editor too, so they never name MCP tools. Tools add MCP hints.
+- **Tools run on the main thread** in `McpServer::pump`, at the top of `Editor::update`. The HTTP thread only parses
+  and queues, never touches the scene. Work that outlasts a frame returns `McpResult::pending` with a poll.
+- **Scene mutations go through `EditTransaction`** so they land in the undo history as one step.
+- **A tool's arguments are a plain struct with one `declare`** (`Mcp/McpArgs.hpp`), which the JSON schema, the
+  defaults in it and the parser all come from. Handlers get parsed values, so use a typed member and never look at
+  JSON by hand: `SceneArg`, `flecs::entity`, `flecs::id`, `UUID`, `ExistingPath` and `ProjectPath` are in
+  `Mcp/McpRefs.hpp`, enums need an `ArgEnum`. Unknown arguments, wrong types and values out of range are errors.
+- Agents read and write components in the friendlier form of `Mcp/McpComponentCodec.cpp`. It translates to what scene
+  files use, and `Scene::json_to_component` applies it.
+- **The agent cursor (`Mcp/AgentCursor.hpp`) shows where a tool acts.** An argument struct with an `aim` says where that
+  is, and `pump` holds a tool that isn't read-only back until the cursor got there, at most 0.9 s. Give every new tool
+  that edits something on screen an `aim`. A panel that draws items for entities or files calls `mark_item` after
+  each, which is how the cursor finds them. `editor.mcp_cursor` turns it and the waiting off.
+- Undo of component edits restores snapshots in scene JSON (`ComponentSnapshot` in `Utils/Command.hpp`), so asset
+  references are counted by the handles and no command holds component bytes.
+- `StringUtils::escape_str` emits JSON escapes (`\u00xx`), not C ones, so it is safe for `JsonWriter` and the
+  discovery file.
+- Guides for `editor_guide` are markdown in `OxylusEditor/Assets/Mcp/guide/`, the thin agent skill is
+  `OxylusEditor/Assets/Mcp/skills/oxylus-editor/SKILL.md`. The `Tools > MCP` menu copies client config and installs
+  both into a project, only for files that are absent. `OxylusEditor --project <file.oxproj>` opens a project at start.
 
 ## CI
 

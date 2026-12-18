@@ -621,8 +621,12 @@ public extension TerrainData {
 
     // XZ world position of a patch corner, given the patch's grid coordinate.
     public func patch_corner(u32x2 patch, u32x2 corner) -> f32x2 {
-        let grid = f32x2(patch + corner) / f32x2(this.patch_count);
-        return this.world_min + grid * this.world_size;
+        return this.grid_to_world(f32x2(patch + corner));
+    }
+
+    // XZ world position of a point on the patch grid, one unit per patch
+    public func grid_to_world(f32x2 grid) -> f32x2 {
+        return this.world_min + grid / f32x2(this.patch_count) * this.world_size;
     }
 
     public func world_to_uv(f32x2 world_xz) -> f32x2 {

@@ -3,6 +3,7 @@
 #include <utility>
 
 #include "Asset/AssetView.hpp"
+#include "Core/Types.hpp"
 #include "Core/UUID.hpp"
 
 namespace ox {

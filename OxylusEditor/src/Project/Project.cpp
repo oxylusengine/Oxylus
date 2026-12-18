@@ -290,6 +290,8 @@ auto Project::new_project(
     return false;
   }
 
+  // nothing carries over from the project that was open, its start scene least of all
+  self.project_config = {};
   self.project_config.name = project_name;
   self.project_config.asset_directory = project_asset_dir;
 

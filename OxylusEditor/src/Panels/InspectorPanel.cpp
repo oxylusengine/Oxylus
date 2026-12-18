@@ -13,6 +13,7 @@
 #include <string_view>
 #include <utility>
 
+#include "Actions/EntityActions.hpp"
 #include "AnimationEditorPanel.hpp"
 #include "Asset/AssetFile.hpp"
 #include "Asset/AssetHandle.hpp"
@@ -27,6 +28,7 @@
 #include "Editor.hpp"
 #include "Memory/Stack.hpp"
 #include "ParticleEditorPanel.hpp"
+#include "Scene/ComponentRegistry.hpp"
 #include "Scene/Components.hpp"
 #include "Scene/EntitySerializer.hpp"
 #ifdef OX_DOTNET
@@ -187,7 +189,7 @@ static auto add_component_filter_callback(ImGuiInputTextCallbackData* data) -> i
   return 0;
 }
 
-static auto draw_add_component_popup(ComponentDB& component_db, flecs::entity entity) -> void {
+static auto draw_add_component_popup(Scene& scene, flecs::entity entity) -> void {
   ZoneScoped;
 
   static ImGuiTextFilter filter = {};
@@ -223,6 +225,7 @@ static auto draw_add_component_popup(ComponentDB& component_db, flecs::entity en
     highlighted = 0;
   }
 
+  auto& component_db = scene.component_db;
   const auto components = component_db.get_components();
   auto entries = stack.alloc<AddComponentEntry>(components.size());
   usize entry_count = 0;
@@ -253,12 +256,10 @@ static auto draw_add_component_popup(ComponentDB& component_db, flecs::entity en
     return ImStricmp(a.display_name, b.display_name) < 0;
   });
 
-  const auto add_component = [&entity](const AddComponentEntry& entry) {
-    App::mod<Editor>().undo_redo_system->execute_command<ComponentAddCommand>(
-      entity,
-      entry.component,
-      fmt::format("Add {}", entry.display_name)
-    );
+  const auto add_entry = [&scene, entity](const AddComponentEntry& entry) {
+    edit_scene(App::mod<Editor>(), scene, fmt::format("add {}", entry.display_name), [&](EditTransaction& tx) {
+      return add_component(tx, entity, entry.component);
+    });
     ImGui::CloseCurrentPopup();
   };
 
@@ -277,7 +278,7 @@ static auto draw_add_component_popup(ComponentDB& component_db, flecs::entity en
         for (const auto& entry : sorted.subspan(begin, end - begin)) {
           ImGui::PushID(entry.type_name);
           if (ImGui::MenuItem(entry.display_name, nullptr, entry.is_present, !entry.is_present)) {
-            add_component(entry);
+            add_entry(entry);
           }
 
           ImGui::SetItemTooltip("%s", entry.type_name);
@@ -336,7 +337,7 @@ static auto draw_add_component_popup(ComponentDB& component_db, flecs::entity en
       } else {
         const auto is_highlighted = addable_index == highlighted;
         if (ImGui::Selectable(entry->display_name, is_highlighted) || (is_highlighted && is_submitted)) {
-          add_component(*entry);
+          add_entry(*entry);
         }
 
         if (is_highlighted && highlight_step != 0) {
@@ -688,7 +689,7 @@ struct EntityInspector : IEntitySerializer {
     UI::end_property_grid();
   }
 
-  auto on_entity(std::string_view name, flecs::entity* entity) -> void override {}
+  auto on_entity(std::string_view name, flecs::entity_t* entity) -> void override {}
 
   auto on_component(std::string_view name, flecs::id_t* component) -> void override {}
 
@@ -740,42 +741,30 @@ struct EntityInspector : IEntitySerializer {
   auto on_opaque_value(
     std::string_view name, flecs::entity_t field_type, void* field_ptr, flecs::entity_t opaque_type, const void* value
   ) -> void override {
-    if (const auto* ref_tag = flecs::entity(world, field_type).try_get<AssetRefTag>()) {
-      // every handle type is an AssetRef underneath
-      auto* ref = static_cast<AssetRef*>(field_ptr);
-      auto uuid = ref->uuid();
-
-      UI::end_properties();
-
-      // the helpers count only what they pick. The ref gives back its own reference, because a ref
-      // keeps its uuid without holding one when the load failed
-      auto is_changed = inspector_panel.draw_asset_field(name, uuid, ref_tag->type, ref, false);
-      is_changed |= inspector_panel.draw_animation_clip_selector(uuid, is_changed);
-      if (is_changed) {
-        *ref = AssetRef();
-        ref->take_over(uuid);
-        modified = true;
-      }
-
-      inspector_panel.draw_asset_contents(uuid);
-
-      UI::begin_properties();
+    const auto* asset_tag = flecs::entity(world, field_type).try_get<AssetRefTag>();
+    if (asset_tag == nullptr) {
       return;
     }
 
-    if (field_type != world.entity<UUID>()) {
-      return;
-    }
+    // every handle type is an AssetRef underneath
+    auto* ref = static_cast<AssetRef*>(field_ptr);
+    auto uuid = ref->uuid();
 
-    auto* uuid = static_cast<UUID*>(field_ptr);
-
-    // The asset field and whatever editor its asset brings with it are both too tall for a property
-    // row, so they go between two property tables rather than inside one.
+    // the asset field and whatever editor its asset brings with it are both too tall for a property row, so they go
+    // between two property tables rather than inside one
     UI::end_properties();
 
-    modified |= inspector_panel.draw_asset_field(name, *uuid, AssetType::None);
-    modified |= inspector_panel.draw_animation_clip_selector(*uuid);
-    inspector_panel.draw_asset_contents(*uuid);
+    // the helpers count only what they pick. The ref gives back its own reference, because a ref
+    // keeps its uuid without holding one when the load failed
+    auto is_changed = inspector_panel.draw_asset_field(name, uuid, asset_tag->type, ref, false);
+    is_changed |= inspector_panel.draw_animation_clip_selector(uuid, is_changed);
+    if (is_changed) {
+      *ref = AssetRef();
+      ref->take_over(uuid);
+      modified = true;
+    }
+
+    inspector_panel.draw_asset_contents(uuid);
 
     UI::begin_properties();
   }
@@ -1084,7 +1073,7 @@ auto InspectorPanel::draw_material_properties(
   return dirty;
 }
 
-void InspectorPanel::draw_component_context_menu(bool& remove_component, flecs::entity entity, flecs::id fid) {
+void InspectorPanel::draw_component_context_menu(bool& is_remove_requested, flecs::entity entity, flecs::id fid) {
   ZoneScoped;
 
   memory::ScopedStack stack;
@@ -1101,10 +1090,12 @@ void InspectorPanel::draw_component_context_menu(bool& remove_component, flecs::
   }
 
   if (ImGui::MenuItem(remove_component_txt.data())) {
-    remove_component = true;
+    is_remove_requested = true;
   }
   if (ImGui::MenuItem(reset_component_txt.data())) {
-    entity.remove(fid).add(fid);
+    edit_scene(App::mod<Editor>(), *scene_, "reset component", [&](EditTransaction& tx) {
+      return reset_component(tx, entity, fid);
+    });
   }
   if (ImGui::MenuItem(copy_component_txt.data())) {
     component_clipboard.source_entity = entity;
@@ -1112,14 +1103,10 @@ void InspectorPanel::draw_component_context_menu(bool& remove_component, flecs::
   }
   if (ImGui::MenuItem(paste_component_txt.data())) {
     if (component_clipboard.is_valid() && component_clipboard.source_entity != entity) {
-      auto& editor = App::mod<Editor>();
-      auto& undo_redo_system = editor.undo_redo_system;
-      undo_redo_system->execute_command<ComponentCopyCommand>(
-        component_clipboard.source_entity,
-        entity,
-        component_clipboard.component_id,
-        "Paste Component"
-      );
+      edit_scene(App::mod<Editor>(), *scene_, "paste component", [&](EditTransaction& tx) {
+        const auto component = flecs::id(entity.world(), component_clipboard.component_id);
+        return paste_component(tx, component_clipboard.source_entity, entity, component);
+      });
     }
   }
 }
@@ -1143,7 +1130,9 @@ void InspectorPanel::draw_components(this InspectorPanel& self, flecs::entity en
     ImGui::SetKeyboardFocusHere();
   UI::push_frame_style();
   if (ImGui::InputText("##Tag", &new_name, ImGuiInputTextFlags_EnterReturnsTrue)) {
-    entity.set_name(new_name.c_str());
+    edit_scene(editor, *self.scene_, "rename entity", [&](EditTransaction& tx) {
+      return rename_entity(tx, entity, new_name);
+    });
   }
   UI::pop_frame_style();
   ImGui::PopItemWidth();
@@ -1155,7 +1144,7 @@ void InspectorPanel::draw_components(this InspectorPanel& self, flecs::entity en
 
   ImGui::SetNextWindowSizeConstraints({UI::scale(260.0f), 0.0f}, {FLT_MAX, FLT_MAX});
   if (ImGui::BeginPopup("add_component")) {
-    draw_add_component_popup(self.scene_->component_db, entity);
+    draw_add_component_popup(*self.scene_, entity);
     ImGui::EndPopup();
   }
 
@@ -1174,13 +1163,13 @@ void InspectorPanel::draw_components(this InspectorPanel& self, flecs::entity en
 
     ImGui::SetCursorPosY(ImGui::GetCursorPosY() + line_height * 0.25f);
 
-    bool remove_component = false;
+    bool is_remove_requested = false;
 
     auto component_name = ty.name();
     auto name_cstr = stack.format_char("{} {}:{}", ICON_MDI_VIEW_GRID, component_name.c_str(), fid.raw_id());
     const bool open = ImGui::TreeNodeEx(name_cstr, TREE_FLAGS, "%s", name_cstr);
     if (ImGui::BeginPopupContextItem()) {
-      self.draw_component_context_menu(remove_component, entity, fid);
+      self.draw_component_context_menu(is_remove_requested, entity, fid);
       ImGui::EndPopup();
     }
 
@@ -1192,7 +1181,7 @@ void InspectorPanel::draw_components(this InspectorPanel& self, flecs::entity en
     }
 
     if (ImGui::BeginPopup("ComponentSettings")) {
-      self.draw_component_context_menu(remove_component, entity, fid);
+      self.draw_component_context_menu(is_remove_requested, entity, fid);
       ImGui::EndPopup();
     }
     ImGui::PopID();
@@ -1270,19 +1259,10 @@ void InspectorPanel::draw_components(this InspectorPanel& self, flecs::entity en
       ImGui::TreePop();
     }
 
-    if (remove_component) {
-      if (fid == entity.world().component<TransformComponent>().type_id()) {
-        OX_LOG_ERROR("Can't remove TransformComponent!");
-      } else if (fid.is_entity()) {
-        undo_redo_system->execute_command<ComponentRemoveCommand>(
-          self.scene_,
-          entity,
-          fid.entity(),
-          fmt::format("Remove {}", component_name.c_str())
-        );
-      } else {
-        entity.remove(fid);
-      }
+    if (is_remove_requested) {
+      edit_scene(editor, *self.scene_, "remove component", [&](EditTransaction& tx) {
+        return remove_component(tx, entity, fid);
+      });
     }
   });
 }

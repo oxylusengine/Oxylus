@@ -23,5 +23,12 @@ struct EditorContext {
     self.str = str;
     self.entity = entity;
   }
+
+  // for after an edit that may have taken the selected entity with it
+  auto drop_dead_entity(this EditorContext& self) -> void {
+    if (self.entity.has_value() && !self.entity->is_alive()) {
+      self.reset();
+    }
+  }
 };
 } // namespace ox

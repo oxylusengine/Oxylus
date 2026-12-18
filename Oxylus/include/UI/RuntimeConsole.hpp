@@ -5,6 +5,9 @@
 #include <functional>
 #include <optional>
 #include <shared_mutex>
+#include <string>
+#include <string_view>
+#include <vector>
 
 #include "Core/Types.hpp"
 #include "Utils/Log.hpp"
@@ -80,6 +83,10 @@ public:
 
   auto toggle(this RuntimeConsole& self) -> void;
   auto render(this RuntimeConsole& self, CVarSystem* scene_cvars = nullptr) -> void;
+
+  // runs one command and returns the lines it logged, errors and warnings prefixed
+  auto execute(this RuntimeConsole& self, std::string_view command, CVarSystem* scene_cvars = nullptr)
+    -> std::vector<std::string>;
 
 private:
   struct ConsoleText {

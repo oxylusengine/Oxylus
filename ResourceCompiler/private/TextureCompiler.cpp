@@ -100,6 +100,19 @@ static auto looks_like_normal_map(std::string_view name) -> bool {
   return stem.contains("normal") || stem.ends_with("_n") || stem.ends_with("_nrm") || stem.ends_with("_nor");
 }
 
+// several single-channel maps packed into one image, named after the channels: ambient occlusion, roughness, metallic
+static auto looks_like_packed_map(std::string_view name) -> bool {
+  memory::ScopedStack stack;
+
+  auto stem = std::string_view(stack.to_lower(name));
+  if (const auto dot = stem.find_last_of('.'); dot != std::string_view::npos) {
+    stem = stem.substr(0, dot);
+  }
+
+  constexpr auto SUFFIXES = std::array<std::string_view, 5>{"_arm", "_orm", "_rma", "_mra", "metallicroughness"};
+  return std::ranges::any_of(SUFFIXES, [stem](const std::string_view suffix) { return stem.ends_with(suffix); });
+}
+
 // a grayscale PNG says so in its header; anything else counts when every texel is gray and opaque
 static auto is_grayscale(std::span<const u8> bytes, const basisu::image& image) -> bool {
   if (auto info = pv_png::png_info{}; pv_png::get_png_info(bytes.data(), bytes.size(), info)) {
@@ -135,6 +148,10 @@ static auto infer_usage(std::span<const u8> bytes, const basisu::image& image, s
 
   if (is_grayscale(bytes, image)) {
     return TextureUsage::Mask;
+  }
+
+  if (looks_like_packed_map(name)) {
+    return TextureUsage::Linear;
   }
 
   return TextureUsage::Color;
