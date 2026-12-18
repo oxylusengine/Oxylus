@@ -63,6 +63,8 @@ struct Material {
   UUID transmission_texture = {};
   // factor multiplies the G channel, linear
   UUID thickness_texture = {};
+
+  auto operator==(const Material&) const -> bool = default;
 };
 
 } // namespace ox

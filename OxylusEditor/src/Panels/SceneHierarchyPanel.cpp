@@ -505,7 +505,10 @@ auto SceneHierarchyPanel::on_update(this SceneHierarchyPanel& self) -> void {
 
   const auto selected = self.selected_entity_.get();
   if (selected != flecs::entity::null()) {
-    if (auto* cam = selected.try_get<CameraComponent>(); cam && self.scene_) {
+    const auto* viewport = editor.main_viewport_panel.find_viewport(self.current_scene);
+    // seen through itself the frustum is a green frame around the view
+    const auto is_looked_through = viewport != nullptr && viewport->piloted_camera == selected;
+    if (auto* cam = selected.try_get<CameraComponent>(); cam && self.scene_ && !is_looked_through) {
       const auto proj = cam->get_projection_matrix() * cam->get_view_matrix();
       self.scene_->debug_renderer.draw_frustum(proj, glm::vec4(0, 1, 0, 1), cam->near_clip, cam->far_clip);
     }

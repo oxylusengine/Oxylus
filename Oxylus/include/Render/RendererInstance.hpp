@@ -420,6 +420,19 @@ struct FrameValues {
   vir::ValueID tlas = vir::ValueID::Invalid;
 };
 
+// terrain's side of the geometry pass, its patches go through the same early and late culls as the meshlets
+struct TerrainContext {
+  vir::ValueID terrain_buffer = vir::ValueID::Invalid;
+  // patch indices that survived the current cull, plus its indirect draw, only used without mesh shaders
+  vir::ValueID visible_patches_buffer = vir::ValueID::Invalid;
+  vir::ValueID draw_cmd_buffer = vir::ValueID::Invalid;
+  // one persistent bit per patch, so the early pass can draw last frame's visible set
+  vir::ValueID patch_visibility_mask_buffer = vir::ValueID::Invalid;
+
+  vir::ValueID heightmap_attachment = vir::ValueID::Invalid;
+  vir::ValueID patch_minmax_attachment = vir::ValueID::Invalid;
+};
+
 struct CullGeometryContext {
   // When true, uses `cull_meshlets_hiz` (VisBuffer path with occlusion culling)
   bool use_hiz = false;
@@ -448,6 +461,9 @@ struct CullGeometryContext {
   vir::ValueID transparent_meshlet_instances = vir::ValueID::Invalid;
   vir::ValueID blend_cull_meshlets_cmd_buffer = vir::ValueID::Invalid;
   vir::ValueID refractor_cull_meshlets_cmd_buffer = vir::ValueID::Invalid;
+
+  // set when terrain patches are culled along with the meshes
+  TerrainContext* terrain = nullptr;
 };
 
 struct CullGeometryPointSpotContext {
@@ -486,6 +502,9 @@ struct MainGeometryContext {
 
   vir::ValueID draw_geometry_cmd_buffer = vir::ValueID::Invalid;
   vir::ValueID visibility_buffer = vir::ValueID::Invalid;
+
+  // set when terrain patches are drawn along with the meshes
+  TerrainContext* terrain = nullptr;
 };
 
 struct LightGridContext {
@@ -528,23 +547,6 @@ struct VolumetricFogVariables {
   vir::ValueID fog_volumes = vir::ValueID::Invalid;
   vir::ValueID history = vir::ValueID::Invalid;
   vir::ValueID previous_history = vir::ValueID::Invalid;
-};
-
-struct TerrainContext {
-  GPU::CullFlag cull_flags = GPU::CullFlag::TestFrustum;
-
-  vir::ValueID terrain_buffer = vir::ValueID::Invalid;
-  // Compacted list of patch indices that survived culling, plus its indirect draw.
-  vir::ValueID visible_patches_buffer = vir::ValueID::Invalid;
-  vir::ValueID draw_cmd_buffer = vir::ValueID::Invalid;
-  // One persistent bit per patch, so the early pass can draw last frame's visible set.
-  vir::ValueID patch_visibility_mask_buffer = vir::ValueID::Invalid;
-
-  vir::ValueID heightmap_attachment = vir::ValueID::Invalid;
-  vir::ValueID patch_minmax_attachment = vir::ValueID::Invalid;
-  vir::ValueID hiz_attachment = vir::ValueID::Invalid;
-  vir::ValueID visbuffer_attachment = vir::ValueID::Invalid;
-  vir::ValueID depth_attachment = vir::ValueID::Invalid;
 };
 
 struct TerrainBrushContext {
@@ -929,8 +931,8 @@ struct LightGridVariables {
 
 struct TerrainVariables {
   vir::ValueID data = vir::ValueID::Invalid;
-  vir::ValueID cull_camera = vir::ValueID::Invalid;
   vir::ValueID patch_total = vir::ValueID::Invalid;
+  vir::ValueID task_groups = vir::ValueID::Invalid;
   vir::ValueID brush_params = vir::ValueID::Invalid;
   vir::ValueID brush_generate = vir::ValueID::Invalid;
   vir::ValueID brush_derive = vir::ValueID::Invalid;
@@ -1317,10 +1319,7 @@ public:
     this RendererInstance& self, vir::Module& module, FrameRecording& recording, TerrainBrushContext& context
   ) -> void;
   static auto cull_terrain(
-    vir::Module& module, RenderContext& render_context, FrameRecording& recording, TerrainContext& context
-  ) -> void;
-  auto draw_terrain_for_visbuffer(
-    this RendererInstance& self, vir::Module& module, FrameRecording& recording, TerrainContext& context
+    vir::Module& module, RenderContext& render_context, FrameRecording& recording, CullGeometryContext& context
   ) -> void;
   auto decode_terrain(
     this RendererInstance& self, vir::Module& module, FrameRecording& recording, TerrainDecodeContext& context
@@ -1328,9 +1327,6 @@ public:
   auto build_terrain_buffer(this RendererInstance& self, vir::Module& module, FrameRecording& recording)
     -> vir::ValueID;
   auto draw_for_visbuffer(
-    this RendererInstance& self, vir::Module& module, FrameRecording& recording, MainGeometryContext& context
-  ) -> void;
-  auto draw_for_visbuffer_ms(
     this RendererInstance& self, vir::Module& module, FrameRecording& recording, MainGeometryContext& context
   ) -> void;
   auto draw_transparent_visbuffer(

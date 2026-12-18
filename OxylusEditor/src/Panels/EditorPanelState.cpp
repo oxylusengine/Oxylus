@@ -17,7 +17,9 @@ EditorPanelState::EditorPanelState(const char* name_, const char* icon_, bool de
 
 auto EditorPanelState::set_name(this EditorPanelState& self, const std::string& name_) -> void {
   self.name = name_;
-  self.update_id();
+  // imgui finds a window by what follows the ###, keeping that lets a panel change its label without losing its dock
+  const auto window_key = self.id.substr(self.id.find("###"));
+  self.id = fmt::format(" {} {}\t\t{}", self.icon, self.name, window_key);
 }
 
 bool EditorPanelState::on_begin(this EditorPanelState& self, int32_t window_flags) {

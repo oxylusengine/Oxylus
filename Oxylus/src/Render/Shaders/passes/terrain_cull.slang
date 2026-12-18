@@ -2,9 +2,11 @@ import common;
 import gpu;
 import scene;
 import cull;
+import terrain_patch;
 
 #include <defines.slang>
 
+// the patch cull for devices without mesh shaders, `terrain_visbuffer_ms` culls in its task shader
 [[vk::constant_id(0)]] const u32 CULL_FLAGS = 0;
 
 [[vk::binding(0)]] ConstantBuffer<TerrainData> terrain;
@@ -21,50 +23,20 @@ func cs_main(u32x3 thread_id : SV_DispatchThreadID, uniform CullCamera camera) -
     let patch_index = thread_id.x;
     let patch_total = terrain.patch_count.x * terrain.patch_count.y;
 
-    var visible = false;
     var emit = false;
     if (patch_index < patch_total) {
-        let patch = u32x2(patch_index % terrain.patch_count.x, patch_index / terrain.patch_count.x);
-
-        let corner_min = terrain.patch_corner(patch, u32x2(0, 0));
-        let corner_max = terrain.patch_corner(patch, u32x2(1, 1));
-        let bounds = patch_minmax.Load(i32x3(i32(patch.x), i32(patch.y), 0));
-
-        let aabb_center = f32x3(
-            (corner_min.x + corner_max.x) * 0.5,
-            terrain.decode_height((bounds.x + bounds.y) * 0.5),
-            (corner_min.y + corner_max.y) * 0.5
-        );
-        let aabb_extent = f32x3(
-            corner_max.x - corner_min.x,
-            max(terrain.height_scale * (bounds.y - bounds.x), 1e-3),
-            corner_max.y - corner_min.y
-        );
-
         let mask_word = patch_index / 32u;
         let mask_bit = 1u << (patch_index % 32u);
         let was_visible = (patch_visibility_mask[mask_word] & mask_bit) != 0u;
 
-        visible = HAS_FLAG(CULL_FLAGS, CullFlag.LatePass) ? true : was_visible;
-
-        if (HAS_FLAG(CULL_FLAGS, CullFlag.TestFrustum)) {
-            visible = visible && test_frustum(camera.projection_view, aabb_center, aabb_extent);
-        }
-
-        if (HAS_FLAG(CULL_FLAGS, CullFlag.LatePass) && visible) {
-            if (let screen_aabb = project_aabb(camera.projection_view, camera.near_clip, aabb_center, aabb_extent)) {
-                visible = !test_occlusion(screen_aabb, hiz_image, hiz_sampler);
-            }
-        }
-
+        let bounds = terrain_patch_bounds(terrain, patch_minmax, terrain_patch_coord(terrain, patch_index));
+        let visible = is_terrain_patch_visible(bounds, camera, CULL_FLAGS, was_visible, hiz_image, hiz_sampler);
         emit = visible && (!HAS_FLAG(CULL_FLAGS, CullFlag.LatePass) || !was_visible);
 
-        if (HAS_FLAG(CULL_FLAGS, CullFlag.TestOcclusion | CullFlag.LatePass)) {
-            if (visible) {
-                __atomic_or(patch_visibility_mask[mask_word], mask_bit, MemoryOrder::Relaxed);
-            } else {
-                __atomic_and(patch_visibility_mask[mask_word], ~mask_bit, MemoryOrder::Relaxed);
-            }
+        if (visible) {
+            __atomic_or(patch_visibility_mask[mask_word], mask_bit, MemoryOrder::Relaxed);
+        } else {
+            __atomic_and(patch_visibility_mask[mask_word], ~mask_bit, MemoryOrder::Relaxed);
         }
     }
 

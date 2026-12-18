@@ -7,11 +7,11 @@
 #include "Core/UUID.hpp"
 
 namespace ox {
-enum class AssetType : u32;
 struct Asset;
+enum class AssetType : u32;
 
-// on the flecs type of every `AssetHandle<T>`, so reflection can treat them all as an `AssetRef` and knows which
-// assets a field takes
+// on the flecs type of every `AssetHandle<T>`, so reflection can treat them all as an `AssetRef` and tell which
+// type of asset a field takes while it is still empty
 struct AssetRefTag {
   AssetType type = {};
 };

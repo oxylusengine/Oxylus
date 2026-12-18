@@ -37,15 +37,16 @@ public:
   auto draw_asset_info(this InspectorPanel& self, ReadGuard<Asset> asset, const std::filesystem::path& source_path)
     -> void;
 
-  // One component field holding an asset of `field_type`: preview, name, picker, clear, and drop target.
+  // One component field holding an asset UUID: preview, name, picker, clear, and drop target.
   // Returns true when it pointed the field somewhere else.
   // `field_id` names the field for the picker when `uuid` is a copy, the field's own address otherwise
+  // `expected_type` is what the field holds, None takes any type but a model
   // A new pick takes one reference, and the old one is given back only when `is_previous_counted`
   auto draw_asset_field(
     this InspectorPanel& self,
     std::string_view label,
-    AssetType field_type,
     UUID& uuid,
+    AssetType expected_type,
     const void* field_id = nullptr,
     bool is_previous_counted = true
   ) -> bool;

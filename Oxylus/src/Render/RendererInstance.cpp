@@ -2304,41 +2304,27 @@ auto RendererInstance::record_frame(
       terrain_context.patch_minmax_attachment = terrain_brush_context.maps.patch_minmax;
     }
 
+    if (shape.has_terrain) {
+      cull_geometry_context.terrain = &terrain_context;
+      main_geometry_context.terrain = &terrain_context;
+    }
+
     const auto run_geometry_pass = [&](bool is_late) {
       if (is_late) {
         cull_geometry_context.cull_flags |= GPU::CullFlag::LatePass;
         cull_geometry_context.init_cull_meshes = false;
       }
 
-      if (shape.has_meshes) {
-        cull_geometry_context.hiz_attachment = main_geometry_context.hiz_attachment;
-        cull_geometry(module, render_context, recording, cull_geometry_context);
-        main_geometry_context.hiz_attachment = cull_geometry_context.hiz_attachment;
-        main_geometry_context.draw_geometry_cmd_buffer = cull_geometry_context.draw_geometry_cmd_buffer;
-        main_geometry_context.cull_flags = cull_geometry_context.cull_flags;
-        main_geometry_context.visibility_buffer = cull_geometry_context.visibility_buffer;
-        self.draw_for_visbuffer(module, recording, main_geometry_context);
-        cull_geometry_context.visibility_buffer = main_geometry_context.visibility_buffer;
-        if (shape.use_mesh_shaders) {
-          cull_geometry_context.cull_meshlets_cmd_buffer = main_geometry_context.draw_geometry_cmd_buffer;
-        }
-      }
-
-      if (shape.has_terrain) {
-        terrain_context.cull_flags = GPU::CullFlag::TestFrustum | GPU::CullFlag::TestOcclusion;
-        if (is_late) {
-          terrain_context.cull_flags |= GPU::CullFlag::LatePass;
-        }
-
-        terrain_context.hiz_attachment = main_geometry_context.hiz_attachment;
-        cull_terrain(module, render_context, recording, terrain_context);
-        main_geometry_context.hiz_attachment = terrain_context.hiz_attachment;
-
-        terrain_context.visbuffer_attachment = main_geometry_context.visbuffer_attachment;
-        terrain_context.depth_attachment = main_geometry_context.depth_attachment;
-        self.draw_terrain_for_visbuffer(module, recording, terrain_context);
-        main_geometry_context.visbuffer_attachment = terrain_context.visbuffer_attachment;
-        main_geometry_context.depth_attachment = terrain_context.depth_attachment;
+      cull_geometry_context.hiz_attachment = main_geometry_context.hiz_attachment;
+      cull_geometry(module, render_context, recording, cull_geometry_context);
+      main_geometry_context.hiz_attachment = cull_geometry_context.hiz_attachment;
+      main_geometry_context.draw_geometry_cmd_buffer = cull_geometry_context.draw_geometry_cmd_buffer;
+      main_geometry_context.cull_flags = cull_geometry_context.cull_flags;
+      main_geometry_context.visibility_buffer = cull_geometry_context.visibility_buffer;
+      self.draw_for_visbuffer(module, recording, main_geometry_context);
+      cull_geometry_context.visibility_buffer = main_geometry_context.visibility_buffer;
+      if (shape.use_mesh_shaders) {
+        cull_geometry_context.cull_meshlets_cmd_buffer = main_geometry_context.draw_geometry_cmd_buffer;
       }
     };
 
@@ -3820,7 +3806,8 @@ auto RendererInstance::update(this RendererInstance& self, RendererInstanceUpdat
     self.eye_adaptation.max_exposure = c.max_exposure;
     self.eye_adaptation.min_exposure = c.min_exposure;
     self.eye_adaptation.adaptation_speed = c.adaptation_speed;
-    self.eye_adaptation.ev100_bias = c.ev100_bias;
+    // it scales the luminance inside a log, so anything at or below zero would turn the frame into NaN
+    self.eye_adaptation.ev100_bias = ox::max(c.ev100_bias, 1e-3f);
   });
 
   self.queries->vignettes.each([&](flecs::entity e, const TransformComponent& tc, const VignetteComponent& c) {

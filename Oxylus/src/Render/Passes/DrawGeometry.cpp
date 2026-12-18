@@ -1,3 +1,6 @@
+#include <ankerl/svector.h>
+#include <ranges>
+#include <span>
 #include <vir/RenderGraph.hpp>
 #include <vir/Types.hpp>
 
@@ -15,63 +18,101 @@ static constexpr auto VISBUFFER_DEPTH = vir::DepthState{
   .compare_op = VK_COMPARE_OP_GREATER_OR_EQUAL,
 };
 
-auto RendererInstance::draw_for_visbuffer_ms(
+struct VisbufferBinding {
+  vir::ValueID* value = nullptr;
+  vir::Access access = vir::Access::Empty;
+};
+
+auto RendererInstance::draw_for_visbuffer(
   this RendererInstance& self, vir::Module& module, FrameRecording& recording, MainGeometryContext& context
 ) -> void {
   ZoneScoped;
   auto& prepared = recording.prepared;
   auto& values = recording.values;
+  auto& render_context = *self.renderer.render_context;
   memory::ScopedStack stack;
 
-  if (prepared.cull.camera == vir::ValueID::Invalid) {
-    prepared.cull.camera = module.declare_bytes_var("cull camera", sizeof(GPU::CullCamera));
-  }
-
-  auto& render_context = *self.renderer.render_context;
   const auto is_late = static_cast<bool>(context.cull_flags & GPU::CullFlag::LatePass);
   const auto is_refractor = static_cast<bool>(context.cull_flags & GPU::CullFlag::RefractorList);
   const auto is_blend = !is_refractor && static_cast<bool>(context.cull_flags & GPU::CullFlag::Transparent);
-  const auto name = stack.format(
-    "vis encode ms {}",
-    is_refractor ? "refractor" : (is_blend ? "blend" : (is_late ? "late" : "early"))
-  );
-  static constexpr auto scene_access = vir::Access::TaskRead | vir::Access::MeshRead;
+  const auto has_meshes = recording.shape.has_meshes;
+  const auto use_mesh_shaders = recording.shape.use_mesh_shaders;
+  auto* terrain = context.terrain;
 
-  std::tie(
-    std::ignore,
-    context.hiz_attachment,
-    values.meshes,
-    values.mesh_instances,
-    values.meshlet_instances,
-    values.transforms_world,
-    context.visibility_buffer,
-    values.meshlet_instance_visibility_mask,
-    values.materials,
-    context.visbuffer_attachment,
-    context.depth_attachment,
-    context.overdraw_attachment
-  ) = std::tuple_cat( //
-    module
-      .begin_rendering(
-        {{context.draw_geometry_cmd_buffer, vir::Access::IndirectRead},
-         {context.hiz_attachment, vir::Access::TaskSampled},
-         {values.meshes, scene_access},
-         {values.mesh_instances, scene_access},
-         {values.meshlet_instances, scene_access},
-         {values.transforms_world, scene_access},
-         {context.visibility_buffer, vir::Access::TaskRead},
-         {values.meshlet_instance_visibility_mask, vir::Access::TaskRW},
-         {values.materials, scene_access | vir::Access::FragmentRead},
-         {context.visbuffer_attachment, vir::Access::ColorRW},
-         {context.depth_attachment, vir::Access::DepthStencilRW},
-         {context.overdraw_attachment, vir::Access::FragmentRW}}
+  auto bindings = ankerl::svector<VisbufferBinding, 24>{
+    {&context.visbuffer_attachment, vir::Access::ColorRW},
+    {&context.depth_attachment, vir::Access::DepthStencilRW},
+  };
+  auto camera_access = vir::Access::Empty;
+  if (has_meshes) {
+    const auto scene_access = use_mesh_shaders ? vir::Access::TaskRead | vir::Access::MeshRead
+                                               : vir::Access::VertexRead;
+    bindings.push_back({&context.draw_geometry_cmd_buffer, vir::Access::IndirectRead});
+    bindings.push_back({&values.meshes, scene_access});
+    bindings.push_back({&values.mesh_instances, scene_access});
+    bindings.push_back({&values.meshlet_instances, scene_access});
+    bindings.push_back({&values.transforms_world, scene_access});
+    bindings.push_back({&context.overdraw_attachment, vir::Access::FragmentRW});
+    if (use_mesh_shaders) {
+      bindings.push_back({&values.materials, scene_access | vir::Access::FragmentRead});
+      bindings.push_back({&context.hiz_attachment, vir::Access::TaskSampled});
+      bindings.push_back({&context.visibility_buffer, vir::Access::TaskRead});
+      bindings.push_back({&values.meshlet_instance_visibility_mask, vir::Access::TaskRW});
+    } else {
+      bindings.push_back({&values.materials, vir::Access::FragmentRead});
+      bindings.push_back({&values.reordered_indices, vir::Access::IndexRead});
+      camera_access |= vir::Access::VertexUniformRead | vir::Access::FragmentUniformRead;
+    }
+  }
+
+  if (terrain != nullptr && use_mesh_shaders) {
+    static constexpr auto uniform_access = vir::Access::TaskUniformRead | vir::Access::MeshUniformRead;
+    bindings.push_back({&terrain->terrain_buffer, uniform_access});
+    bindings.push_back({&terrain->patch_minmax_attachment, vir::Access::TaskSampled});
+    bindings.push_back({&terrain->patch_visibility_mask_buffer, vir::Access::TaskRW});
+    bindings.push_back({&terrain->heightmap_attachment, vir::Access::TaskSampled | vir::Access::MeshSampled});
+    if (!has_meshes) {
+      bindings.push_back({&context.hiz_attachment, vir::Access::TaskSampled});
+    }
+    camera_access |= uniform_access;
+  } else if (terrain != nullptr) {
+    static constexpr auto uniform_access = vir::Access::VertexUniformRead |
+                                           vir::Access::TessellationControlUniformRead |
+                                           vir::Access::TessellationEvaluationUniformRead;
+    bindings.push_back({&terrain->draw_cmd_buffer, vir::Access::IndirectRead});
+    bindings.push_back({&terrain->terrain_buffer, uniform_access});
+    bindings.push_back({&terrain->visible_patches_buffer, vir::Access::VertexRead});
+    bindings.push_back(
+      {&terrain->heightmap_attachment, vir::Access::VertexSampled | vir::Access::TessellationEvaluationSampled}
+    );
+    camera_access |= uniform_access;
+  }
+
+  if (camera_access != vir::Access::Empty) {
+    bindings.push_back({&values.camera, camera_access});
+  }
+
+  auto accesses = ankerl::svector<vir::ResourceAccess, 24>{};
+  for (const auto& binding : bindings) {
+    accesses.push_back({*binding.value, binding.access});
+  }
+
+  auto& pass = //
+    module.begin_rendering(std::span<const vir::ResourceAccess>(accesses))
+      .with_name(
+        stack.format("vis encode {}", is_refractor ? "refractor" : (is_blend ? "blend" : (is_late ? "late" : "early")))
       )
-      .with_name(name)
-      .bind_graphics_pipeline(render_context.pipeline("visbuffer_encode_ms"))
-      .set_rasterization(VISBUFFER_RASTERIZATION)
       .set_depth(VISBUFFER_DEPTH)
       .set_viewport(0, vir::Rect2D::framebuffer())
-      .set_scissor(0, vir::Rect2D::framebuffer())
+      .set_scissor(0, vir::Rect2D::framebuffer());
+
+  if (use_mesh_shaders && prepared.cull.camera == vir::ValueID::Invalid) {
+    prepared.cull.camera = module.declare_bytes_var("cull camera", sizeof(GPU::CullCamera));
+  }
+
+  if (has_meshes && use_mesh_shaders) {
+    pass.bind_graphics_pipeline(render_context.pipeline("visbuffer_encode_ms"))
+      .set_rasterization(VISBUFFER_RASTERIZATION)
       .bind_image(0, 0, context.hiz_attachment)
       .bind_buffer(0, 1, values.meshes)
       .bind_buffer(0, 2, values.mesh_instances)
@@ -85,59 +126,10 @@ auto RendererInstance::draw_for_visbuffer_ms(
       .specialize_constant(0, std::to_underlying(context.cull_flags))
       .specialize_constant(1, context.draw_overdraw)
       .push_constants_from(prepared.cull.camera)
-      .draw_mesh_tasks_indirect(context.draw_geometry_cmd_buffer, 1)
-      .end_rendering()
-  );
-}
-
-auto RendererInstance::draw_for_visbuffer(
-  this RendererInstance& self, vir::Module& module, FrameRecording& recording, MainGeometryContext& context
-) -> void {
-  ZoneScoped;
-  auto& prepared = recording.prepared;
-  auto& values = recording.values;
-
-  if (recording.shape.use_mesh_shaders) {
-    self.draw_for_visbuffer_ms(module, recording, context);
-    return;
-  }
-
-  auto& render_context = *self.renderer.render_context;
-  const auto is_refractor = static_cast<bool>(context.cull_flags & GPU::CullFlag::RefractorList);
-  const auto is_blend = !is_refractor && static_cast<bool>(context.cull_flags & GPU::CullFlag::Transparent);
-  std::tie(
-    std::ignore,
-    values.reordered_indices,
-    values.camera,
-    values.meshes,
-    values.mesh_instances,
-    values.meshlet_instances,
-    values.transforms_world,
-    values.materials,
-    context.visbuffer_attachment,
-    context.depth_attachment,
-    context.overdraw_attachment
-  ) = std::tuple_cat( //
-    module
-      .begin_rendering(
-        {{context.draw_geometry_cmd_buffer, vir::Access::IndirectRead},
-         {values.reordered_indices, vir::Access::IndexRead},
-         {values.camera, vir::Access::VertexUniformRead | vir::Access::FragmentUniformRead},
-         {values.meshes, vir::Access::VertexRead},
-         {values.mesh_instances, vir::Access::VertexRead},
-         {values.meshlet_instances, vir::Access::VertexRead},
-         {values.transforms_world, vir::Access::VertexRead},
-         {values.materials, vir::Access::FragmentRead},
-         {context.visbuffer_attachment, vir::Access::ColorRW},
-         {context.depth_attachment, vir::Access::DepthStencilRW},
-         {context.overdraw_attachment, vir::Access::FragmentRW}}
-      )
-      .with_name(is_refractor ? "vis encode refractor" : (is_blend ? "vis encode blend" : "vis encode"))
-      .bind_graphics_pipeline(render_context.pipeline("visbuffer_encode"))
+      .draw_mesh_tasks_indirect(context.draw_geometry_cmd_buffer, 1);
+  } else if (has_meshes) {
+    pass.bind_graphics_pipeline(render_context.pipeline("visbuffer_encode"))
       .set_rasterization(VISBUFFER_RASTERIZATION)
-      .set_depth(VISBUFFER_DEPTH)
-      .set_viewport(0, vir::Rect2D::framebuffer())
-      .set_scissor(0, vir::Rect2D::framebuffer())
       .bind_buffer(0, 0, values.camera)
       .bind_buffer(0, 1, values.meshes)
       .bind_buffer(0, 2, values.mesh_instances)
@@ -147,9 +139,46 @@ auto RendererInstance::draw_for_visbuffer(
       .bind_image(0, 6, context.overdraw_attachment)
       .specialize_constant(0, context.draw_overdraw)
       .bind_index_buffer(values.reordered_indices, VK_INDEX_TYPE_UINT32)
-      .draw_indexed_indirect(context.draw_geometry_cmd_buffer, 1)
-      .end_rendering()
-  );
+      .draw_indexed_indirect(context.draw_geometry_cmd_buffer, 1);
+  }
+
+  // amd on windows drops every tessellated draw but the first in a frame with mesh shaders, so a frame that has mesh
+  // shaders never falls back to tessellation here
+  if (terrain != nullptr && use_mesh_shaders) {
+    if (prepared.terrain.task_groups == vir::ValueID::Invalid) {
+      prepared.terrain.task_groups = module.declare_u32_var("terrain task groups", 0);
+    }
+
+    pass.bind_graphics_pipeline(render_context.pipeline("terrain_visbuffer_ms"))
+      .set_rasterization({.cull_mode = VK_CULL_MODE_BACK_BIT})
+      .bind_buffer(0, 0, values.camera)
+      .bind_buffer(0, 1, terrain->terrain_buffer)
+      .bind_image(0, 2, terrain->patch_minmax_attachment)
+      .bind_image(0, 3, context.hiz_attachment)
+      .bind_buffer(0, 4, terrain->patch_visibility_mask_buffer)
+      .bind_image(0, 5, terrain->heightmap_attachment)
+      .bind_sampler(0, 6, render_context.cached_sampler_handle(LinearSamplerClamped))
+      .bind_sampler(0, 7, render_context.cached_sampler_handle(MinReductionSamplerClamped))
+      .specialize_constant(0, std::to_underlying(context.cull_flags))
+      .push_constants_from(prepared.cull.camera)
+      .draw_mesh_tasks(prepared.terrain.task_groups, 1, 1);
+  } else if (terrain != nullptr) {
+    pass.bind_graphics_pipeline(render_context.pipeline("terrain_visbuffer"))
+      .set_rasterization({.cull_mode = VK_CULL_MODE_BACK_BIT})
+      .set_primitive_topology(VK_PRIMITIVE_TOPOLOGY_PATCH_LIST)
+      .set_patch_control_points(4)
+      .bind_buffer(0, 0, values.camera)
+      .bind_buffer(0, 1, terrain->terrain_buffer)
+      .bind_buffer(0, 2, terrain->visible_patches_buffer)
+      .bind_image(0, 3, terrain->heightmap_attachment)
+      .bind_sampler(0, 4, render_context.cached_sampler_handle(LinearSamplerClamped))
+      .draw_indirect(terrain->draw_cmd_buffer, 1);
+  }
+
+  const auto results = pass.end_rendering_values();
+  for (const auto& [binding, result] : std::views::zip(bindings, results)) {
+    *binding.value = result;
+  }
 }
 
 auto RendererInstance::draw_transparent_visbuffer(

@@ -71,6 +71,8 @@ Adding a test = dropping a new `Test*.cpp` under `Oxylus/tests/`; no xmake edit 
   shaders into `.oxpack` archives.
 - **rcli** — CLI front end for ResourceCompiler, invoked at build time by the `ox.compile_shaders`
   rule. It sets `build.fence` so dependents never compile before it exists.
+- **ecsgen** (`Tools/ecsgen/`) — writes the component registration from the structs in a header, run at
+  build time by the `ox.components` rule. Oxylus depends on it, so it only uses header-only Core types.
 - **OxylusEditor** (`OxylusEditor/`) — ImGui editor executable; `App` + `DefaultModules` + `Editor`.
 
 ## Architecture
@@ -150,6 +152,25 @@ than an ECS wrapper — it also owns the GPU-side mirrors of scene state:
   (`CoreComponentsModule` in `Scene/Components.hpp`) so serialization and the inspector know what
   components exist.
 
+**Components register themselves.** Put `OX_COMPONENT()` in front of a struct in `Scene/Components.hpp` and
+ecsgen writes its `ComponentRegistry::bind` call into `Components.gen.inl` at build time, with no list to
+keep in sync. Every field is serialized, shown in the inspector and mirrored to C# unless it is marked
+`OX_TRANSIENT` (`Scene/ComponentReflection.hpp` has all the markers). An enum field's type is registered as
+`<Component><Enum>`, or under the name `OX_ENUM("...")` gives it. Value types such as `DensityProfileLayer`
+are still bound by hand in `Scene/Components.cpp`.
+
+ecsgen only separates member declarations and never interprets types or initializers. The generated code
+destructures every component, so a field it missed or invented is a compile error ("binds to N
+elements"). Keep it that way instead of teaching it more C++: one field per declaration, no base classes or
+constructors, no `#if` between fields. `xmake test ecsgen/*` runs its golden tests, and
+`TestComponentRegistry` compiles the golden output.
+
+A C++ game's components work the same way: list its header in the `ox.components` rule (`@oxylus/components`
+from the package), include the generated `<Header>.gen.inl` in one `.cpp`, and pass the function it defines to
+`Scene::add_component_module("Game", bind_game_components)` before the first scene. A C# game marks its structs
+`[Component]` instead and never runs ecsgen. The stock editor can't know a C++ game's components: it keeps
+them as written when it saves a scene.
+
 Systems and observers are all registered imperatively in `Scene::init` in `Oxylus/src/Scene/Scene.cpp`
 (a large function): observers keep the GPU mirrors and physics bodies in sync with component
 add/remove, and named systems (`physics_step`, `rigidbody_update`, `camera_update`,
@@ -205,9 +226,9 @@ observer loads or unloads by hand.
   `readonly AssetId`, and scripts change them through native setters (`Decal.SetMaterial`,
   `Audio.SetSound`).
 - A new component field that names an asset is an `AssetHandle<T>`, bound with `bind_asset_handle<T>` in
-  `Scene/Components.cpp` if the type is new. That reflects it as a UUID string in scene files, as an
-  asset field in the inspector and as `readonly AssetId` in C#. The binding also takes the `AssetType`, which is
-  how the inspector and the MCP tools know what a field accepts.
+  `Scene/Components.cpp` if the type is new, along with its `AssetType`, which is how the inspector and the
+  MCP tools know what a field accepts. That reflects it as a UUID string in scene files, as an asset field
+  in the inspector and as `readonly AssetId` in C#.
 
 **Scene loading defers handle fields.** While a scene is read, a handle field only records its UUID
 (`AssetRef::set_unresolved`) and queues itself in `Scene::pending_asset_refs`. `load_requested_assets`

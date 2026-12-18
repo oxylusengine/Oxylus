@@ -756,7 +756,7 @@ struct EntityInspector : IEntitySerializer {
 
     // the helpers count only what they pick. The ref gives back its own reference, because a ref
     // keeps its uuid without holding one when the load failed
-    auto is_changed = inspector_panel.draw_asset_field(name, asset_tag->type, uuid, ref, false);
+    auto is_changed = inspector_panel.draw_asset_field(name, uuid, asset_tag->type, ref, false);
     is_changed |= inspector_panel.draw_animation_clip_selector(uuid, is_changed);
     if (is_changed) {
       *ref = AssetRef();
@@ -1270,8 +1270,8 @@ void InspectorPanel::draw_components(this InspectorPanel& self, flecs::entity en
 auto InspectorPanel::draw_asset_field(
   this InspectorPanel& self,
   const std::string_view label,
-  const AssetType field_type,
   UUID& uuid,
+  const AssetType expected_type,
   const void* field_id,
   const bool is_previous_counted
 ) -> bool {
@@ -1287,7 +1287,7 @@ auto InspectorPanel::draw_asset_field(
     type = asset->type;
     registry_path = asset->path;
   }
-  const auto picker_type = type != AssetType::None ? type : field_type;
+  const auto picker_type = expected_type != AssetType::None ? expected_type : type;
   // The same resolution the browser rows get, so a field and the picker it opens call an asset by
   // the same name instead of the field showing the cache pack.
   const auto path = asset_display_path(uuid, registry_path);
@@ -1299,6 +1299,31 @@ auto InspectorPanel::draw_asset_field(
   const auto browse_tooltip = pickable ? "Click to browse, or drop an asset file here"
                                        : "Models are added to the scene from the content browser, not assigned here";
 
+  // a drop brings in any file, and an untyped field's picker lists every asset
+  const auto accepts = [&asset_man, label, expected_type](const UUID& candidate) {
+    auto candidate_type = AssetType::None;
+    if (auto asset = asset_man.get_asset(candidate)) {
+      candidate_type = asset->type;
+    }
+
+    if (candidate_type == AssetType::Model) {
+      OX_LOG_WARN("{} can't hold a model, add models to the scene from the content browser", label);
+      return false;
+    }
+
+    if (expected_type != AssetType::None && candidate_type != expected_type) {
+      OX_LOG_WARN(
+        "{} takes a {} asset, not a {}",
+        label,
+        AssetManager::to_asset_type_sv(expected_type),
+        AssetManager::to_asset_type_sv(candidate_type)
+      );
+      return false;
+    }
+
+    return true;
+  };
+
   auto changed = false;
   // whatever this call picks is counted, so a second change in the same call gives that one back
   auto is_counted = is_previous_counted;
@@ -1309,7 +1334,7 @@ auto InspectorPanel::draw_asset_field(
 
   // Any file dropped here is imported first, so dragging straight from the content browser works
   // even for a file the registry has never seen.
-  const auto accept_drop = [&asset_man, &uuid, &changed, &is_counted, pickable] {
+  const auto accept_drop = [&asset_man, &uuid, &changed, &is_counted, &accepts, pickable] {
     if (!pickable || !ImGui::BeginDragDropTarget()) {
       return;
     }
@@ -1317,7 +1342,8 @@ auto InspectorPanel::draw_asset_field(
     if (const ImGuiPayload* imgui_payload = ImGui::AcceptDragDropPayload(PayloadData::DRAG_DROP_SOURCE)) {
       const auto* payload = PayloadData::from_payload(imgui_payload);
       if (
-        const auto imported = import_asset(asset_man, payload->get_path()); imported && asset_man.load_asset(imported)
+        const auto imported = import_asset(asset_man, payload->get_path());
+        imported && accepts(imported) && asset_man.load_asset(imported)
       ) {
         // Must not hold a registry read guard while unloading: unload_asset() takes the registry
         // write lock. unload_asset() no-ops on missing/unloaded assets.
@@ -1386,7 +1412,7 @@ auto InspectorPanel::draw_asset_field(
     const auto picked = self.asset_browser
                           .render_picker(stack.format_char("Pick {}###AssetPicker", label), &open, picker_type, uuid);
 
-    if (picked && picked->uuid != uuid && asset_man.load_asset(picked->uuid)) {
+    if (picked && picked->uuid != uuid && accepts(picked->uuid) && asset_man.load_asset(picked->uuid)) {
       if (uuid && is_counted) {
         asset_man.unload_asset(uuid);
       }

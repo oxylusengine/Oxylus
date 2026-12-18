@@ -8,6 +8,8 @@ target("Oxylus")
     add_files("./src/**.cpp")
     add_forceincludes("tracy/Tracy.hpp")
 
+    add_rules("ox.components", { headers = { { "include/Scene/Components.hpp", "bind_core_components" } } })
+
     add_options("profile")
     add_options("llvmpipe")
     add_rules("ox.platform_defines")

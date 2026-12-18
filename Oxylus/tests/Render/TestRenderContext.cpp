@@ -1075,6 +1075,10 @@ TEST(RenderContext, EarlyAndLateTerrainShareLiveCullInputs) {
   const auto pack = context_engine_pack();
   ASSERT_TRUE(pack);
   auto device = ContextDevice{};
+  // there is no bindless set here, so the cull's sampler is cached up front without one
+  const auto sampler = device.context.allocate_sampler(MinReductionSamplerClamped, false);
+  ASSERT_TRUE(sampler);
+  device.context.resources->cached_samplers.emplace_back(MinReductionSamplerClamped, *sampler);
   for (const auto& entry : pack->entries) {
     const auto* shader = std::get_if<ShaderPipelineData>(&entry.data);
     if (shader && shader->module_name == "terrain_cull") {
@@ -1085,26 +1089,27 @@ TEST(RenderContext, EarlyAndLateTerrainShareLiveCullInputs) {
   auto prepared = PreparedFrame{};
   auto shape = FrameShape{.has_terrain = true};
   auto recording = FrameRecording{.shape = shape, .prepared = prepared};
-  auto context = TerrainContext{};
-  context.terrain_buffer = module.declare_buffer_var("terrain", vir::Access::ComputeUniformRead);
-  context.patch_minmax_attachment = module.declare_image_var(
+  auto terrain = TerrainContext{};
+  auto context = CullGeometryContext{.use_hiz = true, .terrain = &terrain};
+  terrain.terrain_buffer = module.declare_buffer_var("terrain", vir::Access::ComputeUniformRead);
+  terrain.patch_minmax_attachment = module.declare_image_var(
     "patch minmax",
     vir::Format::RG16Unorm,
     vir::Access::ComputeSampled
   );
   context.hiz_attachment = module.declare_image_var("hiz", vir::Format::R32Sfloat, vir::Access::ComputeSampled);
-  context.visible_patches_buffer = module.declare_buffer_var("visible patches", vir::Access::ComputeRW);
-  context.patch_visibility_mask_buffer = module.declare_buffer_var("visibility mask", vir::Access::ComputeRW);
-  RendererInstance::cull_terrain(module, device.context, recording, context);
-  const auto camera = prepared.terrain.cull_camera;
+  terrain.visible_patches_buffer = module.declare_buffer_var("visible patches", vir::Access::ComputeRW);
+  terrain.patch_visibility_mask_buffer = module.declare_buffer_var("visibility mask", vir::Access::ComputeRW);
+  RendererInstance::cull_geometry(module, device.context, recording, context);
+  const auto camera = prepared.cull.camera;
   const auto patch_count = prepared.terrain.patch_total;
-  module.export_to(context.draw_cmd_buffer, vir::Access::IndirectRead);
-  context.cull_flags = GPU::CullFlag::LatePass;
-  RendererInstance::cull_terrain(module, device.context, recording, context);
-  module.export_to(context.draw_cmd_buffer, vir::Access::IndirectRead);
+  module.export_to(terrain.draw_cmd_buffer, vir::Access::IndirectRead);
+  context.cull_flags |= GPU::CullFlag::LatePass;
+  RendererInstance::cull_geometry(module, device.context, recording, context);
+  module.export_to(terrain.draw_cmd_buffer, vir::Access::IndirectRead);
   auto program = device.context.compile(std::move(module));
   ASSERT_TRUE(program);
-  EXPECT_EQ(prepared.terrain.cull_camera, camera);
+  EXPECT_EQ(prepared.cull.camera, camera);
   EXPECT_EQ(prepared.terrain.patch_total, patch_count);
   EXPECT_TRUE(program->has_variable(camera));
   EXPECT_TRUE(program->has_variable(patch_count));

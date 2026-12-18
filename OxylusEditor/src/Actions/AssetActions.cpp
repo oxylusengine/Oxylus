@@ -37,13 +37,12 @@ auto import_file(Editor&, const std::filesystem::path& path) -> std::expected<UU
   return uuid;
 }
 
-auto save_asset(Editor& editor, const UUID& uuid) -> std::expected<std::filesystem::path, std::string> {
+auto asset_save_path(const UUID& uuid) -> std::expected<std::filesystem::path, std::string> {
   ZoneScoped;
 
   auto& asset_man = App::mod<AssetManager>();
   auto type = AssetType::None;
   auto path = std::filesystem::path{};
-  auto is_loaded = false;
   auto has_source = false;
   {
     const auto asset = asset_man.get_asset(uuid);
@@ -53,7 +52,6 @@ auto save_asset(Editor& editor, const UUID& uuid) -> std::expected<std::filesyst
 
     type = asset->type;
     path = App::get_vfs().to_physical(asset->path);
-    is_loaded = asset->is_loaded();
     has_source = !asset->source_path.empty();
   }
 
@@ -67,15 +65,28 @@ auto save_asset(Editor& editor, const UUID& uuid) -> std::expected<std::filesyst
     return std::unexpected("the asset has no file of its own, it is embedded in another asset");
   }
 
-  if (!is_loaded) {
+  return path;
+}
+
+auto save_asset(Editor& editor, const UUID& uuid) -> std::expected<std::filesystem::path, std::string> {
+  ZoneScoped;
+
+  auto path = asset_save_path(uuid);
+  if (!path) {
+    return path;
+  }
+
+  auto& asset_man = App::mod<AssetManager>();
+  if (!asset_man.is_loaded(uuid)) {
     return std::unexpected("the asset is not loaded, so there is nothing to save");
   }
 
-  if (!export_asset(asset_man, uuid, path)) {
-    return std::unexpected(fmt::format("saving {} failed, see the log", path.string()));
+  if (!export_asset(asset_man, uuid, *path)) {
+    return std::unexpected(fmt::format("saving {} failed, see the log", path->string()));
   }
 
-  if (type == AssetType::Material) {
+  // only materials have a thumbnail to redo, for anything else this finds nothing
+  if (asset_man.get_material(uuid)) {
     editor.thumbnail_manager.invalidate_material(uuid);
   }
 

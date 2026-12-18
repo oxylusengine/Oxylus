@@ -55,6 +55,7 @@ struct ankerl::unordered_dense::hash<flecs::entity> {
 
 namespace ox {
 struct JsonWriter;
+struct ComponentRegistry;
 class RmlView;
 
 constexpr static f32 MAX_RAY_DISTANCE = 100'000.0f;
@@ -419,6 +420,11 @@ public:
 
   // scenes created after this get the host's runtime, the ones already alive keep what they have
   static auto set_script_host(SceneScriptHost* host) -> void;
+
+  // a C++ game's own components, `bind` is the function ecsgen writes for its OX_COMPONENT structs. Every scene created
+  // after this has them, the ones loaded as assets and copied too, and saves them as "::<name>::<Component>". Call it
+  // once per name at startup, before the first scene
+  static auto add_component_module(std::string name, void (*bind)(ComponentRegistry& registry)) -> void;
 
   // Physics
   auto get_physics_system(this const Scene& self) -> JPH::PhysicsSystem*;

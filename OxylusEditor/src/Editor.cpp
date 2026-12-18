@@ -570,7 +570,7 @@ auto Editor::sync_terrain_edits_asset(Scene& scene, const std::filesystem::path&
   return asset ? App::get_vfs().to_physical(asset->path) : std::filesystem::path{};
 }
 
-auto Editor::save_scene_to(this Editor&, EditorScene& editor_scene, option<std::filesystem::path> path)
+auto Editor::save_scene_to(this Editor& self, EditorScene& editor_scene, option<std::filesystem::path> path)
   -> std::expected<std::shared_ptr<AsyncResult<std::filesystem::path>>, std::string> {
   ZoneScoped;
 
@@ -593,7 +593,16 @@ auto Editor::save_scene_to(this Editor&, EditorScene& editor_scene, option<std::
   }
 
   auto status = std::make_shared<AsyncResult<std::filesystem::path>>();
-  App::defer_to_next_frame([scene = &editor_scene, scene_path = std::move(target), save_status = status] {
+  App::defer_to_next_frame([&self, scene = &editor_scene, scene_path = std::move(target), save_status = status] {
+    // a scene is called what its file is called
+    auto scene_name = scene_path.stem().string();
+    if (scene->get_scene()->scene_name != scene_name) {
+      scene->get_scene()->scene_name = std::move(scene_name);
+      if (auto* viewport = self.main_viewport_panel.find_viewport(scene)) {
+        viewport->set_name(fmt::format("Viewport:{}", scene->get_scene()->scene_name));
+      }
+    }
+
     // The readback records GPU work, so it has to finish here on the main thread; the job below
     // only writes files.
     auto edits_path = sync_terrain_edits_asset(*scene->get_scene(), scene_path);

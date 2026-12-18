@@ -591,12 +591,11 @@ static auto update_material_fields(Editor& editor, const UUID& uuid, const simdj
   auto writer = JsonWriter::compact();
   write_material(writer, args.value);
 
-  return fmt::format(
-    "updated {}: {}\nnot saved to disk yet, asset_save writes it\n{}",
-    uuid.str(),
-    keys,
-    writer.stream.view()
-  );
+  const auto* save_hint = asset_save_path(uuid) ? "not saved to disk yet, asset_save writes it"
+                                                : "lasts until the editor closes: the material is embedded in a model, "
+                                                  "change the model file and asset_import it to keep this";
+
+  return fmt::format("updated {}: {}\n{}\n{}", uuid.str(), keys, save_hint, writer.stream.view());
 }
 
 static auto replace_document(Editor& editor, const UUID& uuid, const AssetType type, const simdjson::dom::element value)

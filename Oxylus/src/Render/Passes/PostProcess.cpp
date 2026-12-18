@@ -40,13 +40,17 @@ auto RendererInstance::bind_eye_adaptation_variables(
   );
 
   const auto pixel_count = static_cast<f32>(display_extent.width * display_extent.height);
+  // a cut has nothing to adapt from, easing over from the last shot would open the new one too dark or too bright
+  const auto adaptation = self.is_camera_cut
+                            ? 1.0f
+                            : 1.0f - glm::exp(-settings.adaptation_speed * self.frame_params.delta_time);
   program.set_bytes(
     variables.histogram_average_push,
     HistogramAveragePush(
       pixel_count,
       settings.min_exposure,
       settings.max_exposure - settings.min_exposure,
-      1.0f - glm::exp(-settings.adaptation_speed * self.frame_params.delta_time),
+      adaptation,
       settings.ev100_bias
     )
   );

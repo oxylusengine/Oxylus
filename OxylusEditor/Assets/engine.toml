@@ -663,6 +663,12 @@ path = "passes/terrain_visbuffer.slang"
 entry_points = ["vs_main", "hs_main", "ds_main", "fs_main"]
 
 [[shader_sessions.programs]]
+name = "terrain_visbuffer_ms"
+path = "passes/terrain_visbuffer_ms.slang"
+entry_points = ["ts_main", "ms_main", "fs_main"]
+requires = ["mesh_shaders"]
+
+[[shader_sessions.programs]]
 name = "terrain_decode"
 path = "passes/terrain_decode.slang"
 entry_points = ["vs_main", "fs_main"]
