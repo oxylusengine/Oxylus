@@ -1,6 +1,5 @@
 #include "Render/Renderer.hpp"
 
-#include <algorithm>
 #include <cstring>
 #include <gir/vulkan.hpp>
 #include <glm/gtc/packing.hpp>
@@ -12,6 +11,7 @@
 #include "Core/VFS.hpp"
 #include "Render/RenderContext.hpp"
 #include "Render/RendererInstance.hpp"
+#include "Render/Utils/ArrayUpload.hpp"
 #include "Render/Utils/Samplers.hpp"
 
 namespace ox {
@@ -169,79 +169,6 @@ static auto to_gpu_material(AssetManager& asset_man, RenderContext& render_conte
   };
 }
 
-// queues the dirty materials, or all of them once the buffer had to grow
-static auto upload_materials(
-  RenderContext& render_context,
-  gir::Buffer& buffer,
-  std::span<const GPU::Material> materials,
-  std::span<const usize> dirty_indices
-) -> bool {
-  ZoneScoped;
-
-  const auto allocator = render_context.allocator();
-  const auto is_growing = buffer.size < materials.size_bytes();
-  if (is_growing) {
-    const auto grown = allocator.allocate_buffer({
-      .size = std::max(materials.size_bytes(), buffer.size * 2),
-      .usage = gir::BufferUsage::Storage | gir::BufferUsage::TransferDst,
-      .location = gir::MemoryLocation::GpuOnly,
-      .name = "materials",
-    });
-    if (!grown) {
-      OX_LOG_ERROR("Failed to allocate the materials buffer ({}).", gir::to_string(grown.error()));
-      return false;
-    }
-
-    render_context.free(buffer);
-    buffer = *grown;
-  }
-
-  constexpr auto element_size = sizeof(GPU::Material);
-  const auto staged_count = is_growing ? materials.size() : dirty_indices.size();
-  const auto staging = allocator.allocate_buffer({
-    .size = staged_count * element_size,
-    .usage = gir::BufferUsage::TransferSrc,
-    .location = gir::MemoryLocation::CpuToGpu,
-    .name = "material staging",
-  });
-  if (!staging) {
-    OX_LOG_ERROR("Failed to allocate material staging ({}).", gir::to_string(staging.error()));
-    return false;
-  }
-
-  auto upload = PendingUpload{
-    .target = buffer,
-    .last_access = is_growing ? gir::Access::None : gir::Access::MemoryRead,
-    .rests_at = gir::Access::MemoryRead,
-    .staging = *staging,
-  };
-  auto* staged = static_cast<GPU::Material*>(staging->mapped);
-  if (is_growing) {
-    std::ranges::copy(materials, staged);
-    upload.buffer_regions.push_back({.src_offset = 0, .dst_offset = 0, .size = materials.size_bytes()});
-  } else {
-    for (usize i = 0; i < staged_count; i++) {
-      const auto index = dirty_indices[i];
-      staged[i] = materials[index];
-
-      // sorted, so neighbors join the copy before them
-      if (i > 0 && dirty_indices[i - 1] + 1 == index) {
-        upload.buffer_regions.back().size += element_size;
-        continue;
-      }
-
-      upload.buffer_regions.push_back({
-        .src_offset = i * element_size,
-        .dst_offset = index * element_size,
-        .size = element_size,
-      });
-    }
-  }
-
-  render_context.queue_upload(std::move(upload));
-  return true;
-}
-
 auto Renderer::new_instance(Scene& scene) -> std::unique_ptr<RendererInstance> {
   ZoneScoped;
 
@@ -304,7 +231,7 @@ auto Renderer::sync_materials(this Renderer& self) -> void {
     }
 
     self.gpu_materials[index] = to_gpu_material(asset_man, *self.render_context, *material.value);
-    self.pending_material_indices.emplace_back(index);
+    self.pending_material_indices.emplace_back(static_cast<u32>(index));
   }
 
   if (revision != self.counted_materials_revision) {
@@ -326,13 +253,16 @@ auto Renderer::sync_materials(this Renderer& self) -> void {
     return;
   }
 
-  std::ranges::sort(self.pending_material_indices);
-  const auto unique_end = std::ranges::unique(self.pending_material_indices);
-  self.pending_material_indices.erase(unique_end.begin(), unique_end.end());
-
   // what couldn't be allocated is tried again next frame
   if (
-    upload_materials(*self.render_context, self.materials_buffer, self.gpu_materials, self.pending_material_indices)
+    upload_array<GPU::Material>(
+      *self.render_context,
+      self.materials_buffer,
+      self.gpu_materials,
+      self.pending_material_indices,
+      false,
+      "materials"
+    )
   ) {
     self.pending_material_indices.clear();
   }

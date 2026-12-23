@@ -244,7 +244,8 @@ auto RmlRenderer::render(this RmlRenderer& self, gir::Module& module, gir::Value
     .bind_image(0, 1, output_image)
     .bind_sampler(0, 2, render_context.sampler_handle(LinearSamplerClamped))
     .push_constants(CompositePush{.is_target_srgb = is_srgb_format(target_info.format) ? 1_u32 : 0_u32})
-    .draw(3, 1);
+    .draw(3, 1)
+    .end_rendering();
 
   render_context.leave_at(output_image, gir::Access::FragmentSampled);
 }
@@ -417,17 +418,17 @@ auto RmlRenderer::draw_plan(this RmlRenderer& self, gir::Module& module, gir::Va
           accesses.push_back({saved[static_cast<usize>(slot)], gir::Access::FragmentSampled});
         }
 
-        auto rendering = module.begin_rendering(accesses);
-        rendering.with_name("rmlui")
-          .bind_graphics_pipeline(context.pipeline("rmlui"))
-          .set_color_blend(0, gir::BlendPreset::PremultipliedAlphaBlend)
-          .set_viewport(0, gir::Rect2DSpec::framebuffer())
-          .set_scissor(0, gir::Rect2DSpec::framebuffer());
+        auto rendering = module.begin_rendering(accesses)
+                           .with_name("rmlui")
+                           .bind_graphics_pipeline(context.pipeline("rmlui"))
+                           .set_color_blend(0, gir::BlendPreset::PremultipliedAlphaBlend)
+                           .set_viewport(0, gir::Rect2DSpec::framebuffer())
+                           .set_scissor(0, gir::Rect2DSpec::framebuffer());
         if (pass.stencil != 0) {
           rendering.set_stencil(stencil_test_state(pass.stencil));
         }
 
-        rendering.record(draw_commands(pass));
+        rendering.record(draw_commands(pass)).end_rendering();
       } break;
       case RmlPassKind::ClipClear: {
         module.clear(stencil, gir::ClearValue::depth_stencil(0.0f, pass.stencil));
@@ -439,7 +440,8 @@ auto RmlRenderer::draw_plan(this RmlRenderer& self, gir::Module& module, gir::Va
           .set_stencil(stencil_write_state(pass.clip_write, pass.stencil))
           .set_viewport(0, gir::Rect2DSpec::framebuffer())
           .set_scissor(0, gir::Rect2DSpec::framebuffer())
-          .record(draw_commands(pass));
+          .record(draw_commands(pass))
+          .end_rendering();
       } break;
       case RmlPassKind::PushLayer: {
         layers[layer] = module.transient_image({
@@ -479,7 +481,8 @@ auto RmlRenderer::draw_plan(this RmlRenderer& self, gir::Module& module, gir::Va
                 .bind_image(0, 0, current)
                 .bind_sampler(0, 1, linear_sampler)
                 .push_constants(RmlPassthroughPush{.factor = filter.value})
-                .draw(3, 1);
+                .draw(3, 1)
+                .end_rendering();
               current = faded;
             } break;
             case RmlFilterKind::ColorMatrix: {
@@ -501,7 +504,8 @@ auto RmlRenderer::draw_plan(this RmlRenderer& self, gir::Module& module, gir::Va
                 .bind_image(0, 0, current)
                 .bind_sampler(0, 1, linear_sampler)
                 .push_constants(push)
-                .draw(3, 1);
+                .draw(3, 1)
+                .end_rendering();
               current = recolored;
             } break;
             case RmlFilterKind::MaskImage: {
@@ -530,7 +534,8 @@ auto RmlRenderer::draw_plan(this RmlRenderer& self, gir::Module& module, gir::Va
                 .bind_image(0, 0, current)
                 .bind_image(0, 1, masks[mask])
                 .bind_sampler(0, 2, linear_sampler)
-                .draw(3, 1);
+                .draw(3, 1)
+                .end_rendering();
               current = masked;
             } break;
             case RmlFilterKind::Blur      :
@@ -561,7 +566,8 @@ auto RmlRenderer::draw_plan(this RmlRenderer& self, gir::Module& module, gir::Va
                       .uv_max = uv_max,
                     }
                   )
-                  .draw(3, 1);
+                  .draw(3, 1)
+                  .end_rendering();
                 current = shadow;
               }
 
@@ -582,7 +588,8 @@ auto RmlRenderer::draw_plan(this RmlRenderer& self, gir::Module& module, gir::Va
                     .bind_image(0, 0, current)
                     .bind_sampler(0, 1, linear_sampler)
                     .push_constants(blur_push(filter.value, direction, pass.scissor, plan.extent))
-                    .draw(3, 1);
+                    .draw(3, 1)
+                    .end_rendering();
                   current = blurred;
                 }
               }
@@ -598,7 +605,8 @@ auto RmlRenderer::draw_plan(this RmlRenderer& self, gir::Module& module, gir::Va
                   .bind_image(0, 0, source)
                   .bind_sampler(0, 1, linear_sampler)
                   .push_constants(RmlPassthroughPush{})
-                  .draw(3, 1);
+                  .draw(3, 1)
+                  .end_rendering();
               }
             } break;
           }
@@ -612,23 +620,23 @@ auto RmlRenderer::draw_plan(this RmlRenderer& self, gir::Module& module, gir::Va
           accesses.push_back({stencil, gir::Access::DepthStencilRead});
         }
 
-        auto rendering = module.begin_rendering(accesses);
-        rendering.with_name("rmlui composite layers")
-          .bind_graphics_pipeline(context.pipeline("rmlui_passthrough"))
-          .set_color_blend(
-            0,
-            pass.blend_mode == Rml::BlendMode::Replace ? gir::BlendPreset::Off
-                                                       : gir::BlendPreset::PremultipliedAlphaBlend
-          )
-          .set_viewport(0, gir::Rect2DSpec::framebuffer())
-          .set_scissor(0, scissor)
-          .bind_image(0, 0, current)
-          .bind_sampler(0, 1, linear_sampler);
+        auto rendering = module.begin_rendering(accesses)
+                           .with_name("rmlui composite layers")
+                           .bind_graphics_pipeline(context.pipeline("rmlui_passthrough"))
+                           .set_color_blend(
+                             0,
+                             pass.blend_mode == Rml::BlendMode::Replace ? gir::BlendPreset::Off
+                                                                        : gir::BlendPreset::PremultipliedAlphaBlend
+                           )
+                           .set_viewport(0, gir::Rect2DSpec::framebuffer())
+                           .set_scissor(0, scissor)
+                           .bind_image(0, 0, current)
+                           .bind_sampler(0, 1, linear_sampler);
         if (pass.stencil != 0) {
           rendering.set_stencil(stencil_test_state(pass.stencil));
         }
 
-        rendering.push_constants(RmlPassthroughPush{}).draw(3, 1);
+        rendering.push_constants(RmlPassthroughPush{}).draw(3, 1).end_rendering();
       } break;
       case RmlPassKind::SaveTexture: {
         const auto resolved = module.transient_image({
@@ -654,7 +662,8 @@ auto RmlRenderer::draw_plan(this RmlRenderer& self, gir::Module& module, gir::Va
               .uv_scale = glm::vec2(pass.scissor.z, pass.scissor.w) / size,
             }
           )
-          .draw(3, 1);
+          .draw(3, 1)
+          .end_rendering();
       } break;
       case RmlPassKind::SaveMask: {
         const auto mask = module.transient_image({

@@ -500,7 +500,8 @@ auto ImGuiRenderer::render(this ImGuiRenderer& self, gir::Module& module, gir::V
           global_vtx_offset += static_cast<u32>(cmd_list->VtxBuffer.Size);
         }
       }
-    );
+    )
+    .end_rendering();
 }
 
 auto ImGuiRenderer::build_window_shadows(this ImGuiRenderer& self, ImDrawData* draw_data) -> void {

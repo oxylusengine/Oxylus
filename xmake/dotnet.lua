@@ -110,9 +110,13 @@ local function aot_linker(target)
   return msvc:runenvs(), { "-p:IlcUseEnvironmentalTools=true" }
 end
 
+-- a build server outlives this process with its open files, project.lock among them. xmake never unlocks that after a
+-- failed build, so the server would keep it and the next xmake command would wait forever
+local NO_SERVERS = "--disable-build-servers"
+
 function build(project, output_dir)
   os.vrunv("dotnet", table.join(
-    { "build", project, "-c", configuration(), "-o", output_dir, "--nologo", "-v", "q" },
+    { "build", project, "-c", configuration(), "-o", output_dir, "--nologo", "-v", "q", NO_SERVERS },
     artifacts_properties()))
 end
 
@@ -127,7 +131,7 @@ function publish_aot(target, project, output_dir, properties)
       "dotnet",
       table.join(
         -- minimal rather than quiet, so a failed native link shows what the linker said and not only its command line
-        { "publish", project, "-c", "Release", "-r", rid(target), "-o", output_dir, "--nologo", "-v", "m" },
+        { "publish", project, "-c", "Release", "-r", rid(target), "-o", output_dir, "--nologo", "-v", "m", NO_SERVERS },
         artifacts_properties(),
         extra_args,
         properties or {})

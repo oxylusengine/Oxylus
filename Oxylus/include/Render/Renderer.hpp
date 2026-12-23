@@ -38,7 +38,7 @@ private:
   bool initalized = false;
 
   std::vector<GPU::Material> gpu_materials = {};
-  std::vector<usize> pending_material_indices = {};
+  std::vector<u32> pending_material_indices = {};
   u32 counted_materials_revision = ~0_u32;
 };
 } // namespace ox

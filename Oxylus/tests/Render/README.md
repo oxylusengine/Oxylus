@@ -8,6 +8,8 @@ cover what the engine builds on it.
 - `TestRenderContextGPU` creates every pipeline of the shader packs, records an engine pass over more frames than are in
   flight, and checks that queued uploads and upload modules work while a frame records.
 - `TestGameFrameGPU` runs a scene through `App::render_scene`, the frame a shipped game draws.
+- `TestSceneRenderGPU` draws small scenes and reads the pixels back: depth, culling, every debug view, and that edits to
+  the scene reach the GPU.
 - `TestRmlRenderGPU` (`tests/UI`) and `TestModelLoadGPU` (`tests/Asset`) read back what the UI draws and what the model
   loader uploads.
 

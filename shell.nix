@@ -61,6 +61,9 @@ in pkgs.mkShell.override {
     pkgs.libXi
     pkgs.libXrandr
     pkgs.xorgproto
+
+    # NativeAOT links the runtime's compression library against it
+    pkgs.brotli
   ];
 
   PKG_CONFIG_PATH = "${xssWrapper}/lib/pkgconfig:$PKG_CONFIG_PATH";

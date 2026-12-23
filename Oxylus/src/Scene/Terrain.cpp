@@ -64,7 +64,8 @@ auto record_terrain_generate(
     .bind_buffer(0, 5, maps.track_points)
     .bind_buffer(0, 6, maps.stamps)
     .push_constants(settings)
-    .dispatch_invocations(dispatch_texels.x, dispatch_texels.y);
+    .dispatch_invocations(dispatch_texels.x, dispatch_texels.y)
+    .end_compute();
 }
 
 auto record_terrain_derive(
@@ -94,7 +95,8 @@ auto record_terrain_derive(
     .bind_image(0, 4, maps.splat_edit)
     .bind_buffer(0, 5, maps.region)
     .push_constants(settings)
-    .dispatch_invocations(dispatch_texels.x, dispatch_texels.y);
+    .dispatch_invocations(dispatch_texels.x, dispatch_texels.y)
+    .end_compute();
 }
 
 auto record_terrain_minmax(
@@ -118,7 +120,8 @@ auto record_terrain_minmax(
     .bind_image(0, 1, maps.patch_minmax)
     .bind_buffer(0, 2, maps.region)
     .push_constants(settings)
-    .dispatch_invocations(dispatch_patches.x, dispatch_patches.y);
+    .dispatch_invocations(dispatch_patches.x, dispatch_patches.y)
+    .end_compute();
 }
 
 auto Terrain::create(this Terrain& self) -> std::expected<void, std::string> {

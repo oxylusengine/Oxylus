@@ -89,7 +89,8 @@ TEST_F(RenderContextGPU, RecordsAnEnginePassEveryFrame) {
       .bind_compute_pipeline(context.pipeline("particle_build_dispatch_args"))
       .bind_buffer(0, 0, counters)
       .bind_buffer(0, 1, simulate_args)
-      .dispatch(1);
+      .dispatch(1)
+      .end_compute();
     context.leave_at(simulate_args, gir::Access::HostRead);
     end_frame(std::move(*module));
     context.wait_idle();

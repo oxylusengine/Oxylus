@@ -7,6 +7,7 @@
 
 #include "Animation/Fwd.hpp"
 #include "Asset/Model.hpp"
+#include "Core/Option.hpp"
 #include "Render/Fwd.hpp"
 #include "Scene/SceneGPU.hpp"
 
@@ -55,6 +56,9 @@ public:
   glm::uvec2 viewport_size = {};
 
   explicit RendererInstance(Scene& owner_scene);
+  ~RendererInstance();
+  RendererInstance(const RendererInstance&) = delete;
+  auto operator=(const RendererInstance&) -> RendererInstance& = delete;
 
   // takes over what the scene changed, once before each `render`
   auto update(this RendererInstance& self, const RendererInstanceUpdateInfo& info, const RendererCVar& cvar) -> void;
@@ -68,5 +72,24 @@ public:
 
 private:
   Scene& scene;
+
+  // the scene as the GPU sees it, only written by the uploads `update` queues
+  gir::Buffer meshes_buffer = {};
+  gir::Buffer mesh_instances_buffer = {};
+  gir::Buffer transforms_buffer = {};
+  gir::Buffer previous_transforms_buffer = {};
+  u32 mesh_instance_count = 0;
+  u32 max_meshlet_instance_count = 0;
+  // false until every buffer holds the whole scene, and again once an upload couldn't be made
+  bool is_uploaded = false;
+
+  // empty when the scene has no camera to look through
+  option<GPU::Camera> camera = nullopt;
+  // what culling looks through, left behind by the camera while the culling frustum is frozen
+  GPU::CullCamera cull_camera = {};
+  GPU::DebugView debug_view = GPU::DebugView::None;
+
+  auto update_camera(this RendererInstance& self, const RendererCVar& cvar) -> void;
+  auto upload_scene(this RendererInstance& self, const RendererInstanceUpdateInfo& info) -> bool;
 };
 } // namespace ox
