@@ -43,7 +43,8 @@ func cs_main(u32 gid : SV_GroupIndex) -> void {
         const f32 weighted_average_log2 = (f32(weighted_sum_shared) / max(C.pixel_count - dark_pixel_count, 1.0)) - 1.0;
         const f32 desired_luminance = exp2(((weighted_average_log2 / (HISTOGRAM_BIN_COUNT - 2)) * C.exposure_range) + C.min_exposure);
         const f32 last_luminance = luminance[0].adapted_luminance;
-        const f32 adapted_luminance = last_luminance + (desired_luminance - last_luminance) * C.time_coeff;
+        // zero until the first frame, which has nothing to adapt from
+        const f32 adapted_luminance = last_luminance > 0.0 ? lerp(last_luminance, desired_luminance, C.time_coeff) : desired_luminance;
         const f32 ev100 = ev100_from_luminance(adapted_luminance);
         luminance[0].adapted_luminance = adapted_luminance;
         luminance[0].exposure = 1.0 / (exp2(ev100) * 1.2);

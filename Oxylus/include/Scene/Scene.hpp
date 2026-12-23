@@ -275,8 +275,6 @@ public:
   u32 unused_meshlet_instance_count = 0;
   std::vector<SkinnedMeshInstance> skinned_mesh_instances = {};
 
-  SlotMap<GPU::Light, GPU::LightID> lights = {};
-
   SlotMap<CinematicInstance, CinematicInstanceID> cinematic_instances = {};
   ankerl::unordered_dense::map<flecs::entity, CinematicInstanceID> entity_to_cinematic_instance_map = {};
 

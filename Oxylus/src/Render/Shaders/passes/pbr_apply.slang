@@ -86,7 +86,8 @@ func fs_main(
     let roughness = clamp(metallic_roughness.g, 0.045, 1.0);
 
     let baked_occlusion = albedo_occlusion.a;
-    let screen_space_occlusion = gtao_image.Load(pixel_pos).r;
+    let has_gtao = (scene_flags & SceneFlags::HasGTAO) != 0;
+    let screen_space_occlusion = has_gtao ? gtao_image.Load(pixel_pos).r : 1.0;
     let occlusion = baked_occlusion * screen_space_occlusion;
 
     let R = reflect(-V, N);

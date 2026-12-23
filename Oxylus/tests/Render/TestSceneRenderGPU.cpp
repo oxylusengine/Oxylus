@@ -1,4 +1,5 @@
 #include <array>
+#include <cmath>
 #include <filesystem>
 #include <gir/gir.hpp>
 #include <glm/gtc/quaternion.hpp>
@@ -69,6 +70,8 @@ protected:
     scene = std::make_unique<Scene>("drawn");
     camera = scene->create_entity("camera");
     camera.set<TransformComponent>({}).set<CameraComponent>({.fov = 90.0f});
+    // plain colors, for the tests that are about what is where
+    scene->renderer_cvar.cvar_debug_view.set(std::to_underlying(GPU::DebugView::Albedo));
     scene->runtime_start();
   }
 
@@ -160,7 +163,6 @@ protected:
   auto draw_frame() -> Frame {
     auto& context = App::get_rendercontext();
     App::mod<AssetManager>().commit();
-    App::mod<Renderer>().sync_materials();
     scene->runtime_update(App::get_timestep());
 
     auto module = context.begin_frame();
@@ -176,6 +178,24 @@ protected:
     module->clear(swapchain_image, gir::ClearValue::color(0.0f, 0.0f, 0.0f, 1.0f));
     context.end_frame(std::move(*module), swapchain_image);
     context.wait_idle();
+
+    return read_frame();
+  }
+
+  // how thumbnails are made, next to the frame instead of in it
+  auto draw_upload() -> Frame {
+    auto& context = App::get_rendercontext();
+    App::mod<AssetManager>().commit();
+    scene->runtime_update(App::get_timestep());
+    scene->prepare_render();
+
+    auto module = context.begin_upload();
+    EXPECT_TRUE(module);
+    const auto target = create_target(*module);
+    scene->get_renderer_instance()->render(*module, target, {}, glm::ivec2(SIZE));
+    const auto copy = module->import_buffer(readback, gir::Access::None);
+    module->copy_image_to_buffer(target, copy).export_to(copy, gir::Access::HostRead);
+    EXPECT_TRUE(context.end_upload(std::move(*module)));
 
     return read_frame();
   }
@@ -288,30 +308,213 @@ TEST_F(SceneRenderGPU, EveryDebugViewLeavesTheBackgroundAlone) {
         break;
       }
       case GPU::DebugView::Roughness: EXPECT_EQ(frame.at(32, 32), (Pixel{255, 255, 255, 255})); break;
-      case GPU::DebugView::None     :
       case GPU::DebugView::Albedo   : EXPECT_EQ(frame.at(32, 32), RED); break;
       default                       : break;
     }
   }
 }
 
-// how thumbnails are made, next to the frame instead of in it
 TEST_F(SceneRenderGPU, DrawsInAnUploadModule) {
   add_square("square", {0.0f, 0.0f, -5.0f}, 2.5f, {1.0f, 0.0f, 0.0f});
-  auto& context = App::get_rendercontext();
-  App::mod<Renderer>().sync_materials();
-  scene->runtime_update(App::get_timestep());
-  scene->prepare_render();
-
-  auto module = context.begin_upload();
-  ASSERT_TRUE(module);
-  const auto target = create_target(*module);
-  scene->get_renderer_instance()->render(*module, target, {}, glm::ivec2(SIZE));
-  const auto copy = module->import_buffer(readback, gir::Access::None);
-  module->copy_image_to_buffer(target, copy).export_to(copy, gir::Access::HostRead);
-  ASSERT_TRUE(context.end_upload(std::move(*module)));
-  EXPECT_EQ(read_frame().at(32, 32), RED);
-
+  EXPECT_EQ(draw_upload().at(32, 32), RED);
   EXPECT_EQ(draw_frame().at(32, 32), RED);
+}
+
+// tonemapping dithers by one step, so lit colors are never compared exactly
+static auto is_near(Pixel actual, Pixel expected, i32 tolerance = 3) -> testing::AssertionResult {
+  for (auto i = 0_sz; i < actual.size(); i++) {
+    if (std::abs(static_cast<i32>(actual[i]) - static_cast<i32>(expected[i])) > tolerance) {
+      return testing::AssertionFailure() << testing::PrintToString(actual) << " is not near "
+                                         << testing::PrintToString(expected);
+    }
+  }
+
+  return testing::AssertionSuccess();
+}
+
+// the scene as it is meant to look instead of a debug view, tonemapped by nothing so the numbers stay easy
+class SceneLightingGPU : public SceneRenderGPU {
+protected:
+  void SetUp() override {
+    SceneRenderGPU::SetUp();
+    if (IsSkipped() || HasFatalFailure()) {
+      return;
+    }
+
+    scene->renderer_cvar.cvar_debug_view.set(std::to_underlying(GPU::DebugView::None));
+    camera.set<TonemappingComponent>({.tonemap_type = GPU::TonemapType::None});
+  }
+
+  auto add_light(LightComponent light, glm::vec3 position, glm::vec3 direction = {0.0f, 0.0f, -1.0f}) -> flecs::entity {
+    auto entity = scene->create_entity("light");
+    entity.set<TransformComponent>({.position = position, .rotation = facing(direction)});
+    entity.set<LightComponent>(light);
+
+    return entity;
+  }
+
+  // `direction` points toward the sun
+  auto add_sun(glm::vec3 direction, f32 intensity) -> flecs::entity {
+    return add_light({.type = LightComponent::LightType::Directional, .intensity = intensity}, {}, direction);
+  }
+
+  auto add_sky(glm::vec3 color, glm::vec3 ambient) -> flecs::entity {
+    auto sky = scene->create_entity("sky");
+    sky.set<SkyComponent>({.solid_color = glm::vec4(color, 1.0f), .ambient_color = ambient});
+
+    return sky;
+  }
+
+  static auto facing(glm::vec3 direction) -> glm::quat {
+    return glm::rotation(glm::vec3(0.0f, 0.0f, -1.0f), glm::normalize(direction));
+  }
+};
+
+TEST_F(SceneLightingGPU, TheSunLightsWhatFacesIt) {
+  add_sky({}, {});
+  add_square("square", {0.0f, 0.0f, -5.0f}, 2.5f, {0.5f, 0.5f, 0.5f});
+  EXPECT_TRUE(is_near(draw_frame().at(32, 32), BLACK));
+
+  // straight at it, where pi cancels the diffuse one and leaves about the albedo, 188 in sRGB
+  auto sun = add_sun({0.0f, 0.0f, 1.0f}, glm::pi<f32>());
+  auto frame = draw_frame();
+  EXPECT_TRUE(is_near(frame.at(32, 32), {188, 188, 188, 255}, 6));
+  EXPECT_TRUE(is_near(frame.at(2, 2), BLACK));
+
+  // 60 degrees off lights it half as much, 137 in sRGB
+  sun.set<TransformComponent>({.rotation = facing({std::sqrt(3.0f), 0.0f, 1.0f})});
+  EXPECT_TRUE(is_near(draw_frame().at(32, 32), {137, 137, 137, 255}, 8));
+
+  sun.set<TransformComponent>({.rotation = facing({0.0f, 0.0f, -1.0f})});
+  EXPECT_TRUE(is_near(draw_frame().at(32, 32), BLACK));
+
+  sun.set<TransformComponent>({.rotation = facing({0.0f, 0.0f, 1.0f})});
+  sun.disable();
+  EXPECT_TRUE(is_near(draw_frame().at(32, 32), BLACK));
+}
+
+TEST_F(SceneLightingGPU, APointLightReachesAsFarAsItsRadius) {
+  add_sky({}, {});
+  add_square("wall", {0.0f, 0.0f, -5.0f}, 5.0f, {1.0f, 1.0f, 1.0f});
+  auto light = add_light(
+    {.type = LightComponent::LightType::Point, .color = {1.0f, 0.0f, 0.0f}, .intensity = 4.0f, .radius = 2.0f},
+    {-2.5f, 0.0f, -4.0f}
+  );
+
+  // the wall is 10 units across the screen
+  auto frame = draw_frame();
+  EXPECT_GT(frame.at(16, 32)[0], 100);
+  EXPECT_TRUE(is_near({0, frame.at(16, 32)[1], frame.at(16, 32)[2], 255}, BLACK));
+  EXPECT_LT(frame.at(22, 32)[0], frame.at(16, 32)[0]);
+  EXPECT_TRUE(is_near(frame.at(48, 32), BLACK));
+
+  light.set<TransformComponent>({.position = {2.5f, 0.0f, -4.0f}});
+  frame = draw_frame();
+  EXPECT_TRUE(is_near(frame.at(16, 32), BLACK));
+  EXPECT_GT(frame.at(48, 32)[0], 100);
+}
+
+TEST_F(SceneLightingGPU, ASpotLightStaysInItsCone) {
+  add_sky({}, {});
+  add_square("wall", {0.0f, 0.0f, -5.0f}, 5.0f, {1.0f, 1.0f, 1.0f});
+  const auto spot = LightComponent{
+    .type = LightComponent::LightType::Spot,
+    .color = {1.0f, 1.0f, 1.0f},
+    .intensity = 20.0f,
+    .radius = 20.0f,
+    .inner_cone_angle = glm::radians(10.0f),
+    .outer_cone_angle = glm::radians(20.0f),
+  };
+  auto light = add_light(spot, {}, {0.0f, 0.0f, -1.0f});
+
+  auto frame = draw_frame();
+  EXPECT_GT(frame.at(32, 32)[0], 100);
+  EXPECT_TRUE(is_near(frame.at(10, 32), BLACK));
+
+  light.set<TransformComponent>({.rotation = facing({-0.7f, 0.0f, -1.0f})});
+  frame = draw_frame();
+  EXPECT_TRUE(is_near(frame.at(32, 32), BLACK));
+  EXPECT_GT(frame.at(10, 32)[0], 60);
+}
+
+TEST_F(SceneLightingGPU, TheSkyIsTheBackgroundAndTheAmbientLight) {
+  add_square("square", {0.0f, 0.0f, -5.0f}, 2.5f, {1.0f, 0.0f, 0.0f});
+
+  // no sky still leaves a little light to see by
+  auto frame = draw_frame();
+  EXPECT_GT(frame.at(32, 32)[0], 10);
+  EXPECT_LT(frame.at(32, 32)[0], 80);
+  EXPECT_TRUE(is_near(frame.at(2, 2), BLACK));
+
+  add_sky({0.0f, 0.0f, 1.0f}, {1.0f, 1.0f, 1.0f});
+  frame = draw_frame();
+  EXPECT_GT(frame.at(32, 32)[0], 230);
+  EXPECT_LT(frame.at(32, 32)[2], 120);
+  EXPECT_TRUE(is_near(frame.at(2, 2), {0, 0, 255, 255}));
+
+  scene->renderer_cvar.cvar_transparent_background.set(1);
+  frame = draw_frame();
+  EXPECT_EQ(frame.at(32, 32)[3], 255);
+  EXPECT_EQ(frame.at(2, 2)[3], 0);
+}
+
+TEST_F(SceneLightingGPU, AnAtmosphereIsDrawnWithNothingInFrontOfIt) {
+  auto sun = add_sun({0.0f, 1.0f, 1.0f}, 10.0f);
+  sun.add<AtmosphereComponent>();
+
+  // blue above and brighter toward the horizon
+  const auto first = draw_frame();
+  EXPECT_GT(first.at(32, 2)[2], first.at(32, 2)[0] + 30);
+  EXPECT_GT(first.at(32, 30)[0], first.at(32, 2)[0] + 30);
+
+  // what doesn't depend on the camera is baked once and kept
+  EXPECT_TRUE(is_near(draw_frame().at(32, 2), first.at(32, 2)));
+  EXPECT_TRUE(is_near(draw_upload().at(32, 2), first.at(32, 2)));
+  EXPECT_TRUE(is_near(draw_frame().at(32, 2), first.at(32, 2)));
+
+  // and baked again once it changes
+  sun.set<AtmosphereComponent>({.rayleigh_scattering = glm::vec3(0.0f)});
+  EXPECT_LT(draw_frame().at(32, 2)[2], first.at(32, 2)[2] - 30);
+
+  sun.set<AtmosphereComponent>({});
+  EXPECT_TRUE(is_near(draw_frame().at(32, 2), first.at(32, 2)));
+
+  // the sun below the horizon
+  sun.set<TransformComponent>({.rotation = facing({0.0f, -1.0f, 1.0f})});
+  EXPECT_TRUE(is_near(draw_frame().at(32, 2), BLACK, 20));
+}
+
+TEST_F(SceneLightingGPU, AnAtmosphereLightsTheScene) {
+  add_square("square", {0.0f, 0.0f, -5.0f}, 2.5f, {0.5f, 0.5f, 0.5f});
+  auto sun = add_sun({0.0f, 1.0f, 1.0f}, 2.0f);
+  sun.add<AtmosphereComponent>();
+  const auto facing_sun = draw_frame().at(32, 32);
+  EXPECT_GT(facing_sun[0], 100);
+
+  // still lit by the sky with its back to the sun
+  sun.set<TransformComponent>({.rotation = facing({0.0f, 1.0f, -1.0f})});
+  const auto facing_away = draw_frame().at(32, 32);
+  EXPECT_GT(facing_away[2], 20);
+  EXPECT_LT(facing_away[0], facing_sun[0] - 30);
+}
+
+// a frame takes no time in a test, so the exposure only moves when the camera cuts
+TEST_F(SceneLightingGPU, TheExposureAdaptsToWhatTheCameraSees) {
+  auto sky = add_sky(glm::vec3(4.0f), {});
+  EXPECT_TRUE(is_near(draw_frame().at(32, 32), {255, 255, 255, 255}));
+
+  // the average ends up at 1 / 9.6, which is 91 in sRGB
+  constexpr auto ADAPTED = Pixel{91, 91, 91, 255};
+  camera.set<AutoExposureComponent>({});
+  EXPECT_TRUE(is_near(draw_frame().at(32, 32), ADAPTED));
+
+  // four times as bright, with the exposure of what was there before
+  sky.set<SkyComponent>({.solid_color = glm::vec4(16.0f)});
+  EXPECT_TRUE(is_near(draw_frame().at(32, 32), {173, 173, 173, 255}));
+
+  camera.set<TransformComponent>({.position = {100.0f, 0.0f, 0.0f}});
+  EXPECT_TRUE(is_near(draw_frame().at(32, 32), ADAPTED));
+  EXPECT_TRUE(is_near(draw_upload().at(32, 32), ADAPTED));
+  EXPECT_TRUE(is_near(draw_frame().at(32, 32), ADAPTED));
 }
 } // namespace ox

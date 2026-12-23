@@ -35,9 +35,6 @@
 #include "Utils/ThumbnailCamera.hpp"
 
 namespace ox {
-// the renderer only clears its target so far, and a blank thumbnail would stay in the cache on disk
-constexpr auto CAN_RENDER_SCENES = false;
-
 constexpr auto PREVIEW_SPHERE_RADIUS = 1.0f;
 constexpr auto PREVIEW_SPHERE_RINGS = 48_u32;
 constexpr auto PREVIEW_SPHERE_SECTORS = 96_u32;
@@ -509,12 +506,6 @@ auto ThumbnailManager::update(this ThumbnailManager& self) -> void {
     return;
   }
 
-  if (!CAN_RENDER_SCENES) {
-    self.release_asset(render_job->asset_uuid);
-    self.mark_job_failed(render_job->cache_key);
-    return;
-  }
-
   auto asset_type = AssetType::None;
   if (auto asset = App::mod<AssetManager>().get_asset(render_job->asset_uuid)) {
     asset_type = asset->type;
@@ -594,10 +585,6 @@ auto ThumbnailManager::run_capture(this ThumbnailManager& self, const PendingCap
   switch (type) {
     case AssetType::Model   :
     case AssetType::Material: {
-      if (!CAN_RENDER_SCENES) {
-        return capture.fail("models and materials have no thumbnail until the new renderer draws meshes");
-      }
-
       if (type == AssetType::Material && !self.acquire_asset(request.asset_uuid)) {
         return capture.fail("the material could not be loaded");
       }

@@ -1,6 +1,7 @@
 #include "Render/RendererInstance.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <gir/gir.hpp>
 #include <utility>
 
@@ -10,6 +11,7 @@
 #include "Render/RenderContext.hpp"
 #include "Render/Renderer.hpp"
 #include "Render/Utils/ArrayUpload.hpp"
+#include "Render/Utils/FilledBuffer.hpp"
 #include "Render/Utils/PushConstants.hpp"
 #include "Render/Utils/Samplers.hpp"
 #include "Scene/Components.hpp"
@@ -18,6 +20,8 @@
 
 namespace ox {
 constexpr static auto OVERDRAW_HEATMAP_SCALE = 5.0f;
+// further than this in one frame, the camera shows another place instead of having moved there
+constexpr static auto CAMERA_CUT_DISTANCE = 5.0f;
 
 // what every pass over the scene's geometry reads
 struct SceneValues {
@@ -47,17 +51,7 @@ struct VisBuffer {
   gir::ValueId overdraw = gir::ValueId::Invalid;
 };
 
-struct GBuffer {
-  // baked occlusion in alpha
-  gir::ValueId albedo = gir::ValueId::Invalid;
-  // octahedral, mapped in xy and geometric in zw
-  gir::ValueId normal = gir::ValueId::Invalid;
-  gir::ValueId emissive = gir::ValueId::Invalid;
-  gir::ValueId metallic_roughness = gir::ValueId::Invalid;
-  gir::ValueId velocity = gir::ValueId::Invalid;
-};
-
-// the views what is drawn so far can fill in. Everything else shows albedo, until there is light to show it in
+// the views what is drawn so far can fill in. Everything else shows the lit scene
 static auto to_shown_view(GPU::DebugView view) -> GPU::DebugView {
   switch (view) {
     case GPU::DebugView::Triangles      :
@@ -66,29 +60,100 @@ static auto to_shown_view(GPU::DebugView view) -> GPU::DebugView {
     case GPU::DebugView::Materials      :
     case GPU::DebugView::MeshInstances  :
     case GPU::DebugView::MeshLods       :
+    case GPU::DebugView::Albedo         :
     case GPU::DebugView::Normal         :
     case GPU::DebugView::Emissive       :
     case GPU::DebugView::Metallic       :
     case GPU::DebugView::Roughness      :
     case GPU::DebugView::BakedOcclusion :
     case GPU::DebugView::GeometricNormal: return view;
-    default                             : return GPU::DebugView::Albedo;
+    default                             : return GPU::DebugView::None;
   }
 }
 
-// a buffer that starts out as `value`
-template <typename T>
-static auto filled_buffer(gir::Module& module, gir::BufferUsage usage, const T& value, std::string_view name)
-  -> gir::ValueId {
-  const auto buffer = module.transient_buffer({
-    .size = sizeof(T),
-    .usage = usage | gir::BufferUsage::TransferDst,
-    .location = gir::MemoryLocation::GpuOnly,
-    .name = name,
-  });
-  module.update_buffer(buffer, gir::bytes_of(value));
+static auto to_gpu_layer(const DensityProfileLayer& layer) -> GPU::DensityProfileLayer {
+  return {
+    .width = layer.width,
+    .exp_term = layer.exp_term,
+    .exp_scale = layer.exp_scale,
+    .linear_term = layer.linear_term,
+    .constant_term = layer.constant_term,
+  };
+}
 
-  return buffer;
+static auto to_gpu_atmosphere(const AtmosphereComponent& component) -> GPU::Atmosphere {
+  // the component counts scattering per megameter, the shaders per kilometer
+  constexpr auto PER_KILOMETER = 1e-3f;
+
+  return {
+    .rayleigh_scatter = component.rayleigh_scattering * PER_KILOMETER,
+    .base_altitude_km = component.base_altitude_km,
+    .mie_scatter = component.mie_scattering * PER_KILOMETER,
+    .mie_extinction = component.mie_extinction * PER_KILOMETER,
+    .mie_asymmetry = component.mie_asymmetry,
+    .ozone_absorption = component.ozone_absorption * PER_KILOMETER,
+    .aerial_perspective_start_km = component.aerial_perspective_start_km,
+    .aerial_perspective_exposure = component.aerial_perspective_exposure,
+    .rayleigh_layer_0 = to_gpu_layer(component.rayleigh_layer_0),
+    .rayleigh_layer_1 = to_gpu_layer(component.rayleigh_layer_1),
+    .mie_layer_0 = to_gpu_layer(component.mie_layer_0),
+    .mie_layer_1 = to_gpu_layer(component.mie_layer_1),
+    .ozone_layer_0 = to_gpu_layer(component.ozone_layer_0),
+    .ozone_layer_1 = to_gpu_layer(component.ozone_layer_1),
+  };
+}
+
+// cleared, so what is behind the geometry reads as nothing
+static auto create_visbuffer(gir::Module& module, const gir::Extent3D& extent, bool is_counting_overdraw) -> VisBuffer {
+  const auto visbuffer = VisBuffer{
+    .ids = module.transient_image({
+      .extent = extent,
+      .format = gir::Format::R32Uint,
+      .usage = gir::ImageUsage::ColorAttachment | gir::ImageUsage::Sampled,
+      .name = "visbuffer",
+    }),
+    .depth = module.transient_image({
+      .extent = extent,
+      .format = gir::Format::D32Float,
+      // a scene without geometry has no pass that could clear it
+      .usage = gir::ImageUsage::DepthStencilAttachment | gir::ImageUsage::Sampled | gir::ImageUsage::TransferDst,
+      .name = "depth",
+    }),
+    .overdraw = module.transient_image({
+      .extent = is_counting_overdraw ? extent : gir::Extent3D{1, 1, 1},
+      .format = gir::Format::R32Uint,
+      .usage = gir::ImageUsage::Storage | gir::ImageUsage::Sampled | gir::ImageUsage::TransferDst,
+      .name = "overdraw",
+    }),
+  };
+  module.clear(visbuffer.ids, gir::ClearValue::color_u32({~0_u32, ~0_u32, ~0_u32, ~0_u32}))
+    .clear(visbuffer.depth, gir::ClearValue::depth_stencil(0.0f))
+    .clear(visbuffer.overdraw, gir::ClearValue::color_u32({0, 0, 0, 0}));
+
+  return visbuffer;
+}
+
+// cleared too, by the pass that decodes into it or on its own when there is no geometry
+static auto create_gbuffer(gir::Module& module, const gir::Extent3D& extent) -> GBuffer {
+  const auto attachment = [&module, &extent](gir::Format format, std::string_view name) -> gir::ValueId {
+    const auto image = module.transient_image({
+      .extent = extent,
+      .format = format,
+      .usage = gir::ImageUsage::ColorAttachment | gir::ImageUsage::Sampled | gir::ImageUsage::TransferDst,
+      .name = name,
+    });
+    module.clear(image, gir::ClearValue::color(0.0f, 0.0f, 0.0f, 0.0f));
+
+    return image;
+  };
+
+  return {
+    .albedo = attachment(gir::Format::RGBA8Srgb, "albedo"),
+    .normal = attachment(gir::Format::RGBA8Snorm, "normal"),
+    .emissive = attachment(gir::Format::RG11B10Ufloat, "emissive"),
+    .metallic_roughness = attachment(gir::Format::RG8Unorm, "metallic roughness"),
+    .velocity = attachment(gir::Format::RG16Float, "velocity"),
+  };
 }
 
 static auto cull_geometry(
@@ -232,35 +297,12 @@ static auto draw_visbuffer(
   const RenderContext& render_context,
   const SceneValues& scene,
   const VisibleGeometry& visible,
-  const gir::Extent3D& extent,
+  const VisBuffer& visbuffer,
   bool is_counting_overdraw
-) -> VisBuffer {
+) -> void {
   ZoneScoped;
 
-  const auto visbuffer = VisBuffer{
-    .ids = module.transient_image({
-      .extent = extent,
-      .format = gir::Format::R32Uint,
-      .usage = gir::ImageUsage::ColorAttachment | gir::ImageUsage::Sampled,
-      .name = "visbuffer",
-    }),
-    .depth = module.transient_image({
-      .extent = extent,
-      .format = gir::Format::D32Float,
-      .usage = gir::ImageUsage::DepthStencilAttachment | gir::ImageUsage::Sampled,
-      .name = "depth",
-    }),
-    .overdraw = module.transient_image({
-      .extent = is_counting_overdraw ? extent : gir::Extent3D{1, 1, 1},
-      .format = gir::Format::R32Uint,
-      .usage = gir::ImageUsage::Storage | gir::ImageUsage::Sampled | gir::ImageUsage::TransferDst,
-      .name = "overdraw",
-    }),
-  };
-
-  module.clear(visbuffer.ids, gir::ClearValue::color_u32({~0_u32, ~0_u32, ~0_u32, ~0_u32}))
-    .clear(visbuffer.depth, gir::ClearValue::depth_stencil(0.0f))
-    .clear(visbuffer.overdraw, gir::ClearValue::color_u32({0, 0, 0, 0}))
+  module //
     .begin_rendering(
       {{visbuffer.ids, gir::Access::ColorRW},
        {visbuffer.depth, gir::Access::DepthStencilRW},
@@ -290,8 +332,6 @@ static auto draw_visbuffer(
     .bind_index_buffer(visible.indices, gir::IndexType::U32)
     .draw_indexed_indirect(visible.draw_command, 1)
     .end_rendering();
-
-  return visbuffer;
 }
 
 static auto decode_visbuffer(
@@ -300,28 +340,9 @@ static auto decode_visbuffer(
   const SceneValues& scene,
   const VisibleGeometry& visible,
   const VisBuffer& visbuffer,
-  const gir::Extent3D& extent
-) -> GBuffer {
+  const GBuffer& gbuffer
+) -> void {
   ZoneScoped;
-
-  const auto attachment = [&module, &extent](gir::Format format, std::string_view name) -> gir::ValueId {
-    const auto image = module.transient_image({
-      .extent = extent,
-      .format = format,
-      .usage = gir::ImageUsage::ColorAttachment | gir::ImageUsage::Sampled,
-      .name = name,
-    });
-    module.clear(image, gir::ClearValue::color(0.0f, 0.0f, 0.0f, 0.0f));
-
-    return image;
-  };
-  const auto gbuffer = GBuffer{
-    .albedo = attachment(gir::Format::RGBA8Srgb, "albedo"),
-    .normal = attachment(gir::Format::RGBA8Snorm, "normal"),
-    .emissive = attachment(gir::Format::RG11B10Ufloat, "emissive"),
-    .metallic_roughness = attachment(gir::Format::RG8Unorm, "metallic roughness"),
-    .velocity = attachment(gir::Format::RG16Float, "velocity"),
-  };
 
   module //
     .begin_rendering(
@@ -355,8 +376,6 @@ static auto decode_visbuffer(
     .push_constants(PushConstants(0_u64, 0_u64, 0_u32))
     .draw(3, 1)
     .end_rendering();
-
-  return gbuffer;
 }
 
 static auto draw_debug_view(
@@ -415,6 +434,7 @@ RendererInstance::~RendererInstance() {
   render_context.free(mesh_instances_buffer);
   render_context.free(transforms_buffer);
   render_context.free(previous_transforms_buffer);
+  render_context.free(exposure_buffer);
 }
 
 auto RendererInstance::update_camera(this RendererInstance& self, const RendererCVar& cvar) -> void {
@@ -422,12 +442,14 @@ auto RendererInstance::update_camera(this RendererInstance& self, const Renderer
 
   // the override wins, then the last active camera, then the last one of any
   auto found = option<CameraComponent>();
+  auto found_entity = flecs::entity_t{0};
   auto is_override_found = false;
   self.scene.world.each(
-    [&self, &found, &is_override_found](flecs::entity entity, const CameraComponent& component) -> void {
+    [&self, &found, &found_entity, &is_override_found](flecs::entity entity, const CameraComponent& component) -> void {
       const auto is_override = self.camera_override != 0 && entity.id() == self.camera_override;
       if (is_override || (!is_override_found && (component.active || !found || !found->active))) {
         found = component;
+        found_entity = entity.id();
         is_override_found = is_override;
       }
     }
@@ -438,6 +460,9 @@ auto RendererInstance::update_camera(this RendererInstance& self, const Renderer
   }
 
   const auto previous = self.camera.value_or(GPU::Camera{});
+  self.is_camera_cut = found_entity != self.camera_entity ||
+                       glm::distance(found->position, glm::vec3(previous.position)) > CAMERA_CUT_DISTANCE;
+  self.camera_entity = found_entity;
   const auto projection = found->get_projection_matrix();
   const auto view = found->get_view_matrix();
   auto camera = GPU::Camera{
@@ -474,6 +499,116 @@ auto RendererInstance::update_camera(this RendererInstance& self, const Renderer
       .near_clip = camera.near_clip,
     };
   }
+}
+
+auto RendererInstance::update_lighting(this RendererInstance& self, const RendererCVar& cvar) -> void {
+  ZoneScoped;
+
+  auto& lighting = self.lighting;
+  lighting.sun = nullopt;
+  lighting.lights.clear();
+  self.scene.world.each([&self, &lighting](flecs::entity entity, const LightComponent& component) -> void {
+    const auto world = self.scene.get_resolved_world_transform(entity);
+    const auto forward = glm::normalize(glm::mat3(world) * glm::vec3(0.0f, 0.0f, -1.0f));
+    if (component.type == LightComponent::LightType::Directional) {
+      lighting.sun = GPU::DirectionalLight{
+        .color = component.color,
+        .intensity = component.intensity,
+        .direction = forward,
+      };
+      return;
+    }
+
+    const auto is_spot = component.type == LightComponent::LightType::Spot;
+    lighting.lights.push_back({
+      .position = glm::vec3(world[3]),
+      .intensity = component.intensity,
+      .color = component.color,
+      .range = component.radius,
+      .direction = is_spot ? forward : glm::vec3(0.0f),
+      .inner_cone_angle = component.inner_cone_angle,
+      .outer_cone_angle = component.outer_cone_angle,
+      .kind = is_spot ? GPU::LightKind::Spot : GPU::LightKind::Point,
+    });
+  });
+
+  if (lighting.lights.size() > GPU::MAX_LIGHTS) {
+    if (!self.has_warned_light_limit) {
+      OX_LOG_WARN("The scene has {} lights, only {} of them are drawn.", lighting.lights.size(), GPU::MAX_LIGHTS);
+      self.has_warned_light_limit = true;
+    }
+
+    lighting.lights.resize(GPU::MAX_LIGHTS);
+  }
+
+  lighting.atmosphere = nullopt;
+  self.scene.world.each([&lighting](const AtmosphereComponent& component) -> void {
+    lighting.atmosphere = to_gpu_atmosphere(component);
+  });
+  if (lighting.atmosphere && !self.atmosphere_images.create()) {
+    lighting.atmosphere = nullopt;
+  }
+
+  lighting.sky = nullopt;
+  self.scene.world.each([&lighting](const SkyComponent& component) -> void {
+    lighting.sky = GPU::Sky{
+      .solid_color = component.solid_color,
+      .ambient_color = component.ambient_color,
+      .has_texture = static_cast<bool>(component.texture) ? 1_u32 : 0_u32,
+    };
+  });
+
+  lighting.is_background_transparent = cvar.cvar_transparent_background.as_bool();
+}
+
+auto RendererInstance::update_post_process(this RendererInstance& self, const RendererCVar& cvar) -> void {
+  ZoneScoped;
+
+  self.post_process = PostProcess{
+    .settings = {.exposure = cvar.cvar_exposure.get()},
+    .is_background_transparent = cvar.cvar_transparent_background.as_bool(),
+  };
+  self.scene.world.each([&self](const TonemappingComponent& component) -> void {
+    self.post_process.tonemap_type = component.tonemap_type;
+    self.post_process.settings.filmic = {
+      .max_brightness = component.max_brightness,
+      .contrast = component.contrast,
+      .linear_start = component.linear_start,
+      .linear_length = component.linear_length,
+      .black_tightness = component.black_tightness,
+      .pedestal = component.pedestal,
+      .hue_preservation = component.hue_preservation,
+    };
+  });
+
+  self.eye_adaptation = nullopt;
+  self.scene.world.each([&self](const AutoExposureComponent& component) -> void {
+    self.eye_adaptation = GPU::EyeAdaptationSettings{
+      .min_exposure = component.min_exposure,
+      .max_exposure = component.max_exposure,
+      .adaptation_speed = component.adaptation_speed,
+      // it scales the luminance inside a log, so zero or less would turn the frame into NaN
+      .ev100_bias = std::max(component.ev100_bias, 1e-3f),
+    };
+  });
+  if (!self.eye_adaptation || !self.exposure_buffer.is_null()) {
+    return;
+  }
+
+  // written once from here and only by the GPU after
+  const auto buffer = App::get_rendercontext().allocator().allocate_buffer({
+    .size = sizeof(GPU::HistogramLuminance),
+    .usage = gir::BufferUsage::Storage | gir::BufferUsage::Uniform,
+    .location = gir::MemoryLocation::CpuToGpu,
+    .name = "exposure",
+  });
+  if (!buffer || !buffer->write(0, gir::bytes_of(GPU::HistogramLuminance{}))) {
+    OX_LOG_ERROR("Failed to allocate the exposure buffer, the scene keeps a fixed exposure.");
+    self.eye_adaptation = nullopt;
+    return;
+  }
+
+  self.exposure_buffer = *buffer;
 }
 
 auto RendererInstance::upload_scene(this RendererInstance& self, const RendererInstanceUpdateInfo& info) -> bool {
@@ -538,8 +673,12 @@ auto RendererInstance::update(
 
   self.debug_view = to_shown_view(static_cast<GPU::DebugView>(cvar.cvar_debug_view.get()));
   self.update_camera(cvar);
+  self.update_lighting(cvar);
+  self.update_post_process(cvar);
   self.mesh_instance_count = info.mesh_instance_count;
   self.max_meshlet_instance_count = info.max_meshlet_instance_count;
+  // what loaded after the renderer's own update, like the model of a thumbnail, isn't in the buffer yet
+  App::mod<Renderer>().sync_materials();
   self.is_uploaded = self.upload_scene(info);
 }
 
@@ -553,46 +692,79 @@ auto RendererInstance::render(
   module.clear(target, gir::ClearValue::color(0.0f, 0.0f, 0.0f, 1.0f));
 
   const auto& materials_buffer = App::mod<Renderer>().materials_buffer;
-  const auto has_geometry = self.is_uploaded && self.mesh_instance_count != 0 && self.max_meshlet_instance_count != 0;
-  if (!self.camera || !has_geometry || materials_buffer.is_null()) {
+  const auto has_geometry = self.is_uploaded && self.mesh_instance_count != 0 && self.max_meshlet_instance_count != 0 &&
+                            !materials_buffer.is_null();
+  const auto is_lit = self.debug_view == GPU::DebugView::None;
+  // without geometry there is still a sky, but no debug view of it
+  if (!self.camera || (!has_geometry && !is_lit)) {
     return;
   }
 
   auto& render_context = App::get_rendercontext();
   const auto extent = module.image_info(target).extent;
-  const auto resolution = glm::vec2(extent.width, extent.height);
+  const auto is_counting_overdraw = self.debug_view == GPU::DebugView::Overdraw;
 
   auto camera = *self.camera;
-  camera.resolution = resolution;
-  auto cull_camera = self.cull_camera;
-  cull_camera.resolution = resolution;
-  cull_camera.mesh_instance_count = self.mesh_instance_count;
-  cull_camera.meshlet_instance_capacity = self.max_meshlet_instance_count;
+  camera.resolution = glm::vec2(extent.width, extent.height);
+  const auto camera_buffer = filled_buffer(module, gir::BufferUsage::Uniform, camera, "camera");
+  const auto visbuffer = create_visbuffer(module, extent, is_counting_overdraw);
+  const auto gbuffer = create_gbuffer(module, extent);
 
-  const auto instances_size = static_cast<u64>(self.mesh_instance_count) * sizeof(GPU::MeshInstance);
-  const auto scene = SceneValues{
-    .camera = filled_buffer(module, gir::BufferUsage::Uniform, camera, "camera"),
-    .meshes = module.import_buffer(self.meshes_buffer, gir::Access::MemoryRead),
-    .mesh_instances = module.transient_buffer({
-      .size = instances_size,
-      .usage = gir::BufferUsage::Storage | gir::BufferUsage::TransferDst,
-      .location = gir::MemoryLocation::GpuOnly,
-      .name = "view mesh instances",
-    }),
-    .transforms = module.import_buffer(self.transforms_buffer, gir::Access::MemoryRead),
-    .previous_transforms = module.import_buffer(self.previous_transforms_buffer, gir::Access::MemoryRead),
-    .materials = module.import_buffer(materials_buffer, gir::Access::MemoryRead),
-  };
-  module.copy_buffer(
-    module.import_buffer(self.mesh_instances_buffer, gir::Access::MemoryRead),
-    scene.mesh_instances,
-    {.size = instances_size}
+  if (has_geometry) {
+    auto cull_camera = self.cull_camera;
+    cull_camera.resolution = camera.resolution;
+    cull_camera.mesh_instance_count = self.mesh_instance_count;
+    cull_camera.meshlet_instance_capacity = self.max_meshlet_instance_count;
+
+    const auto instances_size = static_cast<u64>(self.mesh_instance_count) * sizeof(GPU::MeshInstance);
+    const auto scene = SceneValues{
+      .camera = camera_buffer,
+      .meshes = module.import_buffer(self.meshes_buffer, gir::Access::MemoryRead),
+      .mesh_instances = module.transient_buffer({
+        .size = instances_size,
+        .usage = gir::BufferUsage::Storage | gir::BufferUsage::TransferDst,
+        .location = gir::MemoryLocation::GpuOnly,
+        .name = "view mesh instances",
+      }),
+      .transforms = module.import_buffer(self.transforms_buffer, gir::Access::MemoryRead),
+      .previous_transforms = module.import_buffer(self.previous_transforms_buffer, gir::Access::MemoryRead),
+      .materials = module.import_buffer(materials_buffer, gir::Access::MemoryRead),
+    };
+    module.copy_buffer(
+      module.import_buffer(self.mesh_instances_buffer, gir::Access::MemoryRead),
+      scene.mesh_instances,
+      {.size = instances_size}
+    );
+
+    const auto visible = cull_geometry(module, render_context, scene, cull_camera);
+    draw_visbuffer(module, render_context, scene, visible, visbuffer, is_counting_overdraw);
+    decode_visbuffer(module, render_context, scene, visible, visbuffer, gbuffer);
+    if (!is_lit) {
+      draw_debug_view(module, render_context, scene, visible, visbuffer, gbuffer, target, self.debug_view);
+      return;
+    }
+  }
+
+  const auto color = draw_lighting(
+    module,
+    render_context,
+    self.lighting,
+    self.atmosphere_images,
+    camera,
+    camera_buffer,
+    visbuffer.depth,
+    gbuffer
   );
 
-  const auto visible = cull_geometry(module, render_context, scene, cull_camera);
-  const auto visbuffer =
-    draw_visbuffer(module, render_context, scene, visible, extent, self.debug_view == GPU::DebugView::Overdraw);
-  const auto gbuffer = decode_visbuffer(module, render_context, scene, visible, visbuffer, extent);
-  draw_debug_view(module, render_context, scene, visible, visbuffer, gbuffer, target, self.debug_view);
+  auto exposure = gir::ValueId::Invalid;
+  if (self.eye_adaptation) {
+    // a cut opens at the exposure it needs, easing over from the last shot would start it too dark or too bright
+    const auto delta_time = static_cast<f32>(App::get_timestep().get_seconds());
+    const auto adaptation = self.is_camera_cut ? 1.0f
+                                               : 1.0f - std::exp(-self.eye_adaptation->adaptation_speed * delta_time);
+    exposure = adapt_exposure(module, render_context, color, self.exposure_buffer, *self.eye_adaptation, adaptation);
+  }
+
+  draw_tonemap(module, render_context, color, exposure, target, self.post_process);
 }
 } // namespace ox

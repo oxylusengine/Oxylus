@@ -9,6 +9,8 @@
 #include "Asset/Model.hpp"
 #include "Core/Option.hpp"
 #include "Render/Fwd.hpp"
+#include "Render/Passes/Lighting.hpp"
+#include "Render/Passes/PostProcess.hpp"
 #include "Scene/SceneGPU.hpp"
 
 // repeating the alias avoids dragging flecs.h into every consumer of this header
@@ -85,11 +87,26 @@ private:
 
   // empty when the scene has no camera to look through
   option<GPU::Camera> camera = nullopt;
+  flecs::entity_t camera_entity = 0;
+  // whether the camera shows another place than it did last frame, instead of having moved
+  bool is_camera_cut = false;
   // what culling looks through, left behind by the camera while the culling frustum is frozen
   GPU::CullCamera cull_camera = {};
   GPU::DebugView debug_view = GPU::DebugView::None;
 
+  SceneLighting lighting = {};
+  AtmosphereImages atmosphere_images = {};
+  bool has_warned_light_limit = false;
+
+  PostProcess post_process = {};
+  // empty while the exposure is fixed
+  option<GPU::EyeAdaptationSettings> eye_adaptation = nullopt;
+  // what `adapt_exposure` keeps, made once a scene asks for it
+  gir::Buffer exposure_buffer = {};
+
   auto update_camera(this RendererInstance& self, const RendererCVar& cvar) -> void;
+  auto update_lighting(this RendererInstance& self, const RendererCVar& cvar) -> void;
+  auto update_post_process(this RendererInstance& self, const RendererCVar& cvar) -> void;
   auto upload_scene(this RendererInstance& self, const RendererInstanceUpdateInfo& info) -> bool;
 };
 } // namespace ox

@@ -8,7 +8,6 @@
 
 namespace ox::GPU {
 enum class TransformID : u64 { Invalid = ~0_u64 };
-enum class LightID : u64 { Invalid = ~0_u64 };
 
 struct Transforms {
   glm::mat4 world = {};

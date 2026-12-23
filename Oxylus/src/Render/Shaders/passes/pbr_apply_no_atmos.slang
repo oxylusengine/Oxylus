@@ -27,8 +27,12 @@ func fs_main(
         return f32x4(0.0);
     }
 
-    if ((scene_flags & SceneFlags::HasSky) != 0 && depth == 0.0) {
-      return sky.has_texture != 0 ? f32x4(1.0) : f32x4(sky.solid_color);
+    if (depth == 0.0) {
+        if ((scene_flags & SceneFlags::HasSky) == 0) {
+            return f32x4(0.0, 0.0, 0.0, 1.0);
+        }
+
+        return sky.has_texture != 0 ? f32x4(1.0) : f32x4(sky.solid_color);
     }
 
     let world_position = camera.unproject_uv(input.tex_coord, depth);
@@ -60,7 +64,8 @@ func fs_main(
     let roughness = clamp(metallic_roughness.g, 0.045, 1.0);
 
     let baked_occlusion = albedo_occlusion.a;
-    let screen_space_occlusion = gtao_image.Load(pixel_pos).r;
+    let has_gtao = (scene_flags & SceneFlags::HasGTAO) != 0;
+    let screen_space_occlusion = has_gtao ? gtao_image.Load(pixel_pos).r : 1.0;
     let occlusion = baked_occlusion * screen_space_occlusion;
 
     let V = normalize(camera.position.xyz - world_position);
@@ -103,11 +108,8 @@ func fs_main(
     }
 
     var color = material_surface_color + indirect_illuminance + emission;
-    if (depth != 0.0) {
-        lighting_point_spot(
-            make_lighting_resources(lighting, lights, light_grid, vsm_pointspot_views, vsm_clipmaps),
-            input.tex_coord, depth, world_position, N, V, smooth_normal, albedo_color, metallic, brdf_params, color);
-    }
-
+    lighting_point_spot(
+        make_lighting_resources(lighting, lights, light_grid, vsm_pointspot_views, vsm_clipmaps),
+        input.tex_coord, depth, world_position, N, V, smooth_normal, albedo_color, metallic, brdf_params, color);
     return f32x4(color, 1.0);
 }
