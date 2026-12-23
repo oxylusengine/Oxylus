@@ -10,8 +10,8 @@ cover what the engine builds on it.
 - `TestGameFrameGPU` runs a scene through `App::render_scene`, the frame a shipped game draws.
 - `TestSceneRenderGPU` draws small scenes and reads the pixels back: depth, culling, every debug view, that edits to the
   scene reach the GPU, what the sun, lights, sky, atmosphere, ambient occlusion and eye adaptation do to it, that cached
-  shadows look the same as freshly drawn ones, that occlusion culling leaves out what is hidden without changing a
-  pixel, and that a target may have any size.
+  shadows look the same as freshly drawn ones, that contact shadows find what those miss, that occlusion culling leaves
+  out what is hidden without changing a pixel, and that a target may have any size.
 - `TestHiZGPU` checks every level of the depth hierarchy that culls against the CPU, at sizes that aren't powers of two,
   tiny or much wider than high.
 - `TestRmlRenderGPU` (`tests/UI`) and `TestModelLoadGPU` (`tests/Asset`) read back what the UI draws and what the model

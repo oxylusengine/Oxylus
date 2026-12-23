@@ -32,6 +32,11 @@ struct SceneLighting {
   std::vector<GPU::Light> lights = {};
   // the entity of every one of those that casts a shadow, 0 for the others
   std::vector<u64> shadow_casters = {};
+  // how a light with contact shadows looks through the depth for casters too small or too close for its shadow map.
+  // Empty when they are turned off, whatever the strengths say
+  option<GPU::ContactShadowTraceSettings> contact_shadows = nullopt;
+  // from 0 to 1, a point or spot light has its own in GPU::Light
+  f32 sun_contact_shadow_strength = 0.0f;
   // the background and the ambient light. The atmosphere wins over the sky, and with neither the background is black
   option<GPU::Atmosphere> atmosphere = nullopt;
   option<GPU::Sky> sky = nullopt;

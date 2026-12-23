@@ -270,6 +270,41 @@ auto upload_lights(
   return values;
 }
 
+// how much of the sun reaches every pixel past what the depth shows close to it
+static auto trace_sun_contact_shadows(
+  gir::Module& module,
+  const RenderContext& render_context,
+  const GPU::ContactShadowTraceSettings& settings,
+  const GPU::DirectionalLight& sun,
+  const GPU::Camera& camera,
+  gir::ValueId depth
+) -> gir::ValueId {
+  ZoneScoped;
+
+  const auto visibility = module.transient_image({
+    .extent = module.image_info(depth).extent,
+    .format = gir::Format::R8Unorm,
+    .usage = gir::ImageUsage::Storage | gir::ImageUsage::Sampled,
+    .name = "sun contact visibility",
+  });
+  // the depth is drawn with the jitter, but the matrix doesn't have it
+  auto light_clip = camera.projection_view * glm::vec4(sun.direction, 0.0f);
+  const auto jitter = 2.0f * camera.temporalaa_jitter / camera.resolution * light_clip.w;
+  light_clip += glm::vec4(jitter, 0.0f, 0.0f);
+
+  module //
+    .begin_compute({{depth, gir::Access::ComputeSampled}, {visibility, gir::Access::ComputeWrite}})
+    .with_name("sun contact shadows")
+    .bind_compute_pipeline(render_context.pipeline("contact_shadows"))
+    .bind_image(0, 0, depth)
+    .bind_image(0, 1, visibility)
+    .push_constants(GPU::ContactShadowSettings{.light_clip = light_clip, .trace = settings})
+    .dispatch_invocations_per_pixel(visibility)
+    .end_compute();
+
+  return visibility;
+}
+
 auto draw_lighting(
   gir::Module& module,
   RenderContext& render_context,
@@ -301,6 +336,17 @@ auto draw_lighting(
   if (ambient_occlusion != gir::ValueId::Invalid) {
     flags |= GPU::SceneFlags::HasGTAO;
   }
+  const auto has_sun_contact_shadows = lighting.contact_shadows && lighting.sun_contact_shadow_strength > 0.0f;
+  if (has_sun_contact_shadows) {
+    flags |= GPU::SceneFlags::HasContactShadows;
+  }
+  // the lighting pass traces the ones of point and spot lights itself
+  const auto has_contact_shadow = [](const GPU::Light& light) -> bool {
+    return light.contact_shadow_strength > 0.0f;
+  };
+  if (lighting.contact_shadows && std::ranges::any_of(lighting.lights, has_contact_shadow)) {
+    flags |= GPU::SceneFlags::HasLocalContactShadows;
+  }
 
   // the shaders normalize the direction even when there is no sun
   const auto sun = lighting.sun.value_or(
@@ -317,6 +363,8 @@ auto draw_lighting(
       .base_ambient_color = BASE_AMBIENT_COLOR,
       .light_count = lights.count,
       .light_grid_origin = lights.grid_origin,
+      .contact_shadows = lighting.contact_shadows.value_or(GPU::ContactShadowTraceSettings{}),
+      .sun_contact_shadow_strength = lighting.sun_contact_shadow_strength,
     },
     "lighting"
   );
@@ -354,6 +402,11 @@ auto draw_lighting(
   if (ambient_occlusion == gir::ValueId::Invalid) {
     ambient_occlusion = white;
   }
+  auto contact_visibility = white;
+  if (has_sun_contact_shadows) {
+    contact_visibility =
+      trace_sun_contact_shadows(module, render_context, *lighting.contact_shadows, sun, camera, depth);
+  }
 
   const auto color = module.transient_image({
     .extent = module.image_info(depth).extent,
@@ -370,6 +423,7 @@ auto draw_lighting(
     {gbuffer.emissive, gir::Access::FragmentSampled},
     {gbuffer.metallic_roughness, gir::Access::FragmentSampled},
     {ambient_occlusion, gir::Access::FragmentSampled},
+    {contact_visibility, gir::Access::FragmentSampled},
     {no_pages, gir::Access::FragmentSampled},
     {white, gir::Access::FragmentSampled},
     {camera_buffer, gir::Access::FragmentUniformRead},
@@ -425,7 +479,7 @@ auto draw_lighting(
     .bind_image(0, 10, shadows ? shadows->sun_pages : no_pages)
     .bind_image(0, 11, shadows ? shadows->pointspot_pages : no_pages)
     .bind_image(0, 12, shadows ? shadows->physical_pages : white)
-    .bind_image(0, 17, white)
+    .bind_image(0, 17, contact_visibility)
     .specialize_constant(0, std::to_underlying(flags))
     .specialize_constant(1, shadows && shadows->has_sun ? 1_u32 : 0_u32)
     .push_constant_address(0, background)

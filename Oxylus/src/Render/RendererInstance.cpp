@@ -383,11 +383,16 @@ auto RendererInstance::update_lighting(this RendererInstance& self, const Render
   auto& lighting = self.lighting;
   lighting.sun = nullopt;
   lighting.sun_shadow = nullopt;
+  lighting.sun_contact_shadow_strength = 0.0f;
   lighting.lights.clear();
   lighting.shadow_casters.clear();
   self.scene.world.each([&self, &lighting](flecs::entity entity, const LightComponent& component) -> void {
     const auto world = self.scene.get_resolved_world_transform(entity);
     const auto forward = glm::normalize(glm::mat3(world) * glm::vec3(0.0f, 0.0f, -1.0f));
+    const auto* contact_shadows = entity.try_get<ContactShadowsComponent>();
+    const auto contact_shadow_strength = component.cast_shadows && contact_shadows
+                                           ? std::clamp(contact_shadows->strength, 0.0f, 1.0f)
+                                           : 0.0f;
     if (component.type == LightComponent::LightType::Directional) {
       lighting.sun = GPU::DirectionalLight{
         .color = component.color,
@@ -401,6 +406,7 @@ auto RendererInstance::update_lighting(this RendererInstance& self, const Render
           .clipmap_selection_bias = component.clipmap_selection_bias,
         };
       }
+      lighting.sun_contact_shadow_strength = contact_shadow_strength;
       return;
     }
 
@@ -414,6 +420,7 @@ auto RendererInstance::update_lighting(this RendererInstance& self, const Render
       .inner_cone_angle = component.inner_cone_angle,
       .outer_cone_angle = component.outer_cone_angle,
       .kind = is_spot ? GPU::LightKind::Spot : GPU::LightKind::Point,
+      .contact_shadow_strength = contact_shadow_strength,
     });
     lighting.shadow_casters.push_back(component.cast_shadows ? entity.id() : 0);
   });
@@ -601,6 +608,29 @@ auto RendererInstance::update_occlusion_culling(this RendererInstance& self, con
   self.is_meshlet_visibility_cleared = false;
 }
 
+auto RendererInstance::update_contact_shadows(this RendererInstance& self, const RendererCVar& cvar) -> void {
+  ZoneScoped;
+
+  self.lighting.contact_shadows = nullopt;
+  const auto length = cvar.cvar_contact_shadows_length.get();
+  const auto thickness = cvar.cvar_contact_shadows_thickness.get();
+  const auto is_enabled = cvar.cvar_contact_shadows_enabled.as_bool() && length > 0.0f && thickness > 0.0f;
+  if (!is_enabled || !self.camera || !self.has_geometry) {
+    return;
+  }
+
+  // enough of it to tell how far apart two depths are, whatever the projection
+  const auto& inverse = self.camera->inv_projection;
+  const auto determinant = inverse[2][2] * inverse[3][3] - inverse[3][2] * inverse[2][3];
+  constexpr auto MAX_STEPS = static_cast<i32>(GPU::CONTACT_SHADOW_MAX_STEPS);
+  self.lighting.contact_shadows = GPU::ContactShadowTraceSettings{
+    .depth_unpack = {inverse[2][3], inverse[3][3], std::abs(determinant)},
+    .length_ws = length,
+    .thickness = thickness,
+    .steps = static_cast<u32>(std::clamp(cvar.cvar_contact_shadows_steps.get(), 1, MAX_STEPS)),
+  };
+}
+
 auto RendererInstance::update_shadows(
   this RendererInstance& self, const RendererInstanceUpdateInfo& info, const RendererCVar& cvar
 ) -> void {
@@ -655,6 +685,7 @@ auto RendererInstance::update(
   self.has_geometry = self.is_uploaded && info.mesh_instance_count != 0 && info.max_meshlet_instance_count != 0 &&
                       !App::mod<Renderer>().materials_buffer.is_null();
   self.update_occlusion_culling(cvar);
+  self.update_contact_shadows(cvar);
   self.update_shadows(info, cvar);
 }
 

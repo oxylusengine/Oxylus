@@ -833,6 +833,76 @@ TEST_F(SceneLightingGPU, PointAndSpotLightsCastShadows) {
   }
 }
 
+// the caster is left out of the shadow maps, so what is dark next to it was found in the depth. It ends between the
+// pixels 25 and 26 and is 0.2 units in front of the wall
+TEST_F(SceneLightingGPU, ContactShadowsFindWhatTheShadowMapsMiss) {
+  constexpr auto SHADOWED = glm::uvec2(24, 32);
+  constexpr auto OPEN = glm::uvec2(10, 32);
+
+  auto& cvar = scene->renderer_cvar;
+  cvar.cvar_contact_shadows_length.set(1.0f);
+  cvar.cvar_contact_shadows_thickness.set(0.5f);
+  auto caster = add_wall_and_caster({0.0f, 0.0f, -4.8f}, 1.0f);
+  caster.get_mut<MeshComponent>().cast_shadows = false;
+  caster.modified<MeshComponent>();
+
+  const auto sun = LightComponent{.type = LightComponent::LightType::Directional, .intensity = glm::pi<f32>()};
+  const auto point = LightComponent{
+    .type = LightComponent::LightType::Point,
+    .color = glm::vec3(1.0f),
+    .intensity = 100.0f,
+    .radius = 20.0f,
+  };
+  for (const auto& component : {sun, point}) {
+    SCOPED_TRACE(std::to_underlying(component.type));
+    // both light the wall from the right
+    auto light = add_light(component, {3.0f, 0.0f, -4.0f}, {2.0f, 0.0f, 1.0f});
+    const auto without = draw_frame();
+    const auto lit = without.at(SHADOWED.x, SHADOWED.y);
+    EXPECT_GT(lit[0], 60);
+
+    light.set<ContactShadowsComponent>({});
+    const auto full = draw_frame();
+    EXPECT_TRUE(is_near(full.at(SHADOWED.x, SHADOWED.y), BLACK));
+    EXPECT_TRUE(is_near(full.at(OPEN.x, OPEN.y), without.at(OPEN.x, OPEN.y)));
+    EXPECT_TRUE(is_near(full.at(32, 32), without.at(32, 32)));
+
+    light.set<ContactShadowsComponent>({.strength = 0.5f});
+    const auto half = draw_frame().at(SHADOWED.x, SHADOWED.y);
+    EXPECT_GT(half[0], 30);
+    EXPECT_LT(half[0], lit[0] - 10);
+
+    light.set<ContactShadowsComponent>({});
+    cvar.cvar_contact_shadows_enabled.set(0);
+    EXPECT_TRUE(is_near(draw_frame().at(SHADOWED.x, SHADOWED.y), lit));
+    cvar.cvar_contact_shadows_enabled.set(1);
+
+    // a light without shadows has none of these either
+    light.get_mut<LightComponent>().cast_shadows = false;
+    light.modified<LightComponent>();
+    EXPECT_TRUE(is_near(draw_frame().at(SHADOWED.x, SHADOWED.y), lit));
+    light.destruct();
+  }
+}
+
+TEST_F(SceneLightingGPU, ContactShadowsWorkForAnOrthographicCamera) {
+  auto& cvar = scene->renderer_cvar;
+  cvar.cvar_contact_shadows_length.set(1.0f);
+  cvar.cvar_contact_shadows_thickness.set(0.5f);
+  camera.set<CameraComponent>({.projection = CameraComponent::Orthographic, .zoom = 5.0f});
+  auto caster = add_wall_and_caster({0.0f, 0.0f, -4.8f}, 1.0f);
+  caster.get_mut<MeshComponent>().cast_shadows = false;
+  caster.modified<MeshComponent>();
+  auto sun = add_sun({2.0f, 0.0f, 1.0f}, glm::pi<f32>());
+
+  const auto without = draw_frame();
+  EXPECT_GT(without.at(24, 32)[0], 60);
+  sun.set<ContactShadowsComponent>({});
+  const auto with = draw_frame();
+  EXPECT_TRUE(is_near(with.at(24, 32), BLACK));
+  EXPECT_TRUE(is_near(with.at(10, 32), without.at(10, 32)));
+}
+
 // pages stay for as long as nothing moves in them, which must never show
 TEST_F(SceneLightingGPU, CachedShadowsLookLikeFreshOnes) {
   auto caster = add_wall_and_caster({2.0f, 0.0f, -3.0f}, 0.5f);
