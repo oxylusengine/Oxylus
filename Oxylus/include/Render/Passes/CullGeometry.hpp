@@ -53,6 +53,13 @@ struct VisibleGeometry {
   gir::ValueId draw_command = gir::ValueId::Invalid;
 };
 
+// the first of two draws, with what the second needs to go on from there
+struct EarlyGeometry {
+  VisibleMeshes meshes = {};
+  VisibleMeshlets meshlets = {};
+  VisibleGeometry visible = {};
+};
+
 auto cull_meshes(
   gir::Module& module,
   const RenderContext& render_context,
@@ -61,8 +68,9 @@ auto cull_meshes(
   GPU::CullFlag flags
 ) -> VisibleMeshes;
 
-// empty, for the pass that culls meshlets to fill
+// both empty, for the passes that cull meshlets and triangles to fill
 auto create_visible_meshlets(gir::Module& module, const SceneValues& scene) -> VisibleMeshlets;
+auto create_visible_indices(gir::Module& module, const SceneValues& scene) -> gir::ValueId;
 
 auto cull_triangles(
   gir::Module& module,
@@ -70,6 +78,7 @@ auto cull_triangles(
   const SceneValues& scene,
   const VisibleMeshes& meshes,
   const VisibleMeshlets& meshlets,
+  gir::ValueId indices,
   const GPU::CullCamera& cull_camera,
   GPU::CullFlag flags
 ) -> VisibleGeometry;
@@ -77,5 +86,32 @@ auto cull_triangles(
 // all three steps for a camera, which picks the LODs too
 auto cull_geometry(
   gir::Module& module, const RenderContext& render_context, const SceneValues& scene, const GPU::CullCamera& cull_camera
+) -> VisibleGeometry;
+
+// a mip chain of the furthest depth, so one texel tells what is hidden behind everything it covers
+auto generate_hiz(gir::Module& module, RenderContext& render_context, gir::ValueId depth) -> gir::ValueId;
+
+// what was visible last frame. Drawing it first gives a depth that hides most of the rest.
+// `visibility` has a bit for every meshlet. It only decides which of the two draws one is in, so it may hold anything.
+// The shader wants an image to test against, but doesn't at this point, so `depth` is only there to be bound
+auto cull_early_geometry(
+  gir::Module& module,
+  RenderContext& render_context,
+  const SceneValues& scene,
+  const GPU::CullCamera& cull_camera,
+  gir::ValueId visibility,
+  gir::ValueId depth
+) -> EarlyGeometry;
+
+// what wasn't in `early` and isn't hidden behind it, so nothing shows up a frame late. Updates `visibility` for the
+// next frame, and reuses the indices of `early`, which has to be drawn by now
+auto cull_late_geometry(
+  gir::Module& module,
+  RenderContext& render_context,
+  const SceneValues& scene,
+  const GPU::CullCamera& cull_camera,
+  gir::ValueId visibility,
+  gir::ValueId hiz,
+  const EarlyGeometry& early
 ) -> VisibleGeometry;
 } // namespace ox

@@ -725,7 +725,7 @@ static auto mark_sun_pages(
   const SunValues& sun,
   const PageAllocator& allocator,
   const SceneValues& scene,
-  const VisibleGeometry& visible,
+  gir::ValueId meshlet_instances,
   const VisBuffer& visbuffer,
   const GBuffer& gbuffer
 ) -> void {
@@ -741,7 +741,7 @@ static auto mark_sun_pages(
        {sun.pages, gir::Access::ComputeRW},
        {allocator.state, gir::Access::ComputeRW},
        {visbuffer.ids, gir::Access::ComputeSampled},
-       {visible.meshlet_instances, gir::Access::ComputeRead},
+       {meshlet_instances, gir::Access::ComputeRead},
        {scene.mesh_instances, gir::Access::ComputeRead},
        {scene.meshes, gir::Access::ComputeRead},
        {scene.transforms, gir::Access::ComputeRead},
@@ -759,7 +759,7 @@ static auto mark_sun_pages(
     .bind_buffer(0, 6, allocator.state)
     .bind_image(0, 7, visbuffer.ids)
     .bind_image(0, 8, visbuffer.depth)
-    .bind_buffer(0, 9, visible.meshlet_instances)
+    .bind_buffer(0, 9, meshlet_instances)
     .bind_buffer(0, 10, scene.mesh_instances)
     .bind_buffer(0, 11, scene.meshes)
     .bind_buffer(0, 12, scene.transforms)
@@ -1080,7 +1080,16 @@ static auto draw_sun_pages(
     .dispatch_indirect(meshes.cull_meshlets_command)
     .end_compute();
 
-  const auto visible = cull_triangles(module, render_context, scene, meshes, meshlets, sun.cull_camera, CULL_FLAGS);
+  const auto visible = cull_triangles(
+    module,
+    render_context,
+    scene,
+    meshes,
+    meshlets,
+    create_visible_indices(module, scene),
+    sun.cull_camera,
+    CULL_FLAGS
+  );
 
   // the same triangles once for every clipmap that has something to draw
   constexpr auto COMMAND_SIZE = sizeof(GPU::DrawIndexedIndirectCommand);
@@ -1394,7 +1403,7 @@ auto draw_shadows(
   const SceneLighting& lighting,
   const LightValues& lights,
   const SceneValues& scene,
-  const VisibleGeometry& visible,
+  gir::ValueId meshlet_instances,
   const VisBuffer& visbuffer,
   const GBuffer& gbuffer,
   glm::vec3 camera_position
@@ -1449,7 +1458,7 @@ auto draw_shadows(
 
   if (has_sun) {
     invalidate_sun_pages(module, render_context, sun, scene, changed);
-    mark_sun_pages(module, render_context, sun, allocator, scene, visible, visbuffer, gbuffer);
+    mark_sun_pages(module, render_context, sun, allocator, scene, meshlet_instances, visbuffer, gbuffer);
   }
   if (has_pointspot) {
     invalidate_pointspot_pages(module, render_context, maps, pointspot, scene, changed);

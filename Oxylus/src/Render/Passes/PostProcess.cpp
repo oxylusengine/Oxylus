@@ -20,8 +20,8 @@ auto adapt_exposure(
   ZoneScoped;
 
   // tonemapping reads it last
-  const auto exposure = module.import_buffer(exposure_buffer, gir::Access::FragmentUniformRead);
-  const auto histogram = module.transient_buffer({
+  const auto last_exposure = module.import_buffer(exposure_buffer, gir::Access::FragmentUniformRead);
+  const auto empty_bins = module.transient_buffer({
     .size = GPU::HISTOGRAM_BIN_COUNT * sizeof(u32),
     .usage = gir::BufferUsage::Storage | gir::BufferUsage::TransferDst,
     .location = gir::MemoryLocation::GpuOnly,
@@ -29,34 +29,38 @@ auto adapt_exposure(
   });
   const auto extent = module.image_info(color).extent;
 
-  module.fill_buffer(histogram, 0)
-    .begin_compute({{color, gir::Access::ComputeSampled}, {histogram, gir::Access::ComputeRW}})
-    .with_name("luminance histogram")
-    .bind_compute_pipeline(render_context.pipeline("histogram_generate"))
-    .bind_image(0, 0, color)
-    .push_constant_address(0, histogram)
-    .push_constants_at(
-      sizeof(u64),
-      PushConstants(extent.width, extent.height, settings.min_exposure, settings.max_exposure)
-    )
-    .dispatch_invocations_per_pixel(color)
-    .end_compute();
+  const auto [metered, histogram] =
+    module.fill_buffer(empty_bins, 0)
+      .begin_compute({{color, gir::Access::ComputeSampled}, {empty_bins, gir::Access::ComputeRW}})
+      .with_name("luminance histogram")
+      .bind_compute_pipeline(render_context.pipeline("histogram_generate"))
+      .bind_image(0, 0, color)
+      .push_constant_address(0, empty_bins)
+      .push_constants_at(
+        sizeof(u64),
+        PushConstants(extent.width, extent.height, settings.min_exposure, settings.max_exposure)
+      )
+      .dispatch_invocations_per_pixel(color)
+      .end_compute();
 
-  module //
-    .begin_compute({{histogram, gir::Access::ComputeRead}, {exposure, gir::Access::ComputeRW}})
-    .with_name("adapt exposure")
-    .bind_compute_pipeline(render_context.pipeline("histogram_average"))
-    .bind_buffer(0, 0, histogram)
-    .bind_buffer(0, 1, exposure)
-    .push_constants(PushConstants(
-      static_cast<f32>(extent.width * extent.height),
-      settings.min_exposure,
-      settings.max_exposure - settings.min_exposure,
-      adaptation,
-      settings.ev100_bias
-    ))
-    .dispatch(1)
-    .end_compute();
+  const auto [bins, exposure] = module
+                                  .begin_compute({
+                                    {histogram, gir::Access::ComputeRead},
+                                    {last_exposure, gir::Access::ComputeRW},
+                                  })
+                                  .with_name("adapt exposure")
+                                  .bind_compute_pipeline(render_context.pipeline("histogram_average"))
+                                  .bind_buffer(0, 0, histogram)
+                                  .bind_buffer(0, 1, last_exposure)
+                                  .push_constants(PushConstants(
+                                    static_cast<f32>(extent.width * extent.height),
+                                    settings.min_exposure,
+                                    settings.max_exposure - settings.min_exposure,
+                                    adaptation,
+                                    settings.ev100_bias
+                                  ))
+                                  .dispatch(1)
+                                  .end_compute();
 
   return exposure;
 }

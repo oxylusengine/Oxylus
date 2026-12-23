@@ -97,6 +97,12 @@ private:
   GPU::CullCamera cull_camera = {};
   GPU::DebugView debug_view = GPU::DebugView::None;
 
+  // whether what is hidden behind something else is left out
+  bool is_culling_occlusion = false;
+  // a bit for every meshlet that was visible in the last frame which did
+  gir::Buffer meshlet_visibility_buffer = {};
+  bool is_meshlet_visibility_cleared = false;
+
   SceneLighting lighting = {};
   AtmosphereImages atmosphere_images = {};
   bool has_warned_light_limit = false;
@@ -116,6 +122,7 @@ private:
   auto update_lighting(this RendererInstance& self, const RendererCVar& cvar) -> void;
   auto update_post_process(this RendererInstance& self, const RendererCVar& cvar) -> void;
   auto upload_scene(this RendererInstance& self, const RendererInstanceUpdateInfo& info) -> bool;
+  auto update_occlusion_culling(this RendererInstance& self, const RendererCVar& cvar) -> void;
   auto update_shadows(this RendererInstance& self, const RendererInstanceUpdateInfo& info, const RendererCVar& cvar)
     -> void;
 };

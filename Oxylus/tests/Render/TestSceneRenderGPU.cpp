@@ -280,6 +280,100 @@ TEST_F(SceneRenderGPU, AFrozenCullingFrustumStaysBehind) {
   EXPECT_EQ(draw_frame().at(32, 32), GREEN);
 }
 
+TEST_F(SceneRenderGPU, WhatIsHiddenIsNotDrawn) {
+  auto& cvar = scene->renderer_cvar;
+  cvar.cvar_debug_view.set(std::to_underlying(GPU::DebugView::Overdraw));
+  auto front = add_square("front", {0.0f, 0.0f, -5.0f}, 4.0f, {0.0f, 1.0f, 0.0f});
+  draw_frame();
+  const auto drawn_once = draw_frame().at(32, 32);
+  front.destruct();
+
+  // from back to front, so every one of them passes the depth test when all are drawn
+  for (auto i = 0; i < 8; i++) {
+    add_square(fmt::format("hidden {}", i), {0.0f, 0.0f, -20.0f + static_cast<f32>(i)}, 1.0f, {1.0f, 0.0f, 0.0f});
+  }
+  front = add_square("front", {0.0f, 0.0f, -5.0f}, 4.0f, {0.0f, 1.0f, 0.0f});
+
+  cvar.cvar_culling_occlusion.set(0);
+  EXPECT_NE(draw_frame().at(32, 32), drawn_once);
+
+  // the first frame has no depth to test against and the second still draws what the first saw
+  cvar.cvar_culling_occlusion.set(1);
+  draw_frame();
+  draw_frame();
+  EXPECT_EQ(draw_frame().at(32, 32), drawn_once);
+
+  // the frame that uncovers them already shows them
+  cvar.cvar_debug_view.set(std::to_underlying(GPU::DebugView::Albedo));
+  EXPECT_EQ(draw_frame().at(32, 32), GREEN);
+  front.set<TransformComponent>({.position = {20.0f, 0.0f, -5.0f}});
+  EXPECT_EQ(draw_frame().at(32, 32), RED);
+}
+
+// what the camera sees says nothing about what is hidden from where the frustum stayed
+TEST_F(SceneRenderGPU, AFrozenCullingFrustumTestsNoOcclusion) {
+  add_square("near", {6.0f, 0.0f, -5.0f}, 1.5f, {0.0f, 1.0f, 0.0f});
+  add_square("far", {0.0f, 0.0f, -20.0f}, 3.0f, {1.0f, 0.0f, 0.0f});
+  EXPECT_EQ(draw_frame().at(32, 32), RED);
+
+  // the near one is now where the far one was on screen, and next to it
+  scene->renderer_cvar.cvar_freeze_culling_frustum.set(1);
+  camera.set<TransformComponent>({.position = {6.0f, 0.0f, 0.0f}});
+  for (auto i = 0; i < 4; i++) {
+    const auto frame = draw_frame();
+    EXPECT_EQ(frame.at(32, 32), GREEN);
+    EXPECT_EQ(frame.at(20, 32), RED);
+  }
+}
+
+// squares that pass in front of each other with gaps down to less than a pixel, seen by a camera that moves too
+TEST_F(SceneRenderGPU, OcclusionCullingNeverShows) {
+  constexpr auto SQUARE_COUNT = 150;
+  constexpr auto FRAME_COUNT = 40;
+
+  auto& cvar = scene->renderer_cvar;
+  cvar.cvar_debug_view.set(std::to_underlying(GPU::DebugView::MeshInstances));
+  auto squares = std::vector<flecs::entity>();
+  for (auto i = 0; i < SQUARE_COUNT; i++) {
+    const auto half_size = 0.1f + 0.35f * static_cast<f32>(i % 7);
+    squares.push_back(add_square(fmt::format("square {}", i), {}, half_size, {1.0f, 0.0f, 0.0f}));
+  }
+
+  const auto run = [&](bool is_culling) -> std::vector<Frame> {
+    cvar.cvar_culling_occlusion.set(is_culling ? 1 : 0);
+    auto frames = std::vector<Frame>();
+    for (auto frame = 0; frame < FRAME_COUNT; frame++) {
+      const auto time = static_cast<f32>(frame);
+      for (auto i = 0; i < SQUARE_COUNT; i++) {
+        const auto seed = static_cast<f32>(i);
+        squares[i].set<TransformComponent>({
+          .position = {
+            4.0f * std::sin(seed * 1.7f + time * 0.11f * static_cast<f32>(i % 3)),
+            4.0f * std::cos(seed * 2.3f + time * 0.07f * static_cast<f32>(i % 4)),
+            -3.0f - static_cast<f32>(i * 37 % 100) * 0.1f,
+          },
+        });
+      }
+      // a jump every now and then uncovers everything at once
+      const auto shift = frame % 10 == 9 ? 3.0f : 0.05f * time;
+      camera.set<TransformComponent>({
+        .position = {shift, 0.0f, 0.0f},
+        .rotation = glm::angleAxis(0.3f * std::sin(time * 0.4f), glm::vec3(0.0f, 1.0f, 0.0f)),
+      });
+      frames.push_back(draw_frame());
+    }
+
+    return frames;
+  };
+
+  const auto all = run(false);
+  const auto culled = run(true);
+  for (auto i = 0_sz; i < all.size(); i++) {
+    EXPECT_EQ(all[i].pixels, culled[i].pixels) << "in frame " << i;
+  }
+  EXPECT_NE(all.front().pixels, all.back().pixels);
+}
+
 TEST_F(SceneRenderGPU, NothingIsDrawnWithoutACamera) {
   add_square("square", {0.0f, 0.0f, -5.0f}, 1.5f, {1.0f, 0.0f, 0.0f});
   EXPECT_EQ(draw_frame().at(32, 32), RED);

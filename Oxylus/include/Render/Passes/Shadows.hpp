@@ -17,7 +17,6 @@ struct LightValues;
 struct SceneLighting;
 struct SceneValues;
 struct VisBuffer;
-struct VisibleGeometry;
 
 // how the shadow of the sun is split into clipmaps, each covering twice the width of the one before
 struct SunShadow {
@@ -106,7 +105,7 @@ auto draw_shadows(
   const SceneLighting& lighting,
   const LightValues& lights,
   const SceneValues& scene,
-  const VisibleGeometry& visible,
+  gir::ValueId meshlet_instances,
   const VisBuffer& visbuffer,
   const GBuffer& gbuffer,
   glm::vec3 camera_position

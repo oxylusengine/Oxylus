@@ -191,7 +191,7 @@ static auto decode_visbuffer(
   gir::Module& module,
   const RenderContext& render_context,
   const SceneValues& scene,
-  const VisibleGeometry& visible,
+  gir::ValueId meshlet_instances,
   const VisBuffer& visbuffer,
   const GBuffer& gbuffer
 ) -> void {
@@ -205,7 +205,7 @@ static auto decode_visbuffer(
        {gbuffer.metallic_roughness, gir::Access::ColorRW},
        {gbuffer.velocity, gir::Access::ColorRW},
        {visbuffer.ids, gir::Access::FragmentSampled},
-       {visible.meshlet_instances, gir::Access::FragmentRead},
+       {meshlet_instances, gir::Access::FragmentRead},
        {scene.camera, gir::Access::FragmentUniformRead},
        {scene.meshes, gir::Access::FragmentRead},
        {scene.mesh_instances, gir::Access::FragmentRead},
@@ -218,7 +218,7 @@ static auto decode_visbuffer(
     .set_viewport(0, gir::Rect2DSpec::framebuffer())
     .set_scissor(0, gir::Rect2DSpec::framebuffer())
     .bind_buffer(0, 0, scene.camera)
-    .bind_buffer(0, 1, visible.meshlet_instances)
+    .bind_buffer(0, 1, meshlet_instances)
     .bind_buffer(0, 2, scene.mesh_instances)
     .bind_buffer(0, 3, scene.meshes)
     .bind_buffer(0, 4, scene.transforms)
@@ -235,7 +235,7 @@ static auto draw_debug_view(
   gir::Module& module,
   RenderContext& render_context,
   const SceneValues& scene,
-  const VisibleGeometry& visible,
+  gir::ValueId meshlet_instances,
   const VisBuffer& visbuffer,
   const GBuffer& gbuffer,
   gir::ValueId target,
@@ -253,7 +253,7 @@ static auto draw_debug_view(
        {gbuffer.normal, gir::Access::FragmentSampled},
        {gbuffer.emissive, gir::Access::FragmentSampled},
        {gbuffer.metallic_roughness, gir::Access::FragmentSampled},
-       {visible.meshlet_instances, gir::Access::FragmentRead},
+       {meshlet_instances, gir::Access::FragmentRead},
        {scene.mesh_instances, gir::Access::FragmentRead},
        {scene.meshes, gir::Access::FragmentRead}}
     )
@@ -271,7 +271,7 @@ static auto draw_debug_view(
     .bind_image(0, 7, gbuffer.metallic_roughness)
     // ambient occlusion, which nothing computes yet and `to_shown_view` keeps from being read
     .bind_image(0, 8, gbuffer.albedo)
-    .bind_buffer(0, 9, visible.meshlet_instances)
+    .bind_buffer(0, 9, meshlet_instances)
     .bind_buffer(0, 10, scene.mesh_instances)
     .bind_buffer(0, 11, scene.meshes)
     .push_constants(PushConstants(std::to_underlying(view), OVERDRAW_HEATMAP_SCALE))
@@ -288,6 +288,7 @@ RendererInstance::~RendererInstance() {
   render_context.free(transforms_buffer);
   render_context.free(previous_transforms_buffer);
   render_context.free(exposure_buffer);
+  render_context.free(meshlet_visibility_buffer);
   shadow_maps.destroy();
 }
 
@@ -528,6 +529,35 @@ auto RendererInstance::upload_scene(this RendererInstance& self, const RendererI
          );
 }
 
+auto RendererInstance::update_occlusion_culling(this RendererInstance& self, const RendererCVar& cvar) -> void {
+  ZoneScoped;
+
+  // a frozen frustum looks from another place than the depth it would be tested against
+  self.is_culling_occlusion = self.has_geometry && cvar.cvar_culling_occlusion.as_bool() &&
+                              !cvar.cvar_freeze_culling_frustum.as_bool();
+  const auto size = ox::align_up(static_cast<u64>(self.max_meshlet_instance_count), 32_u64) / 8;
+  if (!self.is_culling_occlusion || self.meshlet_visibility_buffer.size >= size) {
+    return;
+  }
+
+  auto& render_context = App::get_rendercontext();
+  const auto grown = render_context.allocator().allocate_buffer({
+    .size = std::max(size, self.meshlet_visibility_buffer.size * 2),
+    .usage = gir::BufferUsage::Storage | gir::BufferUsage::TransferDst,
+    .location = gir::MemoryLocation::GpuOnly,
+    .name = "meshlet visibility",
+  });
+  if (!grown) {
+    OX_LOG_ERROR("Failed to allocate the meshlet visibility buffer ({}).", gir::to_string(grown.error()));
+    self.is_culling_occlusion = false;
+    return;
+  }
+
+  render_context.free(self.meshlet_visibility_buffer);
+  self.meshlet_visibility_buffer = *grown;
+  self.is_meshlet_visibility_cleared = false;
+}
+
 auto RendererInstance::update_shadows(
   this RendererInstance& self, const RendererInstanceUpdateInfo& info, const RendererCVar& cvar
 ) -> void {
@@ -577,6 +607,7 @@ auto RendererInstance::update(
   self.is_uploaded = self.upload_scene(info);
   self.has_geometry = self.is_uploaded && info.mesh_instance_count != 0 && info.max_meshlet_instance_count != 0 &&
                       !App::mod<Renderer>().materials_buffer.is_null();
+  self.update_occlusion_culling(cvar);
   self.update_shadows(info, cvar);
 }
 
@@ -627,11 +658,30 @@ auto RendererInstance::render(
     cull_camera.mesh_instance_count = scene.mesh_instance_count;
     cull_camera.meshlet_instance_capacity = scene.max_meshlet_instance_count;
 
-    const auto visible = cull_geometry(module, render_context, scene, cull_camera);
-    draw_visbuffer(module, render_context, scene, visible, visbuffer, is_counting_overdraw);
-    decode_visbuffer(module, render_context, scene, visible, visbuffer, gbuffer);
+    auto meshlet_instances = gir::ValueId::Invalid;
+    if (self.is_culling_occlusion) {
+      // only passes write it, so every module finds it the way culling leaves it
+      const auto visibility = module.import_buffer(self.meshlet_visibility_buffer, gir::Access::ComputeRW);
+      if (!self.is_meshlet_visibility_cleared) {
+        module.fill_buffer(visibility, 0);
+        self.is_meshlet_visibility_cleared = true;
+      }
+
+      const auto early = cull_early_geometry(module, render_context, scene, cull_camera, visibility, visbuffer.depth);
+      draw_visbuffer(module, render_context, scene, early.visible, visbuffer, is_counting_overdraw);
+      const auto hiz = generate_hiz(module, render_context, visbuffer.depth);
+      const auto late = cull_late_geometry(module, render_context, scene, cull_camera, visibility, hiz, early);
+      draw_visbuffer(module, render_context, scene, late, visbuffer, is_counting_overdraw);
+      meshlet_instances = early.meshes.meshlet_instances;
+    } else {
+      const auto visible = cull_geometry(module, render_context, scene, cull_camera);
+      draw_visbuffer(module, render_context, scene, visible, visbuffer, is_counting_overdraw);
+      meshlet_instances = visible.meshlet_instances;
+    }
+
+    decode_visbuffer(module, render_context, scene, meshlet_instances, visbuffer, gbuffer);
     if (!is_lit && !is_shadow_view) {
-      draw_debug_view(module, render_context, scene, visible, visbuffer, gbuffer, target, self.debug_view);
+      draw_debug_view(module, render_context, scene, meshlet_instances, visbuffer, gbuffer, target, self.debug_view);
       return;
     }
 
@@ -650,7 +700,7 @@ auto RendererInstance::render(
         self.lighting,
         lights,
         shadow_scene,
-        visible,
+        meshlet_instances,
         visbuffer,
         gbuffer,
         glm::vec3(camera.position)
