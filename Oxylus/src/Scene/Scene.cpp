@@ -382,6 +382,29 @@ static auto queue_mesh_instance_addition(Scene& scene, MeshInstanceID instance_i
   }
 }
 
+static auto get_mesh_aabb(const Model& model, usize mesh_index) -> AABB {
+  if (mesh_index >= model.gpu_meshes.size()) {
+    return {};
+  }
+
+  const auto& bounds = model.gpu_meshes[mesh_index].bounds;
+  return AABB::from_bounds(bounds.aabb_center, bounds.aabb_extent);
+}
+
+// the pages the shadow of a mesh that is gone was drawn into are found by its box
+static auto queue_removed_mesh_bounds(Scene& scene, const AABB& world_aabb) -> void {
+  scene.removed_mesh_bounds.push_back({.aabb_center = world_aabb.get_center(), .aabb_extent = world_aabb.get_size()});
+}
+
+// the gpu transform is what the shadow was last drawn with, and it may still be at the previous position if the mesh
+// moved this frame
+static auto queue_removed_mesh_bounds(Scene& scene, const AABB& baked_aabb, const GPU::Transforms& transform) -> void {
+  queue_removed_mesh_bounds(scene, baked_aabb.get_transformed(transform.world));
+  if (transform.previous_world != transform.world) {
+    queue_removed_mesh_bounds(scene, baked_aabb.get_transformed(transform.previous_world));
+  }
+}
+
 static auto is_skinned_gpu_mesh_instance(const Scene& scene, u32 gpu_index) -> bool {
   const auto skinned_index = scene.gpu_mesh_instances[gpu_index].skinned_instance_index;
   return skinned_index < scene.skinned_mesh_instances.size() &&
@@ -1194,24 +1217,15 @@ auto Scene::init(this Scene& self, const std::string& name) -> void {
         return;
       }
 
-      auto push_bounds = [&self](const AABB& box) {
-        self.removed_mesh_bounds.push_back({.aabb_center = box.get_center(), .aabb_extent = box.get_size()});
-      };
-
-      // the gpu transform is what the shadow was last drawn with, and it may still be at the
-      // previous position if the mesh moved this frame
       const GPU::Transforms* transform = nullptr;
       if (auto transform_id = self.get_entity_transform_id(entity)) {
         transform = self.get_entity_transform(*transform_id);
       }
-      if (!transform) {
-        push_bounds(mc.world_aabb);
-        return;
-      }
 
-      push_bounds(mc.baked_aabb.get_transformed(transform->world));
-      if (transform->previous_world != transform->world) {
-        push_bounds(mc.baked_aabb.get_transformed(transform->previous_world));
+      if (transform) {
+        queue_removed_mesh_bounds(self, mc.baked_aabb, *transform);
+      } else {
+        queue_removed_mesh_bounds(self, mc.world_aabb);
       }
     });
 
@@ -2502,7 +2516,6 @@ auto Scene::resolve_mesh_spawn(this Scene& self, const Model& model, const Pendi
   auto mesh_entity_name = !mesh_group.name.empty() ? stack.format("{} Mesh {}", mesh_group.name, mesh_index) : "";
   auto material_index = model.material_indices[mesh_index];
   const auto& gpu_mesh = model.gpu_meshes[mesh_index];
-  const auto& mesh_bounds = gpu_mesh.bounds;
 
   return MeshSpawnInfo{
     .mesh_index = mesh_index,
@@ -2510,7 +2523,6 @@ auto Scene::resolve_mesh_spawn(this Scene& self, const Model& model, const Pendi
     .name = std::string{mesh_entity_name},
     .material_uuid = material_index.has_value() ? model.materials[material_index.value()] : UUID(nullptr),
     .skeleton_uuid = gpu_mesh.skin_joint_indices != 0 ? model.skeleton_uuid : UUID(nullptr),
-    .aabb = AABB::from_bounds(mesh_bounds.aabb_center, mesh_bounds.aabb_extent),
   };
 }
 
@@ -2531,7 +2543,6 @@ auto Scene::spawn_model_mesh_entity(this Scene& self, const UUID& model_uuid, co
     .model_uuid = AssetHandle<Model>::from_loaded(model_uuid),
     .mesh_index = static_cast<u32>(info.mesh_index),
     .material_uuid = AssetHandle<Material>::from_loaded(info.material_uuid),
-    .baked_aabb = info.aabb,
   });
   entity.modified<TransformComponent>();
 }
@@ -3407,6 +3418,11 @@ auto Scene::attach_mesh(
       return false;
     }
 
+    // not saved with the scene, so a loaded one has none until here
+    if (auto* mesh = entity.try_get_mut<MeshComponent>()) {
+      mesh->baked_aabb = get_mesh_aabb(*model.value, mesh_index);
+    }
+
     if (!material_uuid && mesh_index < model->material_indices.size()) {
       // No material override, use original one
       auto material_index = model->material_indices[mesh_index];
@@ -3420,6 +3436,20 @@ auto Scene::attach_mesh(
   auto mesh_instances_it = self.entity_to_mesh_instance_map.find(entity);
   if (mesh_instances_it != self.entity_to_mesh_instance_map.end()) {
     const auto old_mesh_instance_id = mesh_instances_it->second;
+    const auto* old_instance = self.mesh_instances.slot(old_mesh_instance_id);
+    // the new instance only covers the pages its own mesh is in
+    if (
+      old_instance && old_instance->cast_shadows &&
+      (old_instance->model_uuid != model_uuid || old_instance->mesh_node_index != mesh_index)
+    ) {
+      const auto old_model = asset_man.get_model(old_instance->model_uuid);
+      const auto* old_transform = self.transforms.slot(old_instance->transform_id);
+      if (old_model && old_transform) {
+        const auto old_aabb = get_mesh_aabb(*old_model.value, old_instance->mesh_node_index);
+        queue_removed_mesh_bounds(self, old_aabb, *old_transform);
+      }
+    }
+
     queue_mesh_instance_removal(self, old_mesh_instance_id);
     self.mesh_instances.destroy_slot(old_mesh_instance_id);
   }

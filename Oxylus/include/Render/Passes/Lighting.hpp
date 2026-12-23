@@ -1,12 +1,14 @@
 #pragma once
 
 #include <gir/types.hpp>
+#include <span>
 #include <vector>
 
 #include "Asset/Texture.hpp"
 #include "Core/Option.hpp"
 #include "Render/Fwd.hpp"
 #include "Render/GPU/Shared.hpp"
+#include "Render/Passes/Shadows.hpp"
 
 namespace ox {
 // what lighting knows of the surface behind every pixel, besides its depth
@@ -24,12 +26,26 @@ struct GBuffer {
 struct SceneLighting {
   // points toward the sun
   option<GPU::DirectionalLight> sun = nullopt;
+  // empty when the sun casts no shadow
+  option<SunShadow> sun_shadow = nullopt;
   // point and spot lights, no more than GPU::MAX_LIGHTS
   std::vector<GPU::Light> lights = {};
+  // the entity of every one of those that casts a shadow, 0 for the others
+  std::vector<u64> shadow_casters = {};
   // the background and the ambient light. The atmosphere wins over the sky, and with neither the background is black
   option<GPU::Atmosphere> atmosphere = nullopt;
   option<GPU::Sky> sky = nullopt;
   bool is_background_transparent = false;
+};
+
+// the lights of this frame
+struct LightValues {
+  // a GPU::Light each
+  gir::ValueId lights = gir::ValueId::Invalid;
+  u32 count = 0;
+  // which of them reach each cell of a grid around the camera, a GPU::LightGridCell each
+  gir::ValueId grid = gir::ValueId::Invalid;
+  glm::vec3 grid_origin = {};
 };
 
 // the parts of the atmosphere that outlive a frame. Compute passes write them and shaders sample them last, so every
@@ -48,12 +64,21 @@ struct AtmosphereImages {
   auto create(this AtmosphereImages& self) -> bool;
 };
 
+auto upload_lights(
+  gir::Module& module,
+  const RenderContext& render_context,
+  std::span<const GPU::Light> lights,
+  glm::vec3 camera_position
+) -> LightValues;
+
 // lights the G-buffer and draws the background behind it, in linear HDR. `atmosphere_images` have to exist when the
-// scene has an atmosphere
+// scene has an atmosphere, and no light may have a slot in the shadow maps without `shadows`
 auto draw_lighting(
   gir::Module& module,
   RenderContext& render_context,
   const SceneLighting& lighting,
+  const LightValues& lights,
+  const option<ShadowValues>& shadows,
   AtmosphereImages& atmosphere_images,
   const GPU::Camera& camera,
   gir::ValueId camera_buffer,

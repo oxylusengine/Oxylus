@@ -11,6 +11,7 @@
 #include "Render/Fwd.hpp"
 #include "Render/Passes/Lighting.hpp"
 #include "Render/Passes/PostProcess.hpp"
+#include "Render/Passes/Shadows.hpp"
 #include "Scene/SceneGPU.hpp"
 
 // repeating the alias avoids dragging flecs.h into every consumer of this header
@@ -84,6 +85,8 @@ private:
   u32 max_meshlet_instance_count = 0;
   // false until every buffer holds the whole scene, and again once an upload couldn't be made
   bool is_uploaded = false;
+  // whether there is anything of that to draw
+  bool has_geometry = false;
 
   // empty when the scene has no camera to look through
   option<GPU::Camera> camera = nullopt;
@@ -98,6 +101,11 @@ private:
   AtmosphereImages atmosphere_images = {};
   bool has_warned_light_limit = false;
 
+  // made once something in the scene casts a shadow
+  ShadowMaps shadow_maps = {};
+  bool has_shadows = false;
+  bool has_warned_shadow_memory = false;
+
   PostProcess post_process = {};
   // empty while the exposure is fixed
   option<GPU::EyeAdaptationSettings> eye_adaptation = nullopt;
@@ -108,5 +116,7 @@ private:
   auto update_lighting(this RendererInstance& self, const RendererCVar& cvar) -> void;
   auto update_post_process(this RendererInstance& self, const RendererCVar& cvar) -> void;
   auto upload_scene(this RendererInstance& self, const RendererInstanceUpdateInfo& info) -> bool;
+  auto update_shadows(this RendererInstance& self, const RendererInstanceUpdateInfo& info, const RendererCVar& cvar)
+    -> void;
 };
 } // namespace ox

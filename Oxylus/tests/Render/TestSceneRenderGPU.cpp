@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <filesystem>
@@ -346,7 +347,8 @@ protected:
   }
 
   auto add_light(LightComponent light, glm::vec3 position, glm::vec3 direction = {0.0f, 0.0f, -1.0f}) -> flecs::entity {
-    auto entity = scene->create_entity("light");
+    // by the same name it would be the same entity
+    auto entity = scene->create_entity("light", true);
     entity.set<TransformComponent>({.position = position, .rotation = facing(direction)});
     entity.set<LightComponent>(light);
 
@@ -367,6 +369,13 @@ protected:
 
   static auto facing(glm::vec3 direction) -> glm::quat {
     return glm::rotation(glm::vec3(0.0f, 0.0f, -1.0f), glm::normalize(direction));
+  }
+
+  // a wall 10 units across the screen, and a small square in front of it that is only lit from the right
+  auto add_wall_and_caster(glm::vec3 caster_position, f32 caster_half_size) -> flecs::entity {
+    add_sky({}, {});
+    add_square("wall", {0.0f, 0.0f, -5.0f}, 5.0f, {0.5f, 0.5f, 0.5f});
+    return add_square("caster", caster_position, caster_half_size, {0.5f, 0.5f, 0.5f});
   }
 };
 
@@ -516,5 +525,266 @@ TEST_F(SceneLightingGPU, TheExposureAdaptsToWhatTheCameraSees) {
   EXPECT_TRUE(is_near(draw_frame().at(32, 32), ADAPTED));
   EXPECT_TRUE(is_near(draw_upload().at(32, 32), ADAPTED));
   EXPECT_TRUE(is_near(draw_frame().at(32, 32), ADAPTED));
+}
+
+// the caster stands 2 units in front of the wall and the sun 45 degrees to the right, so the shadow falls 2 units to
+// the left of the caster. A unit of the wall is 6.4 pixels, and the edges of a shadow are soft over a few of those
+TEST_F(SceneLightingGPU, TheSunCastsShadows) {
+  auto caster = add_wall_and_caster({2.0f, 0.0f, -3.0f}, 1.0f);
+  auto sun = add_sun({1.0f, 0.0f, 1.0f}, glm::pi<f32>());
+
+  auto frame = draw_frame();
+  EXPECT_TRUE(is_near(frame.at(32, 32), BLACK));
+  EXPECT_GT(frame.at(32, 18)[0], 100);
+  EXPECT_GT(frame.at(18, 32)[0], 100);
+  // the caster itself
+  EXPECT_GT(frame.at(53, 32)[0], 100);
+
+  caster.set<TransformComponent>({.position = {2.0f, 2.0f, -3.0f}});
+  frame = draw_frame();
+  EXPECT_GT(frame.at(32, 32)[0], 100);
+  EXPECT_TRUE(is_near(frame.at(32, 19), BLACK));
+
+  caster.get_mut<MeshComponent>().cast_shadows = false;
+  caster.modified<MeshComponent>();
+  EXPECT_GT(draw_frame().at(32, 19)[0], 100);
+
+  caster.get_mut<MeshComponent>().cast_shadows = true;
+  caster.modified<MeshComponent>();
+  EXPECT_TRUE(is_near(draw_frame().at(32, 19), BLACK));
+
+  sun.get_mut<LightComponent>().cast_shadows = false;
+  sun.modified<LightComponent>();
+  EXPECT_GT(draw_frame().at(32, 19)[0], 100);
+
+  sun.get_mut<LightComponent>().cast_shadows = true;
+  sun.modified<LightComponent>();
+  EXPECT_TRUE(is_near(draw_frame().at(32, 19), BLACK));
+
+  // straight at the wall, right behind the caster
+  sun.set<TransformComponent>({.rotation = facing({0.0f, 0.0f, 1.0f})});
+  frame = draw_frame();
+  EXPECT_GT(frame.at(32, 19)[0], 100);
+  EXPECT_TRUE(is_near(frame.at(42, 19), BLACK));
+
+  sun.set<TransformComponent>({.rotation = facing({1.0f, 0.0f, 1.0f})});
+  EXPECT_TRUE(is_near(draw_frame().at(32, 19), BLACK));
+  caster.destruct();
+  EXPECT_GT(draw_frame().at(32, 19)[0], 100);
+
+  // turning into a smaller one leaves nothing behind around it
+  caster = add_square("caster", {2.0f, 2.0f, -3.0f}, 1.5f, {0.5f, 0.5f, 0.5f});
+  EXPECT_TRUE(is_near(draw_frame().at(27, 19), BLACK));
+  auto small = add_square("small", {100.0f, 0.0f, 0.0f}, 0.01f, {0.5f, 0.5f, 0.5f});
+  caster.set<MeshComponent>(small.get<MeshComponent>());
+  EXPECT_GT(draw_frame().at(27, 19)[0], 100);
+}
+
+// the pages of a clipmap are used again on its other side once the camera leaves, and this far away is the same page
+TEST_F(SceneLightingGPU, ShadowsDontFollowTheCamera) {
+  constexpr auto FAR_AWAY = glm::vec3(1280.0f, 0.0f, 0.0f);
+  add_wall_and_caster({2.0f, 2.0f, -3.0f}, 1.0f);
+  add_square("far wall", FAR_AWAY + glm::vec3(0.0f, 0.0f, -5.0f), 5.0f, {0.5f, 0.5f, 0.5f});
+  add_sun({0.0f, 0.0f, 1.0f}, glm::pi<f32>());
+  for (auto i = 0; i < 2; i++) {
+    camera.set<TransformComponent>({});
+    EXPECT_TRUE(is_near(draw_frame().at(42, 19), BLACK));
+    camera.set<TransformComponent>({.position = FAR_AWAY});
+    EXPECT_GT(draw_frame().at(42, 19)[0], 100);
+  }
+}
+
+// the light is 3 units in front of the wall and the caster halfway between them
+TEST_F(SceneLightingGPU, PointAndSpotLightsCastShadows) {
+  auto caster = add_wall_and_caster({1.0f, 0.0f, -3.5f}, 0.4f);
+  const auto point = LightComponent{
+    .type = LightComponent::LightType::Point,
+    .color = glm::vec3(1.0f),
+    .intensity = 100.0f,
+    .radius = 20.0f,
+  };
+  const auto spot = LightComponent{
+    .type = LightComponent::LightType::Spot,
+    .color = glm::vec3(1.0f),
+    .intensity = 100.0f,
+    .radius = 20.0f,
+    .outer_cone_angle = glm::radians(50.0f),
+    .inner_cone_angle = glm::radians(45.0f),
+  };
+  for (const auto& component : {point, spot}) {
+    SCOPED_TRACE(std::to_underlying(component.type));
+    caster.set<TransformComponent>({.position = {1.0f, 0.0f, -3.5f}});
+    auto light = add_light(component, {2.0f, 0.0f, -2.0f}, {-2.0f, 0.0f, -3.0f});
+    auto frame = draw_frame();
+    EXPECT_TRUE(is_near(frame.at(32, 32), BLACK));
+    EXPECT_GT(frame.at(32, 20)[0], 60);
+    EXPECT_GT(frame.at(24, 32)[0], 60);
+
+    caster.set<TransformComponent>({.position = {1.0f, 1.0f, -3.5f}});
+    frame = draw_frame();
+    EXPECT_GT(frame.at(32, 32)[0], 60);
+    EXPECT_TRUE(is_near(frame.at(32, 19), BLACK));
+
+    // up by one lowers the shadow by one
+    light.set<TransformComponent>({.position = {2.0f, 1.0f, -2.0f}, .rotation = facing({-2.0f, 0.0f, -3.0f})});
+    frame = draw_frame();
+    EXPECT_GT(frame.at(32, 18)[0], 60);
+    EXPECT_TRUE(is_near(frame.at(32, 26), BLACK));
+
+    light.get_mut<LightComponent>().cast_shadows = false;
+    light.modified<LightComponent>();
+    EXPECT_GT(draw_frame().at(32, 26)[0], 60);
+
+    light.get_mut<LightComponent>().cast_shadows = true;
+    light.modified<LightComponent>();
+    auto second_caster = add_square("second caster", {1.0f, -1.0f, -3.5f}, 0.8f, {0.5f, 0.5f, 0.5f});
+    EXPECT_TRUE(is_near(draw_frame().at(32, 48), BLACK));
+    second_caster.destruct();
+    EXPECT_GT(draw_frame().at(32, 48)[0], 40);
+    light.destruct();
+  }
+}
+
+// pages stay for as long as nothing moves in them, which must never show
+TEST_F(SceneLightingGPU, CachedShadowsLookLikeFreshOnes) {
+  auto caster = add_wall_and_caster({2.0f, 0.0f, -3.0f}, 0.5f);
+  auto sun = add_sun({1.0f, 0.0f, 1.0f}, glm::pi<f32>());
+  auto light = add_light(
+    {
+      .type = LightComponent::LightType::Point,
+      .color = {1.0f, 0.0f, 0.0f},
+      .intensity = 100.0f,
+      .radius = 20.0f,
+    },
+    {-3.0f, 0.0f, -2.0f}
+  );
+
+  auto& cvar = scene->renderer_cvar;
+  const auto place = [](flecs::entity entity, glm::vec3 position) {
+    entity.set<TransformComponent>({.position = position});
+  };
+  const auto run = [&](bool is_fresh) -> std::vector<Frame> {
+    cvar.cvar_vsm_force_invalidate.set(is_fresh ? 1 : 0);
+    place(camera, {0.0f, 0.0f, 0.0f});
+    place(caster, {2.0f, 0.0f, -3.0f});
+    place(light, {-3.0f, 0.0f, -2.0f});
+    sun.set<TransformComponent>({.rotation = facing({1.0f, 0.0f, 1.0f})});
+
+    auto frames = std::vector<Frame>();
+    frames.push_back(draw_frame());
+    // across the pages of every clipmap that is on screen, there and back
+    for (const auto x : {0.1f, 0.4f, 1.5f, 3.0f, 2.0f, -1.0f, 0.0f}) {
+      place(camera, {x, x * 0.5f, 0.0f});
+      frames.push_back(draw_frame());
+    }
+
+    place(caster, {1.0f, 0.5f, -3.0f});
+    frames.push_back(draw_frame());
+    // moves where no shadow is drawn
+    cvar.cvar_debug_view.set(std::to_underlying(GPU::DebugView::Albedo));
+    place(caster, {1.0f, -1.0f, -3.0f});
+    draw_frame();
+    cvar.cvar_debug_view.set(std::to_underlying(GPU::DebugView::None));
+    frames.push_back(draw_frame());
+
+    place(caster, {2.0f, 1.0f, -3.0f});
+    frames.push_back(draw_upload());
+    frames.push_back(draw_frame());
+
+    place(light, {-3.0f, 2.0f, -2.0f});
+    frames.push_back(draw_frame());
+    sun.set<TransformComponent>({.rotation = facing({1.0f, 1.0f, 1.0f})});
+    frames.push_back(draw_frame());
+    sun.disable();
+    frames.push_back(draw_frame());
+    place(caster, {2.0f, -1.0f, -3.0f});
+    frames.push_back(draw_frame());
+    sun.enable();
+    frames.push_back(draw_frame());
+    light.disable();
+    frames.push_back(draw_frame());
+    light.enable();
+    frames.push_back(draw_frame());
+
+    return frames;
+  };
+
+  const auto cached = run(false);
+  const auto fresh = run(true);
+  ASSERT_EQ(cached.size(), fresh.size());
+  for (auto i = 0_sz; i < cached.size(); i++) {
+    auto different = 0;
+    for (auto pixel = 0_sz; pixel < cached[i].pixels.size(); pixel++) {
+      different += is_near(cached[i].pixels[pixel], fresh[i].pixels[pixel]) ? 0 : 1;
+    }
+    EXPECT_EQ(different, 0) << "in frame " << i;
+  }
+}
+
+// the page views show whether a page was drawn in the same frame in green, next to memory in red and visible in blue
+TEST_F(SceneLightingGPU, OnlyShadowsThatChangedAreDrawnAgain) {
+  constexpr auto DRAWN = Pixel{255, 255, 255, 255};
+  constexpr auto KEPT = Pixel{255, 0, 255, 255};
+  const auto count = [](const Frame& frame, Pixel color) -> i64 {
+    return std::ranges::count(frame.pixels, color);
+  };
+
+  auto caster = add_wall_and_caster({2.0f, 0.0f, -3.0f}, 0.5f);
+  add_sun({1.0f, 0.0f, 1.0f}, glm::pi<f32>());
+  add_light(
+    {.type = LightComponent::LightType::Point, .color = glm::vec3(1.0f), .intensity = 100.0f, .radius = 20.0f},
+    {0.0f, 0.0f, -2.0f}
+  );
+  for (const auto view : {GPU::DebugView::RMVSM, GPU::DebugView::RMVSMPointSpot}) {
+    SCOPED_TRACE(std::to_underlying(view));
+    scene->renderer_cvar.cvar_debug_view.set(std::to_underlying(view));
+    scene->renderer_cvar.cvar_vsm_force_invalidate.set(1);
+    auto frame = draw_frame();
+    EXPECT_GT(count(frame, DRAWN), 0);
+    EXPECT_EQ(count(frame, KEPT), 0);
+
+    scene->renderer_cvar.cvar_vsm_force_invalidate.set(0);
+    frame = draw_frame();
+    EXPECT_EQ(count(frame, DRAWN), 0);
+    const auto kept_count = count(frame, KEPT);
+    EXPECT_GT(kept_count, 0);
+
+    caster.set<TransformComponent>({.position = {2.0f, 0.5f, -3.0f}});
+    frame = draw_frame();
+    EXPECT_LT(count(frame, KEPT), kept_count);
+    // a page of the sun is about as large as the frame, so the caster is in all of them
+    if (view == GPU::DebugView::RMVSMPointSpot) {
+      EXPECT_GT(count(frame, KEPT), 0);
+    }
+    EXPECT_EQ(count(draw_frame(), DRAWN), 0);
+
+    caster.set<TransformComponent>({.position = {2.0f, 0.0f, -3.0f}});
+    draw_frame();
+  }
+}
+
+TEST_F(SceneLightingGPU, TheShadowViewsShowThePagesOfWhatIsLit) {
+  add_wall_and_caster({2.0f, 0.0f, -3.0f}, 0.5f);
+  auto& debug_view = scene->renderer_cvar.cvar_debug_view;
+  camera.set<TransformComponent>({.position = {0.0f, 0.0f, 3.0f}});
+
+  // without a shadow there are no pages, and it stays the lit scene
+  debug_view.set(std::to_underlying(GPU::DebugView::RMVSM));
+  EXPECT_TRUE(is_near(draw_frame().at(32, 32), BLACK));
+
+  auto sun = add_sun({1.0f, 0.0f, 1.0f}, glm::pi<f32>());
+  auto frame = draw_frame();
+  EXPECT_FALSE(is_near(frame.at(20, 20), BLACK));
+  EXPECT_EQ(frame.at(2, 2), BLACK);
+  sun.destruct();
+
+  add_light(
+    {.type = LightComponent::LightType::Point, .color = glm::vec3(1.0f), .intensity = 100.0f, .radius = 20.0f},
+    {0.0f, 0.0f, -2.0f}
+  );
+  debug_view.set(std::to_underlying(GPU::DebugView::RMVSMPointSpot));
+  frame = draw_frame();
+  EXPECT_FALSE(is_near(frame.at(20, 20), BLACK));
+  EXPECT_EQ(frame.at(2, 2), BLACK);
 }
 } // namespace ox

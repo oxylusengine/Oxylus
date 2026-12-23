@@ -9,7 +9,8 @@ cover what the engine builds on it.
   flight, and checks that queued uploads and upload modules work while a frame records.
 - `TestGameFrameGPU` runs a scene through `App::render_scene`, the frame a shipped game draws.
 - `TestSceneRenderGPU` draws small scenes and reads the pixels back: depth, culling, every debug view, that edits to the
-  scene reach the GPU, and what the sun, lights, sky, atmosphere and eye adaptation do to it.
+  scene reach the GPU, what the sun, lights, sky, atmosphere and eye adaptation do to it, and that cached shadows look
+  the same as freshly drawn ones.
 - `TestRmlRenderGPU` (`tests/UI`) and `TestModelLoadGPU` (`tests/Asset`) read back what the UI draws and what the model
   loader uploads.
 

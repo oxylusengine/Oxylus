@@ -133,6 +133,35 @@ TEST_F(RenderContextGPU, AFrameReadsWhatWasQueuedWhileItRecorded) {
   context.free(readback);
 }
 
+// the second upload expects its target the way the first one leaves it
+TEST_F(RenderContextGPU, OneTargetTakesSeveralUploadsAtOnce) {
+  auto& context = App::get_rendercontext();
+  const auto readback = readback_buffer(4);
+
+  auto module = context.begin_frame();
+  ASSERT_TRUE(module);
+
+  auto texture = Texture::create({
+    .format = gir::Format::RGBA8Unorm,
+    .extent = {1, 1, 1},
+    .usage = gir::ImageUsage::Sampled | gir::ImageUsage::TransferSrc | gir::ImageUsage::TransferDst,
+  });
+  texture.clear(gir::ClearValue::color(1.0f, 1.0f, 1.0f, 1.0f), gir::Access::FragmentSampled);
+  const auto pixel = std::array<u8, 4>{10, 20, 30, 40};
+  texture.upload(pixel, gir::Access::FragmentSampled);
+
+  const auto image = module->import_image(texture.image, texture.access);
+  const auto copy = module->import_buffer(readback, gir::Access::None);
+  module->copy_image_to_buffer(image, copy);
+  context.leave_at(copy, gir::Access::HostRead);
+  context.leave_at(image, texture.access);
+  end_frame(std::move(*module));
+  context.wait_idle();
+
+  EXPECT_EQ((read<std::array<u8, 4>>(readback)), pixel);
+  context.free(readback);
+}
+
 TEST_F(RenderContextGPU, WorkOfItsOwnRunsWhileAFrameRecords) {
   auto& context = App::get_rendercontext();
   const auto readback = readback_buffer(4);

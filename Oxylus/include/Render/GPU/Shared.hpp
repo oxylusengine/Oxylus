@@ -721,6 +721,27 @@ OX_CONST u32 VSM_DIRTY_TILE_PAGES = 8;
 
 OX_CONST u32 VSM_DIRTY_TILES_PER_SIDE = 8;
 
+// texels per side of a page, and of the image every page is allocated from
+OX_CONST i32 VSM_PAGE_SIZE = 64;
+OX_CONST i32 VSM_PHYSICAL_PAGE_TABLE_SIZE = 6144;
+OX_CONST u32 VSM_PHYSICAL_PAGE_COUNT = 96u * 96u;
+
+// pages per side of a clipmap
+OX_CONST i32 VSM_DIRECTIONAL_PAGE_TABLE_SIZE = 64;
+
+// texels and pages per side of a point light's face or a spot light, halved with every mip
+OX_CONST i32 VSM_POINT_SPOT_VIRTUAL_SIZE = 2048;
+OX_CONST i32 VSM_POINT_SPOT_PAGE_TABLE_SIZE = 32;
+OX_CONST i32 VSM_POINT_SPOT_MIP_COUNT = 6;
+
+// the six faces of every point light, then the spot lights
+OX_CONST u32 VSM_SPOT_LAYER_OFFSET = MAX_SHADOW_POINT_LIGHTS * 6;
+OX_CONST u32 VSM_POINT_SPOT_LAYER_COUNT = VSM_SPOT_LAYER_OFFSET + MAX_SHADOW_SPOT_LIGHTS;
+
+// what one mip of every point and spot light can draw
+OX_CONST u32 VSM_POINT_SPOT_MAX_MESHLET_INSTANCES = 1u << 18;
+OX_CONST u32 VSM_POINT_SPOT_MAX_INDEX_COUNT = 1u << 23;
+
 struct VSMAllocRequest {
   i32x3 page_table_address = {};
   // -1 for directional pages

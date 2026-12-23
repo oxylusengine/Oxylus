@@ -448,9 +448,6 @@ public extension VirtualClipmap {
 
 // point lights use six cube-face layers, spot layers follow, VPT mips are LODs
 
-public constexpr static u32 VSM_SPOT_LAYER_OFFSET = MAX_SHADOW_POINT_LIGHTS * 6;
-public constexpr static u32 VSM_POINT_SPOT_LAYER_COUNT = VSM_SPOT_LAYER_OFFSET + MAX_SHADOW_SPOT_LIGHTS;
-
 public func vsm_point_layer(i32 point_shadow_index, i32 face_index) -> i32 {
     return point_shadow_index * 6 + face_index;
 }
@@ -485,9 +482,6 @@ public extension VSMPointSpotView {
         return result;
     }
 };
-
-public constexpr static u32 VSM_POINT_SPOT_MAX_MESHLET_INSTANCES = 1u << 18;
-public constexpr static u32 VSM_POINT_SPOT_MAX_INDEX_COUNT = 1u << 23;
 
 public func push_page_alloc_request(__ref VSMPageAllocator allocator, in VSMAllocRequest request) -> void {
     let index = __atomic_add(allocator.active_request_count, 1, MemoryOrder::AcquireRelease);

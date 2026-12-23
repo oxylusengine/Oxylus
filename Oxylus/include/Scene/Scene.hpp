@@ -594,7 +594,6 @@ private:
 
     UUID material_uuid = {};
     UUID skeleton_uuid = {};
-    AABB aabb = {};
   };
 
   auto spawn_model_hierarchy(this Scene& self, const Model& model, PendingModelSpawn& spawn) -> flecs::entity;

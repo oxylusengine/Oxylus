@@ -34,7 +34,7 @@
 #define HISTOGRAM_THREADS_Y 16
 #endif
 
-// Workgroup Y size for `rmvsm_invalidate_pages`. Must match dispatch in Shadowmaps.cpp.
+// Workgroup Y size for `rmvsm_invalidate_pages`. Must match dispatch in Shadows.cpp.
 #ifndef INVALIDATE_PAGES_WORKGROUP_Y
 #define INVALIDATE_PAGES_WORKGROUP_Y 64
 #endif

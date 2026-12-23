@@ -6,6 +6,7 @@
 #include <gir/vulkan.hpp>
 #include <mutex>
 #include <ranges>
+#include <tuple>
 #include <utility>
 
 #include "Asset/AssetFile.hpp"
@@ -319,6 +320,15 @@ static auto shader_aspect(gir::Format format) -> VkImageAspectFlags {
     case gir::Format::S8Uint        : return VK_IMAGE_ASPECT_STENCIL_BIT;
     default                         : return VK_IMAGE_ASPECT_COLOR_BIT;
   }
+}
+
+// an image and a buffer may have the same handle
+static auto upload_target_key(const PendingUpload& upload) -> std::tuple<usize, u64, u64> {
+  if (const auto* buffer = std::get_if<gir::Buffer>(&upload.target)) {
+    return {upload.target.index(), buffer->external.handle, buffer->offset};
+  }
+
+  return {upload.target.index(), std::get<gir::Image>(upload.target).external.handle, 0};
 }
 
 // imports the target, records what the upload does to it and returns it
@@ -1158,9 +1168,13 @@ auto RenderContext::flush_uploads(this RenderContext& self) -> void {
     uploads.swap(self.pending_uploads);
   }
 
-  // nothing may use a resource after its export, and one target can have several uploads
+  // one target can have several uploads. Only the first knows how it was used before this module, the others expect it
+  // the way the one ahead of them leaves it
+  auto last_accesses = ankerl::unordered_dense::map<std::tuple<usize, u64, u64>, gir::Access>{};
+  // nothing may use a resource after its export
   auto exports = ankerl::unordered_dense::map<gir::ValueId, gir::Access>{};
-  for (const auto& upload : uploads) {
+  for (auto& upload : uploads) {
+    upload.last_access = last_accesses.try_emplace(upload_target_key(upload), upload.last_access).first->second;
     exports.insert_or_assign(record_upload(*module, upload), upload.rests_at);
   }
   for (const auto [target, rests_at] : exports) {

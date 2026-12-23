@@ -4,6 +4,7 @@
 #include <ankerl/svector.h>
 #include <cstring>
 #include <gir/gir.hpp>
+#include <span>
 #include <utility>
 
 #include "Render/RenderContext.hpp"
@@ -227,36 +228,54 @@ static auto draw_sky(
   return sky;
 }
 
-// which lights reach each cell of a grid around the camera
-static auto build_light_grid(
-  gir::Module& module, const RenderContext& render_context, gir::ValueId lights, u32 light_count, glm::vec3 origin
-) -> gir::ValueId {
+auto upload_lights(
+  gir::Module& module,
+  const RenderContext& render_context,
+  std::span<const GPU::Light> lights,
+  glm::vec3 camera_position
+) -> LightValues {
   ZoneScoped;
 
-  const auto light_grid = module.transient_buffer({
-    .size = GPU::LIGHT_GRID_CELL_COUNT * sizeof(GPU::LightGridCell),
-    .usage = gir::BufferUsage::Storage,
-    .location = gir::MemoryLocation::GpuOnly,
-    .name = "light grid",
-  });
+  const auto half_size = glm::vec3(GPU::LIGHT_GRID_RESOLUTION) * (GPU::LIGHT_GRID_CELL_SIZE * 0.5f);
+  const auto values = LightValues{
+    .lights = module.transient_buffer({
+      .size = std::max<u64>(lights.size(), 1) * sizeof(GPU::Light),
+      .usage = gir::BufferUsage::Storage | gir::BufferUsage::TransferDst,
+      .location = gir::MemoryLocation::GpuOnly,
+      .name = "lights",
+    }),
+    .count = static_cast<u32>(lights.size()),
+    .grid = module.transient_buffer({
+      .size = GPU::LIGHT_GRID_CELL_COUNT * sizeof(GPU::LightGridCell),
+      .usage = gir::BufferUsage::Storage,
+      .location = gir::MemoryLocation::GpuOnly,
+      .name = "light grid",
+    }),
+    .grid_origin = glm::floor((camera_position - half_size) / GPU::LIGHT_GRID_CELL_SIZE) * GPU::LIGHT_GRID_CELL_SIZE,
+  };
+  if (!lights.empty()) {
+    module.update_buffer(values.lights, gir::bytes_of(lights));
+  }
 
   module //
-    .begin_compute({{lights, gir::Access::ComputeRead}, {light_grid, gir::Access::ComputeWrite}})
+    .begin_compute({{values.lights, gir::Access::ComputeRead}, {values.grid, gir::Access::ComputeWrite}})
     .with_name("light grid")
     .bind_compute_pipeline(render_context.pipeline("light_grid"))
-    .bind_buffer(0, 0, lights)
-    .bind_buffer(0, 1, light_grid)
-    .push_constants(PushConstants(light_count, origin))
+    .bind_buffer(0, 0, values.lights)
+    .bind_buffer(0, 1, values.grid)
+    .push_constants(PushConstants(values.count, values.grid_origin))
     .dispatch_invocations(GPU::LIGHT_GRID_CELL_COUNT)
     .end_compute();
 
-  return light_grid;
+  return values;
 }
 
 auto draw_lighting(
   gir::Module& module,
   RenderContext& render_context,
   const SceneLighting& lighting,
+  const LightValues& lights,
+  const option<ShadowValues>& shadows,
   AtmosphereImages& atmosphere_images,
   const GPU::Camera& camera,
   gir::ValueId camera_buffer,
@@ -284,30 +303,16 @@ auto draw_lighting(
     GPU::DirectionalLight{.intensity = 0.0f, .direction = glm::vec3(0.0f, 1.0f, 0.0f)}
   );
 
-  const auto lights = module.transient_buffer({
-    .size = std::max<u64>(lighting.lights.size(), 1) * sizeof(GPU::Light),
-    .usage = gir::BufferUsage::Storage | gir::BufferUsage::TransferDst,
-    .location = gir::MemoryLocation::GpuOnly,
-    .name = "lights",
-  });
-  if (!lighting.lights.empty()) {
-    module.update_buffer(lights, gir::bytes_of(lighting.lights));
-  }
-
-  const auto light_count = static_cast<u32>(lighting.lights.size());
-  const auto grid_half_size = glm::vec3(GPU::LIGHT_GRID_RESOLUTION) * (GPU::LIGHT_GRID_CELL_SIZE * 0.5f);
-  const auto grid_origin = glm::floor((glm::vec3(camera.position) - grid_half_size) / GPU::LIGHT_GRID_CELL_SIZE) *
-                           GPU::LIGHT_GRID_CELL_SIZE;
-  const auto light_grid = build_light_grid(module, render_context, lights, light_count, grid_origin);
   const auto lighting_buffer = filled_buffer(
     module,
     gir::BufferUsage::Storage,
     GPU::PBRLighting{
+      .vsm = shadows ? shadows->sun_context : GPU::VSMContext{},
       .sun_direction = sun.direction,
       .sun_intensity = sun.intensity,
       .base_ambient_color = BASE_AMBIENT_COLOR,
-      .light_count = light_count,
-      .light_grid_origin = grid_origin,
+      .light_count = lights.count,
+      .light_grid_origin = lights.grid_origin,
     },
     "lighting"
   );
@@ -326,7 +331,7 @@ auto draw_lighting(
                                                   "sky"
                                                 );
 
-  // nothing casts a shadow yet and nothing is occluded, so these stand in for the shadow maps and the occlusion
+  // nothing is occluded yet and there may be no shadows, so these stand in for both
   const auto no_pages = module.transient_image({
     .extent = {1, 1, 1},
     .format = gir::Format::R32Uint,
@@ -362,9 +367,16 @@ auto draw_lighting(
     {camera_buffer, gir::Access::FragmentUniformRead},
     {background, gir::Access::FragmentRead},
     {lighting_buffer, gir::Access::FragmentRead},
-    {lights, gir::Access::FragmentRead},
-    {light_grid, gir::Access::FragmentRead},
+    {lights.lights, gir::Access::FragmentRead},
+    {lights.grid, gir::Access::FragmentRead},
   };
+  if (shadows) {
+    accesses.push_back({shadows->sun_pages, gir::Access::FragmentSampled});
+    accesses.push_back({shadows->pointspot_pages, gir::Access::FragmentSampled});
+    accesses.push_back({shadows->physical_pages, gir::Access::FragmentSampled});
+    accesses.push_back({shadows->clipmaps, gir::Access::FragmentRead});
+    accesses.push_back({shadows->pointspot_views, gir::Access::FragmentRead});
+  }
   if (lighting.atmosphere) {
     accesses.push_back({sky.transmittance, gir::Access::FragmentSampled});
     accesses.push_back({sky.aerial_perspective, gir::Access::FragmentSampled});
@@ -386,6 +398,12 @@ auto draw_lighting(
       .bind_image(0, 15, sky.cubemap)
       .bind_image(0, 16, sky.view);
   }
+  // no shader follows these addresses for a light without a shadow
+  if (shadows) {
+    pass.push_constant_address(32, shadows->pointspot_views).push_constant_address(40, shadows->clipmaps);
+  } else {
+    pass.push_constants_at(32, PushConstants(0_u64, 0_u64));
+  }
 
   pass.bind_sampler(0, 1, render_context.sampler_handle(LinearSamplerRepeated))
     .bind_sampler(0, 2, render_context.sampler_handle(NearestSamplerClamped))
@@ -396,17 +414,16 @@ auto draw_lighting(
     .bind_image(0, 7, gbuffer.metallic_roughness)
     .bind_image(0, 8, white)
     .bind_buffer(0, 9, camera_buffer)
-    .bind_image(0, 10, no_pages)
-    .bind_image(0, 11, no_pages)
-    .bind_image(0, 12, white)
+    .bind_image(0, 10, shadows ? shadows->sun_pages : no_pages)
+    .bind_image(0, 11, shadows ? shadows->pointspot_pages : no_pages)
+    .bind_image(0, 12, shadows ? shadows->physical_pages : white)
     .bind_image(0, 17, white)
     .specialize_constant(0, std::to_underlying(flags))
+    .specialize_constant(1, shadows && shadows->has_sun ? 1_u32 : 0_u32)
     .push_constant_address(0, background)
     .push_constant_address(8, lighting_buffer)
-    .push_constant_address(16, lights)
-    .push_constant_address(24, light_grid)
-    // the shadow maps' views and clipmaps, which no light points at
-    .push_constants_at(32, PushConstants(0_u64, 0_u64))
+    .push_constant_address(16, lights.lights)
+    .push_constant_address(24, lights.grid)
     .draw(3, 1)
     .end_rendering();
 

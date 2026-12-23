@@ -8,6 +8,7 @@
 #include "Core/App.hpp"
 #include "Core/Enum.hpp"
 #include "Memory/Stack.hpp"
+#include "Render/Passes/CullGeometry.hpp"
 #include "Render/RenderContext.hpp"
 #include "Render/Renderer.hpp"
 #include "Render/Utils/ArrayUpload.hpp"
@@ -22,34 +23,6 @@ namespace ox {
 constexpr static auto OVERDRAW_HEATMAP_SCALE = 5.0f;
 // further than this in one frame, the camera shows another place instead of having moved there
 constexpr static auto CAMERA_CUT_DISTANCE = 5.0f;
-
-// what every pass over the scene's geometry reads
-struct SceneValues {
-  gir::ValueId camera = gir::ValueId::Invalid;
-  gir::ValueId meshes = gir::ValueId::Invalid;
-  // this view's own copy, because culling writes the LOD it picked into it
-  gir::ValueId mesh_instances = gir::ValueId::Invalid;
-  gir::ValueId transforms = gir::ValueId::Invalid;
-  gir::ValueId previous_transforms = gir::ValueId::Invalid;
-  gir::ValueId materials = gir::ValueId::Invalid;
-};
-
-// what survived culling
-struct VisibleGeometry {
-  gir::ValueId meshlet_instances = gir::ValueId::Invalid;
-  // a visbuffer texel per corner, which the vertex shader pulls the vertex from
-  gir::ValueId indices = gir::ValueId::Invalid;
-  gir::ValueId draw_command = gir::ValueId::Invalid;
-};
-
-struct VisBuffer {
-  // R32Uint, 24 bits of meshlet instance and 8 of triangle, ~0 where nothing was drawn
-  gir::ValueId ids = gir::ValueId::Invalid;
-  // reversed, 0 is far
-  gir::ValueId depth = gir::ValueId::Invalid;
-  // a single texel unless its view is the one shown
-  gir::ValueId overdraw = gir::ValueId::Invalid;
-};
 
 // the views what is drawn so far can fill in. Everything else shows the lit scene
 static auto to_shown_view(GPU::DebugView view) -> GPU::DebugView {
@@ -66,7 +39,9 @@ static auto to_shown_view(GPU::DebugView view) -> GPU::DebugView {
     case GPU::DebugView::Metallic       :
     case GPU::DebugView::Roughness      :
     case GPU::DebugView::BakedOcclusion :
-    case GPU::DebugView::GeometricNormal: return view;
+    case GPU::DebugView::GeometricNormal:
+    case GPU::DebugView::RMVSM          :
+    case GPU::DebugView::RMVSMPointSpot : return view;
     default                             : return GPU::DebugView::None;
   }
 }
@@ -156,140 +131,18 @@ static auto create_gbuffer(gir::Module& module, const gir::Extent3D& extent) -> 
   };
 }
 
-static auto cull_geometry(
-  gir::Module& module, const RenderContext& render_context, const SceneValues& scene, const GPU::CullCamera& cull_camera
-) -> VisibleGeometry {
-  ZoneScoped;
-
-  constexpr auto CULL_FLAGS = GPU::CullFlag::TestFrustum | GPU::CullFlag::SelectLOD;
-  constexpr auto COMMAND_USAGE = gir::BufferUsage::Storage | gir::BufferUsage::Indirect;
-
-  const auto meshlet_count = static_cast<u64>(cull_camera.meshlet_instance_capacity);
-  const auto meshlet_instances = module.transient_buffer({
-    .size = meshlet_count * sizeof(GPU::MeshletInstance),
-    .usage = gir::BufferUsage::Storage,
+static auto copy_mesh_instances(gir::Module& module, gir::ValueId mesh_instances, u32 count, std::string_view name)
+  -> gir::ValueId {
+  const auto size = static_cast<u64>(count) * sizeof(GPU::MeshInstance);
+  const auto copy = module.transient_buffer({
+    .size = size,
+    .usage = gir::BufferUsage::Storage | gir::BufferUsage::TransferDst,
     .location = gir::MemoryLocation::GpuOnly,
-    .name = "meshlet instances",
+    .name = name,
   });
-  const auto visible_meshlets = module.transient_buffer({
-    .size = meshlet_count * sizeof(u32),
-    .usage = gir::BufferUsage::Storage,
-    .location = gir::MemoryLocation::GpuOnly,
-    .name = "visible meshlets",
-  });
-  const auto indices = module.transient_buffer({
-    .size = meshlet_count * GPU::Mesh::MAX_MESHLET_PRIMITIVES * 3 * sizeof(u32),
-    .usage = gir::BufferUsage::Storage | gir::BufferUsage::Index,
-    .location = gir::MemoryLocation::GpuOnly,
-    .name = "visible indices",
-  });
-  const auto
-    counts = filled_buffer(module, gir::BufferUsage::Storage, GPU::MeshletInstanceVisibility{}, "meshlet counts");
-  const auto cull_meshlets_command = filled_buffer(
-    module,
-    COMMAND_USAGE,
-    GPU::DispatchIndirectCommand{.x = 0, .y = 1, .z = 1},
-    "cull meshlets command"
-  );
-  const auto cull_triangles_command = filled_buffer(
-    module,
-    COMMAND_USAGE,
-    GPU::DispatchIndirectCommand{.x = 0, .y = 1, .z = 1},
-    "cull triangles command"
-  );
-  const auto draw_command = filled_buffer(
-    module,
-    COMMAND_USAGE,
-    GPU::DrawIndexedIndirectCommand{.instance_count = 1},
-    "draw visible geometry command"
-  );
+  module.copy_buffer(mesh_instances, copy, {.size = size});
 
-  // bindings 7 to 9 are the lists for transparent meshlets. Nothing is routed to them, so transparent meshes land with
-  // the opaque ones, and the opaque list stands in
-  module //
-    .begin_compute(
-      {{scene.meshes, gir::Access::ComputeRead},
-       {scene.transforms, gir::Access::ComputeRead},
-       {scene.mesh_instances, gir::Access::ComputeRW},
-       {meshlet_instances, gir::Access::ComputeWrite},
-       {counts, gir::Access::ComputeRW},
-       {cull_meshlets_command, gir::Access::ComputeRW},
-       {scene.materials, gir::Access::ComputeRead}}
-    )
-    .with_name("cull meshes")
-    .bind_compute_pipeline(render_context.pipeline("cull_meshes"))
-    .bind_buffer(0, 0, scene.meshes)
-    .bind_buffer(0, 1, scene.transforms)
-    .bind_buffer(0, 2, scene.mesh_instances)
-    .bind_buffer(0, 3, meshlet_instances)
-    .bind_buffer(0, 4, counts)
-    .bind_buffer(0, 5, cull_meshlets_command)
-    .bind_buffer(0, 6, scene.materials)
-    .bind_buffer(0, 7, meshlet_instances)
-    .bind_buffer(0, 8, cull_meshlets_command)
-    .bind_buffer(0, 9, cull_meshlets_command)
-    .specialize_constant(0, std::to_underlying(CULL_FLAGS))
-    .push_constants(cull_camera)
-    .dispatch_invocations(cull_camera.mesh_instance_count)
-    .end_compute();
-
-  module //
-    .begin_compute(
-      {{cull_meshlets_command, gir::Access::IndirectRead},
-       {scene.meshes, gir::Access::ComputeRead},
-       {scene.mesh_instances, gir::Access::ComputeRead},
-       {meshlet_instances, gir::Access::ComputeRead},
-       {scene.transforms, gir::Access::ComputeRead},
-       {counts, gir::Access::ComputeRead},
-       {visible_meshlets, gir::Access::ComputeWrite},
-       {cull_triangles_command, gir::Access::ComputeRW},
-       {scene.materials, gir::Access::ComputeRead}}
-    )
-    .with_name("cull meshlets")
-    .bind_compute_pipeline(render_context.pipeline("cull_meshlets"))
-    .bind_buffer(0, 0, scene.meshes)
-    .bind_buffer(0, 1, scene.mesh_instances)
-    .bind_buffer(0, 2, meshlet_instances)
-    .bind_buffer(0, 3, scene.transforms)
-    .bind_buffer(0, 4, counts)
-    .bind_buffer(0, 5, visible_meshlets)
-    .bind_buffer(0, 6, cull_triangles_command)
-    .bind_buffer(0, 7, scene.materials)
-    .specialize_constant(0, std::to_underlying(CULL_FLAGS))
-    .push_constants(cull_camera)
-    .dispatch_indirect(cull_meshlets_command)
-    .end_compute();
-
-  module //
-    .begin_compute(
-      {{cull_triangles_command, gir::Access::IndirectRead},
-       {scene.meshes, gir::Access::ComputeRead},
-       {scene.mesh_instances, gir::Access::ComputeRead},
-       {meshlet_instances, gir::Access::ComputeRead},
-       {counts, gir::Access::ComputeRead},
-       {scene.transforms, gir::Access::ComputeRead},
-       {visible_meshlets, gir::Access::ComputeRead},
-       {indices, gir::Access::ComputeWrite},
-       {draw_command, gir::Access::ComputeRW},
-       {scene.materials, gir::Access::ComputeRead}}
-    )
-    .with_name("cull triangles")
-    .bind_compute_pipeline(render_context.pipeline("cull_triangles"))
-    .bind_buffer(0, 0, scene.meshes)
-    .bind_buffer(0, 1, scene.mesh_instances)
-    .bind_buffer(0, 2, meshlet_instances)
-    .bind_buffer(0, 3, counts)
-    .bind_buffer(0, 4, scene.transforms)
-    .bind_buffer(0, 5, visible_meshlets)
-    .bind_buffer(0, 6, indices)
-    .bind_buffer(0, 7, draw_command)
-    .bind_buffer(0, 8, scene.materials)
-    .specialize_constant(0, std::to_underlying(CULL_FLAGS))
-    .push_constants(cull_camera)
-    .dispatch_indirect(cull_triangles_command)
-    .end_compute();
-
-  return {.meshlet_instances = meshlet_instances, .indices = indices, .draw_command = draw_command};
+  return copy;
 }
 
 static auto draw_visbuffer(
@@ -435,6 +288,7 @@ RendererInstance::~RendererInstance() {
   render_context.free(transforms_buffer);
   render_context.free(previous_transforms_buffer);
   render_context.free(exposure_buffer);
+  shadow_maps.destroy();
 }
 
 auto RendererInstance::update_camera(this RendererInstance& self, const RendererCVar& cvar) -> void {
@@ -506,7 +360,9 @@ auto RendererInstance::update_lighting(this RendererInstance& self, const Render
 
   auto& lighting = self.lighting;
   lighting.sun = nullopt;
+  lighting.sun_shadow = nullopt;
   lighting.lights.clear();
+  lighting.shadow_casters.clear();
   self.scene.world.each([&self, &lighting](flecs::entity entity, const LightComponent& component) -> void {
     const auto world = self.scene.get_resolved_world_transform(entity);
     const auto forward = glm::normalize(glm::mat3(world) * glm::vec3(0.0f, 0.0f, -1.0f));
@@ -516,6 +372,13 @@ auto RendererInstance::update_lighting(this RendererInstance& self, const Render
         .intensity = component.intensity,
         .direction = forward,
       };
+      lighting.sun_shadow = nullopt;
+      if (component.cast_shadows) {
+        lighting.sun_shadow = SunShadow{
+          .first_clipmap_width = component.first_clipmap_width,
+          .clipmap_selection_bias = component.clipmap_selection_bias,
+        };
+      }
       return;
     }
 
@@ -530,6 +393,7 @@ auto RendererInstance::update_lighting(this RendererInstance& self, const Render
       .outer_cone_angle = component.outer_cone_angle,
       .kind = is_spot ? GPU::LightKind::Spot : GPU::LightKind::Point,
     });
+    lighting.shadow_casters.push_back(component.cast_shadows ? entity.id() : 0);
   });
 
   if (lighting.lights.size() > GPU::MAX_LIGHTS) {
@@ -539,6 +403,7 @@ auto RendererInstance::update_lighting(this RendererInstance& self, const Render
     }
 
     lighting.lights.resize(GPU::MAX_LIGHTS);
+    lighting.shadow_casters.resize(GPU::MAX_LIGHTS);
   }
 
   lighting.atmosphere = nullopt;
@@ -663,6 +528,36 @@ auto RendererInstance::upload_scene(this RendererInstance& self, const RendererI
          );
 }
 
+auto RendererInstance::update_shadows(
+  this RendererInstance& self, const RendererInstanceUpdateInfo& info, const RendererCVar& cvar
+) -> void {
+  ZoneScoped;
+
+  const auto is_caster = [](u64 entity) -> bool {
+    return entity != 0;
+  };
+  self.has_shadows = self.has_geometry &&
+                     (self.lighting.sun_shadow || std::ranges::any_of(self.lighting.shadow_casters, is_caster));
+  if (self.has_shadows && !self.shadow_maps.create()) {
+    if (!self.has_warned_shadow_memory) {
+      OX_LOG_ERROR("Failed to allocate the shadow maps, the scene is lit without shadows.");
+      self.has_warned_shadow_memory = true;
+    }
+
+    self.has_shadows = false;
+  }
+
+  if (!self.has_shadows) {
+    // nobody follows what changes until there are shadows again
+    self.shadow_maps.is_stale = true;
+    return;
+  }
+
+  self.shadow_maps.assign_slots(self.lighting);
+  self.shadow_maps.set_changes(info.dirty_mesh_instance_indices, info.removed_mesh_bounds);
+  self.shadow_maps.is_stale |= cvar.cvar_vsm_force_invalidate.as_bool();
+}
+
 auto RendererInstance::update(
   this RendererInstance& self, const RendererInstanceUpdateInfo& info, const RendererCVar& cvar
 ) -> void {
@@ -680,6 +575,9 @@ auto RendererInstance::update(
   // what loaded after the renderer's own update, like the model of a thumbnail, isn't in the buffer yet
   App::mod<Renderer>().sync_materials();
   self.is_uploaded = self.upload_scene(info);
+  self.has_geometry = self.is_uploaded && info.mesh_instance_count != 0 && info.max_meshlet_instance_count != 0 &&
+                      !App::mod<Renderer>().materials_buffer.is_null();
+  self.update_shadows(info, cvar);
 }
 
 auto RendererInstance::render(
@@ -691,12 +589,11 @@ auto RendererInstance::render(
 
   module.clear(target, gir::ClearValue::color(0.0f, 0.0f, 0.0f, 1.0f));
 
-  const auto& materials_buffer = App::mod<Renderer>().materials_buffer;
-  const auto has_geometry = self.is_uploaded && self.mesh_instance_count != 0 && self.max_meshlet_instance_count != 0 &&
-                            !materials_buffer.is_null();
+  const auto is_shadow_view = self.debug_view == GPU::DebugView::RMVSM ||
+                              self.debug_view == GPU::DebugView::RMVSMPointSpot;
   const auto is_lit = self.debug_view == GPU::DebugView::None;
   // without geometry there is still a sky, but no debug view of it
-  if (!self.camera || (!has_geometry && !is_lit)) {
+  if (!self.camera || (!self.has_geometry && !is_lit)) {
     return;
   }
 
@@ -710,37 +607,72 @@ auto RendererInstance::render(
   const auto visbuffer = create_visbuffer(module, extent, is_counting_overdraw);
   const auto gbuffer = create_gbuffer(module, extent);
 
-  if (has_geometry) {
-    auto cull_camera = self.cull_camera;
-    cull_camera.resolution = camera.resolution;
-    cull_camera.mesh_instance_count = self.mesh_instance_count;
-    cull_camera.meshlet_instance_capacity = self.max_meshlet_instance_count;
+  const auto lights = upload_lights(module, render_context, self.lighting.lights, glm::vec3(camera.position));
 
-    const auto instances_size = static_cast<u64>(self.mesh_instance_count) * sizeof(GPU::MeshInstance);
+  auto shadows = option<ShadowValues>();
+  if (self.has_geometry) {
+    const auto mesh_instances = module.import_buffer(self.mesh_instances_buffer, gir::Access::MemoryRead);
     const auto scene = SceneValues{
       .camera = camera_buffer,
       .meshes = module.import_buffer(self.meshes_buffer, gir::Access::MemoryRead),
-      .mesh_instances = module.transient_buffer({
-        .size = instances_size,
-        .usage = gir::BufferUsage::Storage | gir::BufferUsage::TransferDst,
-        .location = gir::MemoryLocation::GpuOnly,
-        .name = "view mesh instances",
-      }),
+      .mesh_instances = copy_mesh_instances(module, mesh_instances, self.mesh_instance_count, "view mesh instances"),
       .transforms = module.import_buffer(self.transforms_buffer, gir::Access::MemoryRead),
       .previous_transforms = module.import_buffer(self.previous_transforms_buffer, gir::Access::MemoryRead),
-      .materials = module.import_buffer(materials_buffer, gir::Access::MemoryRead),
+      .materials = module.import_buffer(App::mod<Renderer>().materials_buffer, gir::Access::MemoryRead),
+      .mesh_instance_count = self.mesh_instance_count,
+      .max_meshlet_instance_count = self.max_meshlet_instance_count,
     };
-    module.copy_buffer(
-      module.import_buffer(self.mesh_instances_buffer, gir::Access::MemoryRead),
-      scene.mesh_instances,
-      {.size = instances_size}
-    );
+    auto cull_camera = self.cull_camera;
+    cull_camera.resolution = camera.resolution;
+    cull_camera.mesh_instance_count = scene.mesh_instance_count;
+    cull_camera.meshlet_instance_capacity = scene.max_meshlet_instance_count;
 
     const auto visible = cull_geometry(module, render_context, scene, cull_camera);
     draw_visbuffer(module, render_context, scene, visible, visbuffer, is_counting_overdraw);
     decode_visbuffer(module, render_context, scene, visible, visbuffer, gbuffer);
-    if (!is_lit) {
+    if (!is_lit && !is_shadow_view) {
       draw_debug_view(module, render_context, scene, visible, visbuffer, gbuffer, target, self.debug_view);
+      return;
+    }
+
+    if (self.has_shadows) {
+      auto shadow_scene = scene;
+      shadow_scene.mesh_instances = copy_mesh_instances(
+        module,
+        mesh_instances,
+        self.mesh_instance_count,
+        "shadow mesh instances"
+      );
+      shadows = draw_shadows(
+        module,
+        render_context,
+        self.shadow_maps,
+        self.lighting,
+        lights,
+        shadow_scene,
+        visible,
+        visbuffer,
+        gbuffer,
+        glm::vec3(camera.position)
+      );
+    }
+
+    // a light that casts no shadow has no pages to show, so that shows the lit scene
+    if (
+      shadows && ((self.debug_view == GPU::DebugView::RMVSM && shadows->has_sun) ||
+                  (self.debug_view == GPU::DebugView::RMVSMPointSpot && shadows->has_pointspot))
+    ) {
+      draw_shadow_debug_view(
+        module,
+        render_context,
+        *shadows,
+        lights,
+        camera_buffer,
+        visbuffer,
+        gbuffer,
+        target,
+        self.debug_view
+      );
       return;
     }
   }
@@ -749,6 +681,8 @@ auto RendererInstance::render(
     module,
     render_context,
     self.lighting,
+    lights,
+    shadows,
     self.atmosphere_images,
     camera,
     camera_buffer,
