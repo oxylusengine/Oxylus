@@ -1,7 +1,5 @@
 #pragma once
 
-#include "Render/Fwd.hpp"
-
 #include <ankerl/unordered_dense.h>
 #include <functional>
 #include <memory>
@@ -11,15 +9,16 @@
 #include <vector>
 
 #include "Core/Types.hpp"
+#include "Render/Fwd.hpp"
 #include "Utils/Log.hpp"
 
 namespace ox {
 template <typename T>
-concept EditorPanel = requires(T& panel, const SwapchainInfo& swapchain_info, const std::string& str, const char* cstr) {
+concept EditorPanel = requires(T& panel, gir::Module& module, const std::string& str, const char* cstr) {
   { panel.visible } -> std::convertible_to<bool>;
 
   { panel.on_update() } -> std::same_as<void>;
-  { panel.on_render(swapchain_info) } -> std::same_as<void>;
+  { panel.on_render(module) } -> std::same_as<void>;
 
   { panel.get_name() } -> std::convertible_to<const char*>;
   { panel.get_id() } -> std::convertible_to<const char*>;
@@ -61,9 +60,9 @@ public:
       }
     });
 
-    render_callbacks.emplace_back([panel](const SwapchainInfo& swapchain_info) {
+    render_callbacks.emplace_back([panel](gir::Module& module) {
       if (panel->visible) {
-        panel->on_render(swapchain_info);
+        panel->on_render(module);
       }
     });
 
@@ -79,7 +78,7 @@ public:
   }
 
   auto update_all(this EditorPanelRegistry& self) -> void;
-  auto render_all(this EditorPanelRegistry& self, const SwapchainInfo& swapchain_info) -> void;
+  auto render_all(this EditorPanelRegistry& self, gir::Module& module) -> void;
 
   auto draw_window_menu(this EditorPanelRegistry& self) -> void;
 
@@ -90,7 +89,7 @@ private:
   Registry registry = {};
 
   std::vector<std::function<void()>> update_callbacks = {};
-  std::vector<std::function<void(const SwapchainInfo&)>> render_callbacks = {};
+  std::vector<std::function<void(gir::Module&)>> render_callbacks = {};
 };
 
 } // namespace ox

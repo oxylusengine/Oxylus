@@ -7,7 +7,6 @@
 #include <glm/vec4.hpp>
 #include <imgui.h>
 #include <memory>
-#include <vir/Fwd.hpp>
 
 #include "Asset/Texture.hpp"
 
@@ -16,11 +15,6 @@ class Renderer;
 class Input;
 class CVarSystem;
 class RuntimeConsole;
-
-struct ImGuiVariables {
-  vir::ValueID vertices = vir::ValueID::Invalid;
-  vir::ValueID indices = vir::ValueID::Invalid;
-};
 
 struct ImGuiShadowLayer {
   f32 sigma = 12.0f;
@@ -68,16 +62,16 @@ public:
 
   void begin_frame(f64 delta_time, glm::vec2 logical_size, glm::vec2 real_size);
   auto set_base_style(this ImGuiRenderer& self, const ImGuiStyle& style) -> void;
-  // finishes the frame's UI, before the program uploads and draws its geometry
+  // finishes the frame's UI, what `render` draws
   auto end_frame(this ImGuiRenderer& self, CVarSystem* scene_cvars = nullptr) -> void;
-  // draws the current UI over `target`, recorded once with the geometry going through `variables`
-  auto record(this ImGuiRenderer& self, vir::Module& module, vir::ValueID target, ImGuiVariables& variables)
-    -> vir::ValueID;
-  // uploads this frame's geometry into the variables `record` declared, before each execution
-  auto bind(this const ImGuiRenderer& self, vir::Program& program, const ImGuiVariables& variables) -> void;
+  // draws the finished UI over `target`
+  auto render(this ImGuiRenderer& self, gir::Module& module, gir::ValueId target) -> void;
 
-  // images are drawn by bindless index, so whatever is shown has to rest at `vir::Access::FragmentSampled`
-  auto add_image(this ImGuiRenderer& self, const TextureView& texture_view) -> ImTextureID;
+  // images are drawn by bindless index, so one has to rest at `gir::Access::FragmentSampled`. One this frame renders to
+  // passes its value too, then the UI waits for it and the frame leaves it there
+  auto add_image(
+    this ImGuiRenderer& self, const TextureView& texture_view, gir::ValueId rendered = gir::ValueId::Invalid
+  ) -> ImTextureID;
 
   ImFont* load_default_font();
   ImFont* load_font(const std::filesystem::path& path, f32 font_size = 0.f, option<ImFontConfig> font_config = nullopt);
@@ -101,6 +95,8 @@ private:
   ImGuiStyle base_style = {};
   // the draw data finalized by the last `end_frame`
   ImDrawData* staged_draw_data = nullptr;
+  // what `add_image` was given since the last `render`
+  ankerl::svector<gir::ValueId, 8> rendered_images = {};
   f32 applied_ui_scale = 0.0f;
   bool keyboard_routed_last_frame = true;
 

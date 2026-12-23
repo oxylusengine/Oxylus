@@ -168,16 +168,8 @@ auto Model::is_mesh_ready(this const Model& self, usize mesh_index) -> bool {
 }
 
 auto Model::destroy_gpu_resources(this const Model& self, RenderContext& render_context) -> void {
-  for (const auto blas : self.mesh_blases) {
-    if (blas != AccelerationStructureID::Invalid) {
-      render_context.destroy_acceleration_structure(blas);
-    }
-  }
-
-  for (const auto buffer : self.gpu_mesh_buffers) {
-    if (buffer != BufferID::Invalid) {
-      render_context.destroy_buffer(buffer);
-    }
+  for (const auto& buffer : self.gpu_mesh_buffers) {
+    render_context.free(buffer);
   }
 }
 

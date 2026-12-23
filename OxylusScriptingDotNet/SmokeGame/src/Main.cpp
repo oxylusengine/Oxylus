@@ -88,12 +88,7 @@ struct SmokeGame {
 
     self.scene->runtime_update(timestep);
 
-    if (
-      const auto rendered = App::get()->render_scene(*self.scene);
-      !rendered && rendered.error() != VK_NOT_READY && rendered.error() != VK_ERROR_OUT_OF_DATE_KHR
-    ) {
-      OX_LOG_ERROR("Couldn't render the frame ({})", std::to_underlying(rendered.error()));
-    }
+    App::get()->render_scene(*self.scene);
 
     self.frame++;
     if (self.is_smoke_test && self.frame >= SMOKE_TEST_FRAMES) {

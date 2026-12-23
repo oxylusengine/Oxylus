@@ -62,7 +62,7 @@ public:
   AssetManagerPanel();
 
   auto on_update(this AssetManagerPanel& self) -> void;
-  auto on_render(this AssetManagerPanel& self, const SwapchainInfo& swapchain_info) -> void;
+  auto on_render(this AssetManagerPanel& self, gir::Module& module) -> void;
 
 private:
   AssetBrowser browser = {};

@@ -10,11 +10,10 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <gir/vulkan.hpp>
 #include <glm/common.hpp>
 #include <imgui_internal.h>
 #include <span>
-#include <vir/RenderGraph.hpp>
-#include <vir/Types.hpp>
 
 #include "Asset/AssetManager.hpp"
 #include "Core/App.hpp"
@@ -25,7 +24,6 @@
 #include "UI/RmlFileInterface.hpp"
 #include "UI/RuntimeConsole.hpp"
 #include "Utils/Log.hpp"
-#include "Utils/Profiler.hpp"
 
 namespace ox {
 // Shadow draws are injected into ImDrawData as command lists whose texture id is an index into
@@ -129,13 +127,13 @@ void ImGuiRenderer::build_fonts() {
   io.Fonts->Build();
   io.Fonts->GetTexDataAsRGBA32(&pixels_data, &width, &height);
   font_texture = Texture::create({
-    .format = vir::Format::RGBA8Unorm,
+    .format = gir::Format::RGBA8Unorm,
     .extent = {static_cast<u32>(width), static_cast<u32>(height), 1_u32},
-    .usage = vir::ImageUsageFlags::Sampled,
+    .usage = gir::ImageUsage::Sampled,
   });
 
   auto pixels = std::span{pixels_data, static_cast<usize>(width * height * 4)};
-  font_texture.upload(pixels, vir::Access::FragmentSampled);
+  font_texture.upload(pixels, gir::Access::FragmentSampled);
 }
 
 ImGuiRenderer::ImGuiRenderer() = default;
@@ -301,14 +299,14 @@ auto ImGuiRenderer::end_frame(this ImGuiRenderer& self, CVarSystem* scene_cvars)
     for (auto* texture : *draw_data->Textures) {
       if (texture->Status == ImTextureStatus_WantCreate || texture->Status == ImTextureStatus_WantUpdates) {
         self.font_texture = Texture::create({
-          .format = vir::Format::RGBA8Unorm,
+          .format = gir::Format::RGBA8Unorm,
           .extent = {static_cast<u32>(texture->Width), static_cast<u32>(texture->Height), 1_u32},
-          .usage = vir::ImageUsageFlags::Sampled,
+          .usage = gir::ImageUsage::Sampled,
         });
         self.font_texture.set_name("imgui font texture");
         self.font_texture.upload(
           {static_cast<u8*>(texture->GetPixels()), static_cast<usize>(texture->GetSizeInBytes())},
-          vir::Access::FragmentSampled
+          gir::Access::FragmentSampled
         );
 
         texture->SetStatus(ImTextureStatus_OK);
@@ -321,16 +319,11 @@ auto ImGuiRenderer::end_frame(this ImGuiRenderer& self, CVarSystem* scene_cvars)
   self.staged_draw_data = draw_data;
 }
 
-auto ImGuiRenderer::bind(this const ImGuiRenderer& self, vir::Program& program, const ImGuiVariables& variables)
-  -> void {
-  ZoneScopedN("upload imgui geometry");
+auto ImGuiRenderer::render(this ImGuiRenderer& self, gir::Module& module, gir::ValueId target) -> void {
+  ZoneScoped;
 
-  if (!program.has_variable(variables.vertices) || !program.has_variable(variables.indices)) {
-    return;
-  }
+  OX_DEFER(&) { self.rendered_images.clear(); };
 
-  program.set(variables.vertices, vir::Buffer{});
-  program.set(variables.indices, vir::Buffer{});
   const auto* draw_data = self.staged_draw_data;
   if (
     !draw_data || draw_data->TotalVtxCount <= 0 || draw_data->TotalIdxCount <= 0 || draw_data->DisplaySize.x <= 0.0f ||
@@ -339,42 +332,31 @@ auto ImGuiRenderer::bind(this const ImGuiRenderer& self, vir::Program& program, 
     return;
   }
 
-  auto& context = App::get_rendercontext();
-  memory::ScopedStack stack;
-  auto vertex_data = stack.alloc<u8>(static_cast<usize>(draw_data->TotalVtxCount) * sizeof(ImDrawVert));
-  auto index_data = stack.alloc<u8>(static_cast<usize>(draw_data->TotalIdxCount) * sizeof(ImDrawIdx));
-  auto vertex_offset = 0_sz;
-  auto index_offset = 0_sz;
-  for (const auto* cmd_list : draw_data->CmdLists) {
-    const auto vertex_size = static_cast<usize>(cmd_list->VtxBuffer.Size) * sizeof(ImDrawVert);
-    const auto index_size = static_cast<usize>(cmd_list->IdxBuffer.Size) * sizeof(ImDrawIdx);
-    if (vertex_size != 0) {
-      std::memcpy(vertex_data.data() + vertex_offset, cmd_list->VtxBuffer.Data, vertex_size);
-    }
-    if (index_size != 0) {
-      std::memcpy(index_data.data() + index_offset, cmd_list->IdxBuffer.Data, index_size);
-    }
-    vertex_offset += vertex_size;
-    index_offset += index_size;
-  }
-
-  const auto vertex_buffer = context.upload_frame_buffer(vertex_data, "imgui vertices");
-  const auto index_buffer = context.upload_frame_buffer(index_data, "imgui indices");
-  if (!vertex_buffer || !index_buffer) {
-    OX_LOG_ERROR("failed to upload the imgui geometry");
+  auto& render_context = App::get_rendercontext();
+  const auto frame_allocator = render_context.frame_context->frame_allocator();
+  const auto allocated_vertices = frame_allocator.allocate_buffer({
+    .size = static_cast<usize>(draw_data->TotalVtxCount) * sizeof(ImDrawVert),
+    .usage = gir::BufferUsage::Storage,
+    .location = gir::MemoryLocation::CpuToGpu,
+    .name = "imgui vertices",
+  });
+  const auto allocated_indices = frame_allocator.allocate_buffer({
+    .size = static_cast<usize>(draw_data->TotalIdxCount) * sizeof(ImDrawIdx),
+    .usage = gir::BufferUsage::Index,
+    .location = gir::MemoryLocation::CpuToGpu,
+    .name = "imgui indices",
+  });
+  if (!allocated_vertices || !allocated_indices) {
+    OX_LOG_ERROR("failed to allocate the imgui geometry");
     return;
   }
 
-  program.set(variables.vertices, *vertex_buffer);
-  program.set(variables.indices, *index_buffer);
-}
-
-auto ImGuiRenderer::record(
-  this ImGuiRenderer& self, vir::Module& module, vir::ValueID target, ImGuiVariables& variables
-) -> vir::ValueID {
-  ZoneScoped;
-
-  auto& render_context = App::get_rendercontext();
+  auto* vertex_data = static_cast<ImDrawVert*>(allocated_vertices->mapped);
+  auto* index_data = static_cast<ImDrawIdx*>(allocated_indices->mapped);
+  for (const auto* cmd_list : draw_data->CmdLists) {
+    vertex_data = std::copy_n(cmd_list->VtxBuffer.Data, cmd_list->VtxBuffer.Size, vertex_data);
+    index_data = std::copy_n(cmd_list->IdxBuffer.Data, cmd_list->IdxBuffer.Size, index_data);
+  }
 
   struct PushConstants {
     u64 vertices = 0;
@@ -394,132 +376,131 @@ auto ImGuiRenderer::record(
   static_assert(offsetof(PushConstants, half_size) == 40, "imgui.slang push constant layout mismatch");
   static_assert(offsetof(PushConstants, cutout_enabled) == 72, "imgui.slang push constant layout mismatch");
 
-  static constexpr auto sampler_info = vir::SamplerInfo{
+  const auto sampler_id = render_context.sampler({
     .mag_filter = VK_FILTER_LINEAR,
     .min_filter = VK_FILTER_LINEAR,
     .mipmap_mode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
     .address_mode_u = VK_SAMPLER_ADDRESS_MODE_REPEAT,
     .address_mode_v = VK_SAMPLER_ADDRESS_MODE_REPEAT,
     .address_mode_w = VK_SAMPLER_ADDRESS_MODE_REPEAT,
+  });
+  const auto sampler_index = SlotMap_decode_id(sampler_id).index;
+
+  const auto vertices = module.import_buffer(*allocated_vertices, gir::Access::HostWrite);
+  const auto indices = module.import_buffer(*allocated_indices, gir::Access::HostWrite);
+  auto accesses = ankerl::svector<gir::ResourceAccess, 16>{
+    {target, gir::Access::ColorRW},
+    {vertices, gir::Access::VertexRead},
+    {indices, gir::Access::IndexRead},
   };
-  const auto sampler_index = SlotMap_decode_id(render_context.cached_sampler(sampler_info)).index;
+  for (const auto image : self.rendered_images) {
+    accesses.push_back({image, gir::Access::FragmentSampled});
+  }
 
-  const auto vertices = module.declare_buffer_var("imgui vertices", vir::Access::None);
-  const auto indices = module.declare_buffer_var("imgui indices", vir::Access::None);
-  variables = {.vertices = vertices, .indices = indices};
-
-  // the draw lists are whatever the frame built, so they are walked when the program runs
-  const auto draws = module.declare_callback_var(
-    "imgui",
-    [&self, sampler_index, vertices, indices](vir::Recorder& recorder) -> void {
-      const auto* draw_data = self.staged_draw_data;
-      if (!draw_data) {
-        return;
-      }
-
-      const auto vertex_buffer = recorder.buffer(vertices);
-      const auto index_buffer = recorder.buffer(indices);
-      if (vertex_buffer.is_null() || index_buffer.is_null()) {
-        return;
-      }
-
-      const auto area = recorder.render_area();
-      const auto scale = glm::vec2(2.0f / draw_data->DisplaySize.x, 2.0f / draw_data->DisplaySize.y);
-      const auto translate = glm::vec2(
-        -1.0f - draw_data->DisplayPos.x * scale.x,
-        -1.0f - draw_data->DisplayPos.y * scale.y
-      );
-      // projects clip rectangles into framebuffer space
-      const auto clip_off = draw_data->DisplayPos;
-      const auto clip_scale = draw_data->FramebufferScale;
-
-      recorder.bind_index_buffer(index_buffer, sizeof(ImDrawIdx) == 2 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
-      // the lists share one buffer of each, so every draw is offset by the lists before it
-      auto global_vtx_offset = 0_u32;
-      auto global_idx_offset = 0_u32;
-      for (const auto* cmd_list : draw_data->CmdLists) {
-        for (const auto& im_cmd : cmd_list->CmdBuffer) {
-          if (im_cmd.UserCallback != nullptr) {
-            if (im_cmd.UserCallback != ImDrawCallback_ResetRenderState) {
-              im_cmd.UserCallback(cmd_list, &im_cmd);
-            }
-
-            continue;
-          }
-
-          auto clip_min = glm::vec2(
-            (im_cmd.ClipRect.x - clip_off.x) * clip_scale.x,
-            (im_cmd.ClipRect.y - clip_off.y) * clip_scale.y
-          );
-          const auto clip_max = glm::vec2(
-            (im_cmd.ClipRect.z - clip_off.x) * clip_scale.x,
-            (im_cmd.ClipRect.w - clip_off.y) * clip_scale.y
-          );
-          if (
-            clip_min.x >= static_cast<f32>(area.extent.width) || clip_min.y >= static_cast<f32>(area.extent.height) ||
-            clip_max.x < 0.0f || clip_max.y < 0.0f
-          ) {
-            continue;
-          }
-
-          // negative offsets are illegal for vkCmdSetScissor
-          clip_min = glm::max(clip_min, glm::vec2(0.0f));
-          recorder.set_scissor_absolute({
-            .offset = {static_cast<i32>(clip_min.x), static_cast<i32>(clip_min.y)},
-            .extent = {static_cast<u32>(clip_max.x - clip_min.x), static_cast<u32>(clip_max.y - clip_min.y)},
-          });
-
-          auto push = PushConstants{
-            .vertices = vertex_buffer.device_address + (im_cmd.VtxOffset + global_vtx_offset) * sizeof(ImDrawVert),
-            .translate = translate,
-            .scale = scale,
-            .sampler_index = sampler_index,
-          };
-          const auto texture_id = im_cmd.GetTexID();
-          if (texture_id >= SHADOW_TEX_ID_BASE) {
-            const auto& shadow = self.shadow_draw_data[texture_id - SHADOW_TEX_ID_BASE];
-            push.is_shadow = 1;
-            push.corner_radius = shadow.corner_radius;
-            push.half_size = shadow.half_size;
-            push.sigma = shadow.sigma;
-            push.cutout_radius = shadow.cutout_radius;
-            push.cutout_center = shadow.cutout_center;
-            push.cutout_half_size = shadow.cutout_half_size;
-            push.cutout_enabled = shadow.cutout_enabled;
-          } else {
-            // Dear ImGui treats id 0 as no texture, so ids are bindless indices plus one
-            push.image_index = static_cast<u32>(texture_id - 1);
-          }
-
-          // the shader block ends at the last field, before C++ tail padding
-          recorder
-            .push_constant_bytes(
-              0,
-              std::span{
-                reinterpret_cast<const u8*>(&push),
-                offsetof(PushConstants, cutout_enabled) + sizeof(push.cutout_enabled)
-              }
-            )
-            .draw_indexed(im_cmd.ElemCount, 1, im_cmd.IdxOffset + global_idx_offset, 0, 0);
-        }
-
-        global_idx_offset += static_cast<u32>(cmd_list->IdxBuffer.Size);
-        global_vtx_offset += static_cast<u32>(cmd_list->VtxBuffer.Size);
-      }
-    }
-  );
-
-  return module
-    .begin_rendering(
-      {{target, vir::Access::ColorRW}, {vertices, vir::Access::VertexRead}, {indices, vir::Access::IndexRead}}
-    )
+  // the draw lists differ from frame to frame, recorded as passes each would be a frame shape of its own
+  module //
+    .begin_rendering(accesses)
     .with_name("imgui")
     .bind_graphics_pipeline(render_context.pipeline("imgui"))
-    .set_color_blend(0, vir::BlendPreset::AlphaBlend)
-    .set_viewport(0, vir::Rect2D::framebuffer())
-    .set_scissor(0, vir::Rect2D::framebuffer())
-    .record_from(draws)
-    .end_rendering()[0];
+    .set_color_blend(0, gir::BlendPreset::AlphaBlend)
+    .set_viewport(0, gir::Rect2DSpec::framebuffer())
+    .set_scissor(0, gir::Rect2DSpec::framebuffer())
+    .record(
+      [&self,
+       sampler_index,
+       draw_data,
+       index_buffer = *allocated_indices,
+       vertex_address = render_context.device_address(*allocated_vertices)](gir::Recorder& recorder) -> void {
+        const auto area = recorder.render_area();
+        const auto scale = glm::vec2(2.0f / draw_data->DisplaySize.x, 2.0f / draw_data->DisplaySize.y);
+        const auto translate = glm::vec2(
+          -1.0f - draw_data->DisplayPos.x * scale.x,
+          -1.0f - draw_data->DisplayPos.y * scale.y
+        );
+        // projects clip rectangles into framebuffer space
+        const auto clip_off = draw_data->DisplayPos;
+        const auto clip_scale = draw_data->FramebufferScale;
+
+        recorder.bind_index_buffer(index_buffer, sizeof(ImDrawIdx) == 2 ? gir::IndexType::U16 : gir::IndexType::U32);
+        // the lists share one buffer of each, so every draw is offset by the lists before it
+        auto global_vtx_offset = 0_u32;
+        auto global_idx_offset = 0_u32;
+        for (const auto* cmd_list : draw_data->CmdLists) {
+          for (const auto& im_cmd : cmd_list->CmdBuffer) {
+            if (im_cmd.UserCallback != nullptr) {
+              if (im_cmd.UserCallback != ImDrawCallback_ResetRenderState) {
+                im_cmd.UserCallback(cmd_list, &im_cmd);
+              }
+
+              continue;
+            }
+
+            auto clip_min = glm::vec2(
+              (im_cmd.ClipRect.x - clip_off.x) * clip_scale.x,
+              (im_cmd.ClipRect.y - clip_off.y) * clip_scale.y
+            );
+            const auto clip_max = glm::vec2(
+              (im_cmd.ClipRect.z - clip_off.x) * clip_scale.x,
+              (im_cmd.ClipRect.w - clip_off.y) * clip_scale.y
+            );
+            if (
+              clip_min.x >= static_cast<f32>(area.width) || clip_min.y >= static_cast<f32>(area.height) ||
+              clip_max.x < 0.0f || clip_max.y < 0.0f
+            ) {
+              continue;
+            }
+
+            // negative offsets are illegal for vkCmdSetScissor
+            clip_min = glm::max(clip_min, glm::vec2(0.0f));
+            recorder.set_scissor(
+              0,
+              gir::Rect2DSpec::absolute(
+                static_cast<i32>(clip_min.x),
+                static_cast<i32>(clip_min.y),
+                static_cast<u32>(clip_max.x - clip_min.x),
+                static_cast<u32>(clip_max.y - clip_min.y)
+              )
+            );
+
+            auto push = PushConstants{
+              .vertices = vertex_address + (im_cmd.VtxOffset + global_vtx_offset) * sizeof(ImDrawVert),
+              .translate = translate,
+              .scale = scale,
+              .sampler_index = sampler_index,
+            };
+            const auto texture_id = im_cmd.GetTexID();
+            if (texture_id >= SHADOW_TEX_ID_BASE) {
+              const auto& shadow = self.shadow_draw_data[texture_id - SHADOW_TEX_ID_BASE];
+              push.is_shadow = 1;
+              push.corner_radius = shadow.corner_radius;
+              push.half_size = shadow.half_size;
+              push.sigma = shadow.sigma;
+              push.cutout_radius = shadow.cutout_radius;
+              push.cutout_center = shadow.cutout_center;
+              push.cutout_half_size = shadow.cutout_half_size;
+              push.cutout_enabled = shadow.cutout_enabled;
+            } else {
+              // Dear ImGui treats id 0 as no texture, so ids are bindless indices plus one
+              push.image_index = static_cast<u32>(texture_id - 1);
+            }
+
+            // the shader block ends at the last field, before C++ tail padding
+            recorder
+              .push_constant_bytes(
+                0,
+                std::span{
+                  reinterpret_cast<const u8*>(&push),
+                  offsetof(PushConstants, cutout_enabled) + sizeof(push.cutout_enabled)
+                }
+              )
+              .draw_indexed(im_cmd.ElemCount, 1, im_cmd.IdxOffset + global_idx_offset, 0, 0);
+          }
+
+          global_idx_offset += static_cast<u32>(cmd_list->IdxBuffer.Size);
+          global_vtx_offset += static_cast<u32>(cmd_list->VtxBuffer.Size);
+        }
+      }
+    );
 }
 
 auto ImGuiRenderer::build_window_shadows(this ImGuiRenderer& self, ImDrawData* draw_data) -> void {
@@ -619,8 +600,14 @@ auto ImGuiRenderer::build_window_shadows(this ImGuiRenderer& self, ImDrawData* d
   draw_data->CmdListsCount = draw_data->CmdLists.Size;
 }
 
-auto ImGuiRenderer::add_image(this ImGuiRenderer&, const TextureView& texture_view) -> ImTextureID {
-  return static_cast<ImTextureID>(SlotMap_decode_id(texture_view.get_view_id()).index) + 1;
+auto ImGuiRenderer::add_image(this ImGuiRenderer& self, const TextureView& texture_view, gir::ValueId rendered)
+  -> ImTextureID {
+  if (rendered != gir::ValueId::Invalid && !std::ranges::contains(self.rendered_images, rendered)) {
+    self.rendered_images.push_back(rendered);
+    App::get_rendercontext().leave_at(rendered, gir::Access::FragmentSampled);
+  }
+
+  return static_cast<ImTextureID>(SlotMap_decode_id(texture_view.image_view_id).index) + 1;
 }
 
 void ImGuiRenderer::on_mouse_pos(glm::vec2 pos) {

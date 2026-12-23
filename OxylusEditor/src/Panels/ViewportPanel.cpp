@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <gir/vulkan.hpp>
 #include <glm/gtc/color_space.hpp>
 #include <glm/gtc/packing.hpp>
 #include <glm/gtx/matrix_decompose.hpp>
@@ -13,10 +14,6 @@
 #include <imgui.h>
 #include <limits>
 #include <type_traits>
-#include <vir/Allocator.hpp>
-#include <vir/Module.hpp>
-#include <vir/RenderGraph.hpp>
-#include <vir/Types.hpp>
 
 #include "Actions/EntityActions.hpp"
 #include "Actions/SceneActions.hpp"
@@ -37,41 +34,37 @@
 #include "Render/RenderContext.hpp"
 #include "Render/RendererInstance.hpp"
 #include "Render/Upscaler.hpp"
-#include "Render/Utils/PushConstants.hpp"
-#include "Render/Utils/Samplers.hpp"
-#include "Render/Utils/TextureFormat.hpp"
 #include "Scene/ComponentRegistry.hpp"
 #include "Scene/Components.hpp"
 #include "UI/ImGuiRenderer.hpp"
 #include "UI/PayloadData.hpp"
 #include "UI/RmlUI.hpp"
 #include "UI/UI.hpp"
-#include "Utils/EditorGrid.hpp"
 #include "Utils/Log.hpp"
 #include "Utils/OxMath.hpp"
 #include "Utils/Png.hpp"
 #include "Utils/ThumbnailManager.hpp"
 
 namespace ox {
-static auto capture_bytes_per_pixel(vir::Format format) -> u32 {
+static auto capture_bytes_per_pixel(gir::Format format) -> u32 {
   switch (format) {
-    case vir::Format::RGBA8Unorm  :
-    case vir::Format::RGBA8Srgb   :
-    case vir::Format::BGRA8Unorm  :
-    case vir::Format::BGRA8Srgb   : return 4;
-    case vir::Format::RGBA16Sfloat: return 8;
-    default                       : return 0;
+    case gir::Format::RGBA8Unorm :
+    case gir::Format::RGBA8Srgb  :
+    case gir::Format::BGRA8Unorm :
+    case gir::Format::BGRA8Srgb  : return 4;
+    case gir::Format::RGBA16Float: return 8;
+    default                      : return 0;
   }
 }
 
 // RGBA8 with alpha forced opaque, scRGB is read as linear with 1.0 as paper white
-static auto convert_capture_pixels(std::span<const u8> source, vir::Format format, u32 width, u32 height) -> RgbaImage {
+static auto convert_capture_pixels(std::span<const u8> source, gir::Format format, u32 width, u32 height) -> RgbaImage {
   const auto count = static_cast<usize>(width) * height;
   auto out = RgbaImage{.pixels = std::vector<u8>(count * 4), .width = width, .height = height};
-  const auto is_bgra = format == vir::Format::BGRA8Unorm || format == vir::Format::BGRA8Srgb;
+  const auto is_bgra = format == gir::Format::BGRA8Unorm || format == gir::Format::BGRA8Srgb;
   for (usize index = 0; index < count; index++) {
     auto* texel = &out.pixels[index * 4];
-    if (format == vir::Format::RGBA16Sfloat) {
+    if (format == gir::Format::RGBA16Float) {
       u16 halves[3] = {};
       std::memcpy(halves, source.data() + index * 4 * sizeof(u16), sizeof(halves));
       const auto linear = glm::clamp(
@@ -110,24 +103,6 @@ static auto draw_unit_box(DebugRenderer& debug_renderer, const glm::mat4& world,
       }
     }
   }
-}
-
-static auto dump_frame_ir(const RendererInstance& renderer_instance) -> void {
-  const auto ir = renderer_instance.dump_program();
-  if (ir.empty()) {
-    OX_LOG_WARN("no frame program has been compiled yet");
-    return;
-  }
-
-  const auto path = std::filesystem::absolute("logs/frame_ir.txt");
-  auto file = File(path, FileAccess::Write);
-  if (file.error != FileError::None) {
-    OX_LOG_ERROR("failed to open {}: {}", path.string(), file_error_to_str(file.error));
-    return;
-  }
-
-  file.write(ir);
-  OX_LOG_INFO("wrote frame IR to {}", path.string());
 }
 
 struct GizmoInfo {
@@ -471,7 +446,7 @@ ViewportPanel::ViewportPanel() : EditorPanelState("Viewport", ICON_MDI_TERRAIN, 
   ZoneScoped;
 
   auto& render_context = App::get_rendercontext();
-  if (render_context.pipeline("entity_mouse_picking") == vir::PipelineID::Invalid) {
+  if (render_context.pipeline("entity_mouse_picking") == gir::PipelineId::Invalid) {
     auto& vfs = App::get_vfs();
     auto shaders_dir = vfs.resolve_physical_dir(VFS::APP_DIR, "Shaders");
     auto shader_file = AssetFile::unpack(shaders_dir / "editor.oxpack");
@@ -479,20 +454,13 @@ ViewportPanel::ViewportPanel() : EditorPanelState("Viewport", ICON_MDI_TERRAIN, 
       return;
     }
 
-    for (const auto& entry : shader_file->entries) {
-      const auto* pipeline_data = std::get_if<ShaderPipelineData>(&entry.data);
-      if (!pipeline_data) {
-        continue;
-      }
-
-      render_context.create_pipeline(*pipeline_data);
-    }
+    render_context.create_pipelines(*shader_file);
   }
 }
 
 ViewportPanel::~ViewportPanel() {
   for (const auto& readback : capture_readbacks) {
-    App::get_rendercontext().destroy_buffer(readback.buffer);
+    App::get_rendercontext().free(readback.buffer);
     for (const auto& request : readback.requests) {
       request.capture->fail("the viewport was closed");
     }
@@ -502,23 +470,13 @@ ViewportPanel::~ViewportPanel() {
     request.capture->fail("the viewport was closed");
   }
 
-  for (const auto& request : pick_requests) {
-    request.pick->fail("the viewport was closed");
-  }
-
-  for (const auto* pick : {&pending_pick_2d, &pending_pick_3d}) {
-    if (pick->buffer != BufferID::Invalid) {
-      App::get_rendercontext().destroy_buffer(pick->buffer);
-    }
-  }
-
   auto& event_system = App::get_event_system();
   if (editor_scene) {
     std::ignore = event_system.emit<Editor::SceneStopEvent>(Editor::SceneStopEvent(editor_scene->get_id()));
   }
 }
 
-auto ViewportPanel::on_render(this ViewportPanel& self, const SwapchainInfo& swapchain_info) -> void {
+auto ViewportPanel::on_render(this ViewportPanel& self, gir::Module& module) -> void {
   ZoneScoped;
 
   constexpr ImGuiWindowFlags flags = ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_MenuBar;
@@ -722,99 +680,36 @@ auto ViewportPanel::on_render(this ViewportPanel& self, const SwapchainInfo& swa
                                            self.editor_camera.has<CameraComponent>();
       renderer_instance->camera_override = is_editor_camera_usable ? self.editor_camera.id() : 0;
 
-      constexpr auto get_mouse_texel_coords =
-        [](glm::uvec2 render_s, ImVec2 window_pos, ImVec2 content_min, ImVec2 content_max, ImVec2 mouse_pos)
-        -> glm::uvec2 {
-        ImVec2 rendered_min = {window_pos.x + content_min.x, window_pos.y + content_min.y};
-        ImVec2 rendered_max = {window_pos.x + content_max.x, window_pos.y + content_max.y};
-        ImVec2 rendered_size = {rendered_max.x - rendered_min.x, rendered_max.y - rendered_min.y};
+      const auto mouse_pos = ImGui::GetMousePos();
+      const auto mouse_uv = glm::vec2(
+                              mouse_pos.x - self.viewport_bounds_[0].x,
+                              mouse_pos.y - self.viewport_bounds_[0].y
+                            ) /
+                            glm::vec2(self.render_size.x, self.render_size.y);
+      self.update_terrain_brush(mouse_uv);
 
-        if (
-          mouse_pos.x < rendered_min.x || mouse_pos.x > rendered_max.x || mouse_pos.y < rendered_min.y ||
-          mouse_pos.y > rendered_max.y
-        ) {
-          return glm::uvec2(~0_u32);
-        }
-
-        glm::vec2 mouse_rel = {mouse_pos.x - rendered_min.x, mouse_pos.y - rendered_min.y};
-
-        return glm::uvec2{
-          static_cast<u32>((mouse_rel.x / rendered_size.x) * render_s.x),
-          static_cast<u32>((mouse_rel.y / rendered_size.y) * render_s.y)
-        };
-      };
-
-      auto mouse_pos = ImGui::GetMousePos();
-
-      ImVec2 corrected_min_region = {
-        viewport_min_region.x + self.viewport_offset.x,
-        viewport_min_region.y + self.viewport_offset.y
-      };
-      ImVec2 corrected_max_region = {
-        corrected_min_region.x + self.render_size.x,
-        corrected_min_region.y + self.render_size.y
-      };
-
-      // picking and the terrain brush index the visbuffer, which sits at render resolution while an
-      // upscaler is active, so map into that rather than the displayed size
-      const auto picking_render_size = renderer_instance->get_render_size();
-      const auto picking_target_size = picking_render_size.x > 0 && picking_render_size.y > 0
-                                         ? picking_render_size
-                                         : glm::uvec2(self.scaled_render_size.x, self.scaled_render_size.y);
-
-      glm::uvec2 picking_texel = get_mouse_texel_coords(
-        {static_cast<f32>(picking_target_size.x), static_cast<f32>(picking_target_size.y)},
-        self.viewport_position,
-        corrected_min_region,
-        corrected_max_region,
-        mouse_pos
+      const auto target = self.scene_target.begin(
+        module,
+        {static_cast<u32>(self.scaled_render_size.x), static_cast<u32>(self.scaled_render_size.y)}
       );
-      auto pick_texel = picking_texel;
-      if (!self.pick_requests.empty() && !self.is_view_pick_issued) {
-        const auto target_size = glm::vec2(picking_target_size);
-        const auto texel = glm::clamp(self.pick_requests.front().uv * target_size, glm::vec2(0.0f), target_size - 1.0f);
-        pick_texel = glm::uvec2(texel);
-      }
-
-      const auto has_view_pick = !self.pick_requests.empty();
-      if ((self.mouse_picking_enabled && !self.terrain_brush_enabled) || has_view_pick) {
-        self.mouse_picking_stages(renderer_instance, pick_texel);
-      }
-
-      self.update_terrain_brush(
-        picking_texel.x == ~0_u32 ? glm::vec2(-1.0f) : glm::vec2(picking_texel) / glm::vec2(picking_target_size)
-      );
-
-      if (editor.editor_cvar.cvar_draw_grid.as_bool()) {
-        add_editor_grid_stage(*renderer_instance, [] {
-          return App::mod<Editor>().editor_cvar.cvar_draw_grid_distance.get();
-        });
-      }
-
-      const auto& scene_target = self.scene_target.ensure(
-        {static_cast<u32>(self.scaled_render_size.x), static_cast<u32>(self.scaled_render_size.y)},
-        swapchain_info.format
-      );
-      const auto rendered = self.editor_scene->get_scene()->render(
-        scene_target.attachment_info(),
+      self.editor_scene->get_scene()->render(
+        module,
+        target,
         glm::ivec2{static_cast<i32>(self.viewport_bounds_[0].x), static_cast<i32>(self.viewport_bounds_[0].y)},
         glm::ivec2{static_cast<i32>(self.render_size.x), static_cast<i32>(self.render_size.y)},
         glm::ivec2{static_cast<i32>(self.scaled_render_size.x), static_cast<i32>(self.scaled_render_size.y)},
         self.is_viewport_focused
       );
-      self.pending_pick_2d.submitted(rendered);
-      self.pending_pick_3d.submitted(rendered);
-      if (!rendered) {
-        OX_LOG_ERROR("failed to render the viewport ({})", std::to_underlying(rendered.error()));
-      } else {
-        self.rendered_frames += 1;
-        self.record_captures();
-      }
+      self.rendered_frames += 1;
+      self.record_captures(module, target);
 
       ImGui::SetCursorPos(
         {ImGui::GetCursorPosX() + self.viewport_offset.x, ImGui::GetCursorPosY() + self.viewport_offset.y}
       );
-      UI::image(scene_target.view(), ImVec2{self.render_size.x, self.render_size.y});
+      ImGui::Image(
+        App::mod<ImGuiRenderer>().add_image(self.scene_target.texture.view(), target),
+        ImVec2{self.render_size.x, self.render_size.y}
+      );
 
       self.drag_drop();
     }
@@ -1078,19 +973,6 @@ auto ViewportPanel::draw_stats_overlay(this const ViewportPanel& self, bool draw
       ImGui::Text("Entities with rigidbody: %d", rigidbody_entities_count);
       const auto audio_entities_count = self.editor_scene->get_scene()->world.count<AudioSourceComponent>();
       ImGui::Text("Entities with audio: %d", audio_entities_count);
-
-      if (const auto* renderer_instance = self.editor_scene->get_scene()->get_renderer_instance()) {
-        const auto& stats = renderer_instance->program_stats;
-        ImGui::Text("Frame programs: %u cached", stats.cached_count);
-        ImGui::Text("Compiles: %u (last %.1f ms)", stats.compile_count, stats.last_compile_ms);
-        if (stats.recompile_count > 0) {
-          ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.3f, 1.0f), "Evicted recompiles: %u", stats.recompile_count);
-        }
-
-        if (ImGui::SmallButton("Dump frame IR")) {
-          dump_frame_ir(*renderer_instance);
-        }
-      }
     }
   }
   ImGui::EndChild();
@@ -1662,11 +1544,7 @@ auto ViewportPanel::draw_device_settings(this ViewportPanel&, SettingsUI& ui) ->
     ui.info("GPU", render_context.device_name, render_context.device_name.c_str());
     ui.info(
       "Swapchain",
-      stack.format_char(
-        "{}x{}",
-        render_context.swapchain_info().extent.width,
-        render_context.swapchain_info().extent.height
-      )
+      stack.format_char("{}x{}", render_context.swapchain_extent.width, render_context.swapchain_extent.height)
     );
     ui.info(
       "Window",
@@ -2129,594 +2007,6 @@ void ViewportPanel::draw_gizmos(this ViewportPanel& self) {
   }
 }
 
-// The visbuffer stores terrain as a single reserved instance id with no meshlet behind it, so the
-// transform of the entity owning the terrain has to be supplied to the shaders separately.
-static auto get_terrain_transform_index(const Scene* scene) -> u32 {
-  if (scene == nullptr || !scene->terrain_entity) {
-    return ~0_u32;
-  }
-
-  auto transform_id = scene->get_entity_transform_id(scene->terrain_entity);
-  if (!transform_id.has_value()) {
-    return ~0_u32;
-  }
-
-  return SlotMap_decode_id(*transform_id).index;
-}
-
-static auto pick_entity(EditorScene* s, u32 transform_index) -> void {
-  ZoneScoped;
-
-  auto& editor = App::mod<Editor>();
-  if (transform_index != ~0_u32) {
-    if (s->get_scene()->transform_index_entities_map.contains(transform_index)) {
-      auto& editor_context = editor.get_context();
-
-      // first pick the parent if parent is already picked then pick the actual entity
-      auto entity = s->get_scene()->transform_index_entities_map.at(transform_index);
-      auto top_parent = entity;
-      while (top_parent.parent() != flecs::entity::null()) {
-        top_parent = top_parent.parent();
-      }
-      if (editor_context.entity.has_value()) {
-        if (editor_context.entity.value() == top_parent) {
-          top_parent = entity;
-        }
-      }
-
-      editor_context.reset(EditorContext::Type::Entity, nullopt, top_parent);
-    }
-  } else {
-    auto& editor_context = editor.get_context();
-    editor_context.reset();
-  }
-}
-
-// the frame's refractor visbuffer and the meshlet list it indexes, or stand-ins holding no refractor when the
-// shape has none, so the stages record the same passes either way
-static auto refractor_stage_resources(RenderStageContext& ctx) -> std::pair<vir::ValueID, vir::ValueID> {
-  if (ctx.image_resources.contains("refractor_visbuffer_attachment")) {
-    return {
-      ctx.get_image_resource("refractor_visbuffer_attachment"),
-      ctx.get_buffer_resource("transparent_meshlet_instances_buffer")
-    };
-  }
-
-  auto& module = ctx.module;
-  auto refractor_visbuffer = module.transient_image(
-    {.extent = {1, 1, 1}, .format = vir::Format::R32Uint, .name = "no refractor visbuffer"}
-  );
-  refractor_visbuffer = module.clear(refractor_visbuffer, vir::ClearValue::rgba_u32(~0_u32, ~0_u32, ~0_u32, ~0_u32));
-  const auto transparent_meshlet_instances = module.transient_buffer({
-    .size = sizeof(GPU::MeshletInstance),
-    .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-    .location = vir::MemoryLocation::GpuOnly,
-    .name = "no transparent meshlet instances",
-  });
-
-  return {refractor_visbuffer, transparent_meshlet_instances};
-}
-
-static auto store_refractor_stage_resources(
-  RenderStageContext& ctx, vir::ValueID refractor_visbuffer, vir::ValueID transparent_meshlet_instances
-) -> void {
-  if (!ctx.image_resources.contains("refractor_visbuffer_attachment")) {
-    return;
-  }
-
-  ctx.set_image_resource("refractor_visbuffer_attachment", refractor_visbuffer)
-    .set_buffer_resource("transparent_meshlet_instances_buffer", transparent_meshlet_instances);
-}
-
-using HighlightMaskPush = PushConstants<u32, u32>;
-using PickPush2D = PushConstants<glm::uvec2, u64>;
-using PickPush3D = PushConstants<glm::uvec2, u64, u32>;
-
-// the stages are recorded into the scene's program once and kept, so everything that changes per
-// frame reaches them through the variables they declare and bind
-static auto highlight_mask_stage(RenderStageContext& ctx) -> void {
-  ZoneScoped;
-
-  auto& module = ctx.module;
-  auto& render_context = ctx.render_context;
-  auto visbuffer_attachment = ctx.get_image_resource("visbuffer_attachment");
-  auto meshlet_instances_buffer = ctx.get_buffer_resource("meshlet_instances_buffer");
-  auto mesh_instances_buffer = ctx.get_buffer_resource("mesh_instances_buffer");
-  auto [refractor_visbuffer, transparent_meshlet_instances] = refractor_stage_resources(ctx);
-  auto transform_indices = module.declare_buffer_var("highlight transform indices", vir::Access::None);
-  const auto push = module.declare_bytes_var("highlight mask push", sizeof(HighlightMaskPush));
-  const auto highlight_condition = module.declare_bool_var("is highlighting", false);
-  ctx.variables["highlight transform indices"] = transform_indices;
-  ctx.variables["highlight mask push"] = push;
-  ctx.variables["is highlighting"] = highlight_condition;
-
-  const auto extent = module.image_extent(visbuffer_attachment).value_or(vir::Extent3D{1, 1, 1});
-  auto silhouette_mask = module.transient_image(
-    {.extent = extent, .format = vir::Format::R8Unorm, .name = "selection silhouette mask"}
-  );
-
-  std::tie(
-    silhouette_mask,
-    visbuffer_attachment,
-    meshlet_instances_buffer,
-    mesh_instances_buffer,
-    std::ignore,
-    refractor_visbuffer,
-    transparent_meshlet_instances
-  ) =
-    std::tuple_cat(module.set_condition(
-      highlight_condition,
-      [&](vir::Module& arm) {
-        const auto cleared_mask = arm.clear(silhouette_mask, vir::ClearValue::rgba_f32(0.0f, 0.0f, 0.0f, 1.0f));
-        return arm
-          .begin_compute(
-            {{cleared_mask, vir::Access::ComputeWrite},
-             {visbuffer_attachment, vir::Access::ComputeSampled},
-             {meshlet_instances_buffer, vir::Access::ComputeRead},
-             {mesh_instances_buffer, vir::Access::ComputeRead},
-             {transform_indices, vir::Access::ComputeRead},
-             {refractor_visbuffer, vir::Access::ComputeSampled},
-             {transparent_meshlet_instances, vir::Access::ComputeRead}}
-          )
-          .with_name("highlight mask")
-          .bind_compute_pipeline(render_context.pipeline("highlight_mask_generate"))
-          .bind_buffer(0, 0, meshlet_instances_buffer)
-          .bind_buffer(0, 1, mesh_instances_buffer)
-          .bind_image(0, 2, visbuffer_attachment)
-          .bind_image(0, 3, cleared_mask)
-          .bind_buffer(0, 4, transform_indices)
-          .bind_image(0, 5, refractor_visbuffer)
-          .bind_buffer(0, 6, transparent_meshlet_instances)
-          .push_constants_from(push)
-          .dispatch_invocations_per_pixel(cleared_mask)
-          .end_compute();
-      },
-      [&](vir::Module&) {
-        return std::array{
-          silhouette_mask,
-          visbuffer_attachment,
-          meshlet_instances_buffer,
-          mesh_instances_buffer,
-          transform_indices,
-          refractor_visbuffer,
-          transparent_meshlet_instances
-        };
-      }
-    ));
-
-  store_refractor_stage_resources(ctx, refractor_visbuffer, transparent_meshlet_instances);
-  ctx.set_shared_image_resource("silhouette_mask", silhouette_mask)
-    .set_image_resource("visbuffer_attachment", visbuffer_attachment)
-    .set_buffer_resource("meshlet_instances_buffer", meshlet_instances_buffer)
-    .set_buffer_resource("mesh_instances_buffer", mesh_instances_buffer);
-}
-
-static auto highlight_mask_bind(vir::Program& program, const StageVariables& variables, ViewportPanel& panel) -> void {
-  program.set(variables.at("is highlighting"), !panel.highlight_indices.empty());
-  program.set(variables.at("highlight transform indices"), panel.highlight_indices_buffer);
-  program.set_bytes(
-    variables.at("highlight mask push"),
-    HighlightMaskPush(static_cast<u32>(panel.highlight_indices.size()), panel.highlight_terrain_index)
-  );
-}
-
-static auto highlight_composite_stage(RenderStageContext& ctx) -> void {
-  ZoneScoped;
-
-  auto silhouette_mask = ctx.get_shared_image_resource("silhouette_mask");
-  if (!silhouette_mask.has_value()) {
-    return;
-  }
-
-  auto& module = ctx.module;
-  auto& render_context = ctx.render_context;
-  auto result_attachment = ctx.get_image_resource("result_attachment");
-  auto depth_attachment = ctx.get_image_resource("depth_attachment");
-  const auto highlight_condition = module.declare_bool_var("is highlighting composite", false);
-  ctx.variables["is highlighting composite"] = highlight_condition;
-
-  const auto mask_extent = module.image_extent(*silhouette_mask).value_or(vir::Extent3D{1, 1, 1});
-  const auto result_extent = module.image_extent(result_attachment)
-                               .value_or(vir::Extent3D{ctx.display_size.x, ctx.display_size.y, 1});
-  const auto result_format = module.image_format(result_attachment)
-                               .value_or(std::pair{vir::Format::RGBA8Unorm, vir::Samples::e1})
-                               .first;
-
-  // the dilation runs entirely in mask space; the composite maps display fragments into it
-  const auto temp_mask = module.transient_image({
-    .extent = mask_extent,
-    .format = vir::Format::R8Unorm,
-    .name = "temp horizontal dilated mask",
-  });
-  struct DilatePush {
-    glm::uvec2 resolution = {};
-    i32 radius = 8;
-  };
-
-  // NOTE: HideBehindWalls is here for future use. Currently we render the silhoutte using main visbuffer which
-  // geometry alread passes the depth test.
-  // DimBehindWalls will also make the outlines slightly transparent.
-  enum OccludeMode {
-    HideBehindWalls = 0,
-    DimmBehindWalls = 1,
-    AlwaysVisible = 2,
-  };
-  struct CompositePush {
-    glm::vec4 outline_color = glm::vec4(1.0f, 0.53f, 0.0f, 1.0f); // Pure Gold
-    glm::uvec2 resolution = {};
-    glm::uvec2 mask_resolution = {};
-    i32 outline_width = 5;
-    i32 occluded_mode = OccludeMode::AlwaysVisible;
-  };
-  const auto outline_composite = module.transient_image(
-    {.extent = result_extent, .format = result_format, .name = "outlined composite"}
-  );
-
-  // copied back into the result so both arms end on the same image. A phi resolves to its first arm
-  std::tie(result_attachment, depth_attachment) = std::tuple_cat(module.set_condition(
-    highlight_condition,
-    [&](vir::Module& arm) {
-      const auto [mask, dilated] =
-        arm.begin_compute({{*silhouette_mask, vir::Access::ComputeSampled}, {temp_mask, vir::Access::ComputeWrite}})
-          .with_name("horizontal dilate")
-          .bind_compute_pipeline(render_context.pipeline("highlight_dilate_horizontal"))
-          .bind_image(0, 0, *silhouette_mask)
-          .bind_image(0, 1, temp_mask)
-          .push_constants(PushConstants(DilatePush{.resolution = {mask_extent.width, mask_extent.height}}))
-          .dispatch_invocations_per_pixel(temp_mask)
-          .end_compute();
-
-      const auto cleared_composite = arm.clear(outline_composite, vir::ClearValue::rgba_f32(0.0f, 0.0f, 0.0f, 1.0f));
-      const auto composited = //
-        arm
-          .begin_rendering(
-            {{cleared_composite, vir::Access::ColorRW},
-             {mask, vir::Access::FragmentSampled},
-             {dilated, vir::Access::FragmentSampled},
-             {depth_attachment, vir::Access::FragmentSampled},
-             {result_attachment, vir::Access::FragmentSampled}}
-          )
-          .with_name("outline composite")
-          .bind_graphics_pipeline(render_context.pipeline("highlight_composite"))
-          .broadcast_color_blend(vir::BlendPreset::AlphaBlend)
-          .set_viewport(0, vir::Rect2D::framebuffer())
-          .set_scissor(0, vir::Rect2D::framebuffer())
-          .bind_image(0, 0, mask)
-          .bind_image(0, 1, dilated)
-          .bind_image(0, 2, depth_attachment)
-          .bind_image(0, 3, result_attachment)
-          .bind_sampler(0, 4, render_context.cached_sampler_handle(LinearSamplerClamped))
-          .push_constants(PushConstants(
-            CompositePush{
-              .resolution = {result_extent.width, result_extent.height},
-              .mask_resolution = {mask_extent.width, mask_extent.height},
-            }
-          ))
-          .draw(3, 1)
-          .end_rendering();
-      return std::array{arm.copy_image(composited[0], composited[4]), composited[3]};
-    },
-    [&](vir::Module&) { return std::array{result_attachment, depth_attachment}; }
-  ));
-
-  ctx.set_image_resource("depth_attachment", depth_attachment)
-    .set_image_resource("result_attachment", result_attachment);
-}
-
-auto ViewportPanel::resolve_pending_pick(this ViewportPanel& self, PendingPick& pick) -> bool {
-  ZoneScoped;
-
-  auto& render_context = App::get_rendercontext();
-  if (pick.buffer == BufferID::Invalid || !pick.is_ready(render_context)) {
-    return false;
-  }
-
-  const auto buffer = render_context.buffer(pick.buffer);
-  if (const auto invalidated = render_context.persistent->invalidate_buffer(buffer); !invalidated) {
-    OX_LOG_ERROR("failed to invalidate pick readback ({})", std::to_underlying(invalidated.error()));
-    pick.pending = false;
-    return false;
-  }
-
-  pick.pending = false;
-
-  if (!self.editor_scene || self.pending_pick_scene.lock() != self.editor_scene->get_scene()) {
-    return false;
-  }
-
-  std::memcpy(&pick.texel, buffer.mapped, sizeof(u32));
-  pick.is_resolved = true;
-
-  return true;
-}
-
-auto ViewportPanel::finish_view_pick(this ViewportPanel& self) -> void {
-  ZoneScoped;
-
-  const auto pick = self.pick_requests.front().pick;
-  self.pick_requests.erase(self.pick_requests.begin());
-  self.is_view_pick_issued = false;
-
-  if (!self.pending_pick_3d.is_resolved && !self.pending_pick_2d.is_resolved) {
-    return pick->fail("the pick was dropped, the scene changed or the frame failed to render");
-  }
-
-  const auto texel = self.pending_pick_2d.texel != ~0_u32 ? self.pending_pick_2d.texel : self.pending_pick_3d.texel;
-  const auto& entities = self.editor_scene->get_scene()->transform_index_entities_map;
-  if (texel != ~0_u32 && entities.contains(texel)) {
-    return pick->finish(entities.at(texel).id());
-  }
-
-  pick->finish(nullopt);
-}
-
-auto ViewportPanel::mouse_picking_stages(
-  this ViewportPanel& self, RendererInstance* renderer_instance, glm::uvec2 picking_texel
-) -> void {
-  ZoneScoped;
-
-  const auto is_3d_resolved = self.resolve_pending_pick(self.pending_pick_3d);
-  const auto is_2d_resolved = self.resolve_pending_pick(self.pending_pick_2d);
-
-  const auto is_pick_in_flight = self.pending_pick_2d.pending || self.pending_pick_3d.pending;
-  if (self.is_view_pick_issued) {
-    if (!is_pick_in_flight) {
-      self.finish_view_pick();
-    }
-  } else {
-    if (is_3d_resolved) {
-      pick_entity(self.editor_scene.get(), self.pending_pick_3d.texel);
-    }
-
-    // a 2d miss must not clobber the entity picked by the 3d pass
-    if (is_2d_resolved && self.pending_pick_2d.texel != ~0_u32) {
-      pick_entity(self.editor_scene.get(), self.pending_pick_2d.texel);
-    }
-  }
-
-  if (!self.is_view_pick_issued) {
-    std::erase_if(self.pick_requests, [](const PickRequest& request) { return request.pick.use_count() == 1; });
-  }
-
-  auto& render_context = App::get_rendercontext();
-  const auto using_gizmo = ImGuizmo::IsOver() || ImGuizmo::IsUsing() || self.vertex_snap.is_active;
-  const auto is_view_pick_requested = !self.pick_requests.empty() && !self.is_view_pick_issued && !is_pick_in_flight;
-  const bool is_click_pick = !using_gizmo && ImGui::IsMouseClicked(ImGuiMouseButton_Left) && self.is_viewport_hovered &&
-                             !self.is_ui_capturing_mouse && !self.is_menubar_hovered && !is_pick_in_flight;
-  const bool should_pick = is_click_pick || is_view_pick_requested;
-
-  self.picking_texel = picking_texel;
-  self.picking_terrain_index = get_terrain_transform_index(
-    self.editor_scene ? self.editor_scene->get_scene().get() : nullptr
-  );
-  auto is_pick_ready = true;
-  for (auto* pick : {&self.pending_pick_2d, &self.pending_pick_3d}) {
-    if (pick->buffer != BufferID::Invalid) {
-      continue;
-    }
-
-    auto buffer = render_context.allocate_buffer({
-      .size = sizeof(u32),
-      .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-      .location = vir::MemoryLocation::GpuToCpu,
-      .name = "pick readback",
-    });
-    if (!buffer) {
-      is_pick_ready = false;
-      break;
-    }
-
-    pick->buffer = *buffer;
-  }
-
-  // the stages are registered every frame and only dispatch on a click, so clicking keeps the frame shape
-  if (is_pick_ready) {
-    self.is_picking = should_pick;
-    if (should_pick) {
-      self.pending_pick_2d.request();
-      self.pending_pick_3d.request();
-      self.pending_pick_scene = self.editor_scene->get_scene();
-      self.is_view_pick_issued = is_view_pick_requested;
-    }
-
-    renderer_instance->add_stage_after(
-      RenderStage::Forward2D,
-      "mouse_picking_2d",
-      [](RenderStageContext& ctx) {
-        auto& module = ctx.module;
-        auto visbuffer = ctx.get_image_resource("visbuffer_attachment_2d");
-        auto readback = module.declare_buffer_var("pick readback 2d", vir::Access::HostRead);
-        const auto push = module.declare_bytes_var("pick 2d push", sizeof(PickPush2D));
-        const auto pick_condition = module.declare_bool_var("is picking 2d", false);
-        ctx.variables["pick readback 2d"] = readback;
-        ctx.variables["pick 2d push"] = push;
-        ctx.variables["is picking 2d"] = pick_condition;
-        std::tie(readback, visbuffer) = std::tuple_cat(module.set_condition(
-          pick_condition,
-          [&](vir::Module& arm) {
-            return arm.begin_compute({{readback, vir::Access::ComputeWrite}, {visbuffer, vir::Access::ComputeSampled}})
-              .with_name("mouse picking 2d")
-              .bind_compute_pipeline(ctx.render_context.pipeline("entity_mouse_picking_2d"))
-              .bind_image(0, 0, visbuffer)
-              .push_constants_from(push)
-              .dispatch(1, 1, 1)
-              .end_compute();
-          },
-          [&](vir::Module&) { return std::array{readback, visbuffer}; }
-        ));
-        module.export_to(readback, vir::Access::HostRead);
-        ctx.set_image_resource("visbuffer_attachment_2d", visbuffer);
-      },
-      [&self](vir::Program& program, const StageVariables& variables) {
-        auto& context = App::get_rendercontext();
-        program.set(variables.at("is picking 2d"), self.is_picking);
-        program.set(variables.at("pick readback 2d"), context.buffer(self.pending_pick_2d.buffer));
-        program.set_bytes(
-          variables.at("pick 2d push"),
-          PickPush2D(self.picking_texel, context.buffer(self.pending_pick_2d.buffer).device_address)
-        );
-      }
-    );
-
-    renderer_instance->add_stage_after(
-      RenderStage::VisBufferEncode,
-      "mouse_picking",
-      [](RenderStageContext& ctx) {
-        auto& module = ctx.module;
-        auto visbuffer = ctx.get_image_resource("visbuffer_attachment");
-        auto meshlet_instances = ctx.get_buffer_resource("meshlet_instances_buffer");
-        auto mesh_instances = ctx.get_buffer_resource("mesh_instances_buffer");
-        auto [refractor_visbuffer, transparent_meshlet_instances] = refractor_stage_resources(ctx);
-        auto readback = module.declare_buffer_var("pick readback", vir::Access::HostRead);
-        const auto push = module.declare_bytes_var("pick push", sizeof(PickPush3D));
-        const auto pick_condition = module.declare_bool_var("is picking", false);
-        ctx.variables["pick readback"] = readback;
-        ctx.variables["pick push"] = push;
-        ctx.variables["is picking"] = pick_condition;
-        std::tie(
-          readback,
-          visbuffer,
-          meshlet_instances,
-          mesh_instances,
-          refractor_visbuffer,
-          transparent_meshlet_instances
-        ) = std::tuple_cat( //
-          module.set_condition(
-            pick_condition,
-            [&](vir::Module& arm) {
-              return arm
-                .begin_compute(
-                  {{readback, vir::Access::ComputeWrite},
-                   {visbuffer, vir::Access::ComputeSampled},
-                   {meshlet_instances, vir::Access::ComputeRead},
-                   {mesh_instances, vir::Access::ComputeRead},
-                   {refractor_visbuffer, vir::Access::ComputeSampled},
-                   {transparent_meshlet_instances, vir::Access::ComputeRead}}
-                )
-                .with_name("mouse picking")
-                .bind_compute_pipeline(ctx.render_context.pipeline("entity_mouse_picking"))
-                .bind_buffer(0, 0, meshlet_instances)
-                .bind_buffer(0, 1, mesh_instances)
-                .bind_image(0, 2, visbuffer)
-                .bind_image(0, 3, refractor_visbuffer)
-                .bind_buffer(0, 4, transparent_meshlet_instances)
-                .push_constants_from(push)
-                .dispatch(1, 1, 1)
-                .end_compute();
-            },
-            [&](vir::Module&) {
-              return std::array{
-                readback,
-                visbuffer,
-                meshlet_instances,
-                mesh_instances,
-                refractor_visbuffer,
-                transparent_meshlet_instances
-              };
-            }
-          )
-        );
-        module.export_to(readback, vir::Access::HostRead);
-        store_refractor_stage_resources(ctx, refractor_visbuffer, transparent_meshlet_instances);
-        ctx.set_image_resource("visbuffer_attachment", visbuffer)
-          .set_buffer_resource("meshlet_instances_buffer", meshlet_instances)
-          .set_buffer_resource("mesh_instances_buffer", mesh_instances);
-      },
-      [&self](vir::Program& program, const StageVariables& variables) {
-        auto& context = App::get_rendercontext();
-        program.set(variables.at("is picking"), self.is_picking);
-        program.set(variables.at("pick readback"), context.buffer(self.pending_pick_3d.buffer));
-        program.set_bytes(
-          variables.at("pick push"),
-          PickPush3D(
-            self.picking_texel,
-            context.buffer(self.pending_pick_3d.buffer).device_address,
-            self.picking_terrain_index
-          )
-        );
-      }
-    );
-  }
-
-  if (!self.draw_entity_highlighting) {
-    return;
-  }
-
-  auto* s = self.editor_scene.get();
-  std::vector<u32> transform_indices = {};
-  {
-    auto& editor_context = App::mod<Editor>().get_context();
-
-    if (editor_context.entity.has_value()) {
-      if (!editor_context.entity->has<MeshComponent>()) {
-        auto traverse_hierarchy = [&](this auto&& f, flecs::entity entity) -> void {
-          entity.children([s, &transform_indices, &f](flecs::entity child) {
-            if (child.has<MeshComponent>()) {
-              auto transform_id = s->get_scene()->get_mesh_transform_id(child);
-              if (transform_id.has_value()) {
-                auto transform_index = SlotMap_decode_id(*transform_id).index;
-                transform_indices.emplace_back(transform_index);
-              }
-            }
-
-            f(child);
-          });
-        };
-
-        // Terrain carries no MeshComponent and no mesh children, so the hierarchy walk finds
-        // nothing; its own transform is what the mask has to match against.
-        if (editor_context.entity->has<TerrainComponent>()) {
-          auto transform_id = s->get_scene()->get_entity_transform_id(*editor_context.entity);
-          if (transform_id.has_value()) {
-            transform_indices.emplace_back(SlotMap_decode_id(*transform_id).index);
-          }
-        }
-
-        traverse_hierarchy(*editor_context.entity);
-      } else {
-        auto transform_id = s->get_scene()->get_mesh_transform_id(*editor_context.entity);
-        if (transform_id.has_value()) {
-          auto transform_index = SlotMap_decode_id(*transform_id).index;
-          transform_indices.emplace_back(transform_index);
-        }
-      }
-    }
-
-    // every skinned mesh under one animator resolves to that animator's transform, and the mask
-    // walks this list per pixel, so a rigged model with a dozen parts would pay for the same index
-    // a dozen times
-    std::ranges::sort(transform_indices);
-    transform_indices.erase(std::ranges::unique(transform_indices).begin(), transform_indices.end());
-  }
-
-  self.highlight_indices = std::move(transform_indices);
-  self.highlight_terrain_index = get_terrain_transform_index(s->get_scene().get());
-  // registered with nothing selected too, so selecting only flips the stages' condition
-  const auto staged = render_context.upload_frame_buffer(
-    std::span(reinterpret_cast<const u8*>(self.highlight_indices.data()), ox::size_bytes(self.highlight_indices)),
-    "highlight transform indices"
-  );
-  if (!staged) {
-    return;
-  }
-
-  self.highlight_indices_buffer = *staged;
-  renderer_instance->add_stage_after(
-    RenderStage::VisBufferEncode,
-    "entity_highlighting",
-    [](RenderStageContext& ctx) { highlight_mask_stage(ctx); },
-    [&self](vir::Program& program, const StageVariables& variables) { highlight_mask_bind(program, variables, self); }
-  );
-  renderer_instance->add_stage_after(
-    RenderStage::PostProcessing,
-    "entity_highlighting_composite",
-    [](RenderStageContext& ctx) { highlight_composite_stage(ctx); },
-    [&self](vir::Program& program, const StageVariables& variables) {
-      program.set(variables.at("is highlighting composite"), !self.highlight_indices.empty());
-    }
-  );
-}
-
 void ViewportPanel::transform_gizmos_button_group(this ViewportPanel& self, ImVec2 start_cursor_pos) {
   const float frame_height = 1.3f * ImGui::GetFrameHeight();
   const ImVec2 frame_padding = ImGui::GetStyle().FramePadding;
@@ -2918,11 +2208,11 @@ auto ViewportPanel::capture(this ViewportPanel& self, u32 max_size) -> std::shar
   return capture;
 }
 
-auto ViewportPanel::record_captures(this ViewportPanel& self) -> void {
+auto ViewportPanel::record_captures(this ViewportPanel& self, gir::Module& module, gir::ValueId target) -> void {
   ZoneScoped;
 
   std::erase_if(self.capture_requests, [](const CaptureRequest& request) { return request.capture.use_count() == 1; });
-  if (self.capture_requests.empty() || !self.scene_target.texture) {
+  if (self.capture_requests.empty()) {
     return;
   }
 
@@ -2934,52 +2224,35 @@ auto ViewportPanel::record_captures(this ViewportPanel& self) -> void {
     self.capture_requests.clear();
   };
 
-  const auto format = self.scene_target.texture.get_format();
-  const auto extent = self.scene_target.texture.get_extent();
-  const auto bytes_per_pixel = capture_bytes_per_pixel(format);
+  const auto target_info = module.image_info(target);
+  const auto bytes_per_pixel = capture_bytes_per_pixel(target_info.format);
   if (bytes_per_pixel == 0) {
-    return fail_all(fmt::format("the viewport target format {} cannot be captured", format_name(format)));
+    return fail_all(
+      fmt::format("the viewport target format {} cannot be captured", gir::to_string(target_info.format))
+    );
   }
 
   auto& render_context = App::get_rendercontext();
-  const auto buffer = render_context.allocate_buffer({
-    .size = static_cast<u64>(extent.width) * extent.height * bytes_per_pixel,
-    .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-    .location = vir::MemoryLocation::GpuToCpu,
+  const auto buffer = render_context.allocator().allocate_buffer({
+    .size = static_cast<u64>(target_info.extent.width) * target_info.extent.height * bytes_per_pixel,
+    .usage = gir::BufferUsage::TransferDst,
+    .location = gir::MemoryLocation::GpuToCpu,
     .name = "viewport capture readback",
   });
   if (!buffer) {
-    return fail_all("failed to allocate the capture readback buffer");
+    return fail_all(fmt::format("failed to allocate the capture readback ({})", gir::to_string(buffer.error())));
   }
 
-  auto module = vir::Module{};
-  const auto source = self.scene_target.texture.import(module, vir::Access::FragmentSampled);
-  const auto copied = module.copy_image_to_buffer(
-    source,
-    module.import_buffer(render_context.buffer(*buffer), vir::Access::None)
-  );
-  module.export_to(copied, vir::Access::HostRead);
-  module.export_to(source, vir::Access::FragmentSampled);
-
-  const auto program = render_context.compile(std::move(module));
-  if (!program) {
-    render_context.destroy_buffer(*buffer);
-    return fail_all(fmt::format("failed to compile the capture copy ({})", std::to_underlying(program.error())));
-  }
-
-  const auto ticket = render_context.execute(*program);
-  if (!ticket) {
-    render_context.destroy_buffer(*buffer);
-    return fail_all(fmt::format("failed to submit the capture copy ({})", std::to_underlying(ticket.error())));
-  }
+  const auto copy = module.import_buffer(*buffer, gir::Access::None);
+  module.copy_image_to_buffer(target, copy).export_to(copy, gir::Access::HostRead);
 
   self.capture_readbacks.push_back({
     .requests = std::move(self.capture_requests),
     .buffer = *buffer,
-    .ticket = *ticket,
-    .format = format,
-    .width = extent.width,
-    .height = extent.height,
+    .frame = render_context.num_frames,
+    .format = target_info.format,
+    .width = target_info.extent.width,
+    .height = target_info.extent.height,
   });
   self.capture_requests.clear();
 }
@@ -2992,28 +2265,28 @@ auto ViewportPanel::poll_captures(this ViewportPanel& self) -> void {
   }
 
   auto& render_context = App::get_rendercontext();
-  std::erase_if(self.capture_readbacks, [&render_context](CaptureReadback& readback) {
-    if (!render_context.is_retired(readback.ticket)) {
+  std::erase_if(self.capture_readbacks, [&self, &render_context](CaptureReadback& readback) {
+    // a resize can lose the frame, the next one captures again
+    if (readback.frame == render_context.last_dropped_frame) {
+      render_context.free(readback.buffer);
+      std::ranges::move(readback.requests, std::back_inserter(self.capture_requests));
+      return true;
+    }
+
+    if (!readback.done_at) {
+      readback.done_at = render_context.frame_context->last_sync_point().value_or(gir::SyncPoint{});
+    }
+
+    if (!render_context.is_reached(*readback.done_at)) {
       return false;
     }
 
-    const auto buffer = render_context.buffer(readback.buffer);
-    const auto invalidated = render_context.persistent->invalidate_buffer(buffer);
-    auto pixels = std::make_shared<std::vector<u8>>();
-    if (invalidated) {
-      const auto size = static_cast<usize>(readback.width) * readback.height * capture_bytes_per_pixel(readback.format);
-      pixels->resize(size);
-      std::memcpy(pixels->data(), buffer.mapped, size);
-    }
-
-    render_context.destroy_buffer(readback.buffer);
+    const auto bytes = readback.buffer.mapped_span();
+    const auto* data = reinterpret_cast<const u8*>(bytes.data());
+    const auto pixels = std::make_shared<const std::vector<u8>>(data, data + bytes.size());
+    render_context.free(readback.buffer);
 
     for (const auto& request : readback.requests) {
-      if (!invalidated) {
-        request.capture->fail("failed to read the capture back from the GPU");
-        continue;
-      }
-
       auto& job_manager = App::get_job_manager();
       job_manager.push_job_name("ViewportCapture");
       job_manager.submit(
@@ -3198,11 +2471,11 @@ auto ViewportPanel::look_through(this ViewportPanel& self, option<flecs::entity>
   return {};
 }
 
-auto ViewportPanel::request_pick(this ViewportPanel& self, glm::vec2 uv) -> std::shared_ptr<ViewPick> {
+auto ViewportPanel::request_pick(this ViewportPanel&, glm::vec2) -> std::shared_ptr<ViewPick> {
   ZoneScoped;
 
   auto pick = std::make_shared<ViewPick>();
-  self.pick_requests.push_back({.pick = pick, .uv = glm::clamp(uv, glm::vec2(0.0f), glm::vec2(1.0f))});
+  pick->fail("nothing can be picked until the new renderer draws entities");
 
   return pick;
 }

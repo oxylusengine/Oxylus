@@ -13,7 +13,6 @@ namespace ox {
 class ImGuiLayer;
 class RenderContext;
 class Scene;
-struct GameFrame;
 
 struct WindowResizeEvent {
   u32 width = 0;
@@ -32,8 +31,8 @@ public:
 
   auto init(this App& self) -> void;
   auto step(this App& self) -> void;
-  auto render_scene(this App& self, Scene& scene, std::function<auto()->void> draw_ui = {})
-    -> std::expected<vir::SubmitTicket, VkResult>;
+  // a whole frame: the scene, ImGui over it with whatever `draw_ui` adds, and the present. Nothing while minimized
+  auto render_scene(this App& self, Scene& scene, std::function<auto()->void> draw_ui = {}) -> void;
   auto run(this App& self) -> void;
   auto stop(this App& self) -> void;
   auto should_stop(this App& self) -> void;
@@ -120,7 +119,6 @@ private:
   option<WindowInfo> window_info = nullopt;
 
   std::unique_ptr<RenderContext> render_context;
-  std::unique_ptr<GameFrame> game_frame;
   option<Window> window = nullopt;
 
   VFS vfs = {};

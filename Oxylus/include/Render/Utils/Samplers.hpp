@@ -1,9 +1,30 @@
 #pragma once
 
-#include <vir/Resource.hpp>
+#include <vulkan/vulkan_core.h>
+
+#include "Core/Types.hpp"
 
 namespace ox {
-inline const vir::SamplerInfo NearestSamplerClamped = {
+struct SamplerInfo {
+  VkFilter mag_filter = VK_FILTER_LINEAR;
+  VkFilter min_filter = VK_FILTER_LINEAR;
+  VkSamplerMipmapMode mipmap_mode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+  VkSamplerAddressMode address_mode_u = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+  VkSamplerAddressMode address_mode_v = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+  VkSamplerAddressMode address_mode_w = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+  // 0 turns anisotropy off
+  f32 max_anisotropy = 0.0f;
+  // VK_COMPARE_OP_NEVER turns comparison off
+  VkCompareOp compare_op = VK_COMPARE_OP_NEVER;
+  f32 min_lod = 0.0f;
+  f32 max_lod = VK_LOD_CLAMP_NONE;
+  VkBorderColor border_color = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+  VkSamplerReductionMode reduction_mode = VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE;
+
+  auto operator==(const SamplerInfo&) const -> bool = default;
+};
+
+inline constexpr auto NearestSamplerClamped = SamplerInfo{
   .mag_filter = VK_FILTER_NEAREST,
   .min_filter = VK_FILTER_NEAREST,
   .mipmap_mode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
@@ -12,7 +33,7 @@ inline const vir::SamplerInfo NearestSamplerClamped = {
   .address_mode_w = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
 };
 
-inline const vir::SamplerInfo MinReductionSamplerClamped = {
+inline constexpr auto MinReductionSamplerClamped = SamplerInfo{
   .mag_filter = VK_FILTER_LINEAR,
   .min_filter = VK_FILTER_LINEAR,
   .mipmap_mode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
@@ -22,7 +43,7 @@ inline const vir::SamplerInfo MinReductionSamplerClamped = {
   .reduction_mode = VK_SAMPLER_REDUCTION_MODE_MIN,
 };
 
-inline const vir::SamplerInfo NearestSamplerRepeated = {
+inline constexpr auto NearestSamplerRepeated = SamplerInfo{
   .mag_filter = VK_FILTER_NEAREST,
   .min_filter = VK_FILTER_NEAREST,
   .mipmap_mode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
@@ -31,7 +52,7 @@ inline const vir::SamplerInfo NearestSamplerRepeated = {
   .address_mode_w = VK_SAMPLER_ADDRESS_MODE_REPEAT,
 };
 
-inline const vir::SamplerInfo NearestMagLinearMinSamplerClamped = {
+inline constexpr auto NearestMagLinearMinSamplerClamped = SamplerInfo{
   .mag_filter = VK_FILTER_LINEAR,
   .min_filter = VK_FILTER_NEAREST,
   .mipmap_mode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
@@ -40,7 +61,7 @@ inline const vir::SamplerInfo NearestMagLinearMinSamplerClamped = {
   .address_mode_w = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
 };
 
-inline const vir::SamplerInfo LinearMipmapNearestSamplerClamped = {
+inline constexpr auto LinearMipmapNearestSamplerClamped = SamplerInfo{
   .mag_filter = VK_FILTER_NEAREST,
   .min_filter = VK_FILTER_NEAREST,
   .mipmap_mode = VK_SAMPLER_MIPMAP_MODE_LINEAR,
@@ -49,7 +70,7 @@ inline const vir::SamplerInfo LinearMipmapNearestSamplerClamped = {
   .address_mode_w = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
 };
 
-inline const vir::SamplerInfo LinearSamplerRepeated = {
+inline constexpr auto LinearSamplerRepeated = SamplerInfo{
   .mag_filter = VK_FILTER_LINEAR,
   .min_filter = VK_FILTER_LINEAR,
   .mipmap_mode = VK_SAMPLER_MIPMAP_MODE_LINEAR,
@@ -58,7 +79,7 @@ inline const vir::SamplerInfo LinearSamplerRepeated = {
   .address_mode_w = VK_SAMPLER_ADDRESS_MODE_REPEAT,
 };
 
-inline const vir::SamplerInfo LinearSamplerRepeatedAnisotropy = {
+inline constexpr auto LinearSamplerRepeatedAnisotropy = SamplerInfo{
   .mag_filter = VK_FILTER_LINEAR,
   .min_filter = VK_FILTER_LINEAR,
   .mipmap_mode = VK_SAMPLER_MIPMAP_MODE_LINEAR,
@@ -68,7 +89,7 @@ inline const vir::SamplerInfo LinearSamplerRepeatedAnisotropy = {
   .max_anisotropy = 16.0f,
 };
 
-inline const vir::SamplerInfo LinearSamplerClamped = {
+inline constexpr auto LinearSamplerClamped = SamplerInfo{
   .mag_filter = VK_FILTER_LINEAR,
   .min_filter = VK_FILTER_LINEAR,
   .mipmap_mode = VK_SAMPLER_MIPMAP_MODE_LINEAR,
@@ -77,7 +98,7 @@ inline const vir::SamplerInfo LinearSamplerClamped = {
   .address_mode_w = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
 };
 
-inline const vir::SamplerInfo LinearSamplerBorder = {
+inline constexpr auto LinearSamplerBorder = SamplerInfo{
   .mag_filter = VK_FILTER_LINEAR,
   .min_filter = VK_FILTER_LINEAR,
   .mipmap_mode = VK_SAMPLER_MIPMAP_MODE_LINEAR,
@@ -87,7 +108,7 @@ inline const vir::SamplerInfo LinearSamplerBorder = {
   .border_color = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK,
 };
 
-inline const vir::SamplerInfo CmpDepthSampler = {
+inline constexpr auto CmpDepthSampler = SamplerInfo{
   .mag_filter = VK_FILTER_LINEAR,
   .min_filter = VK_FILTER_LINEAR,
   .mipmap_mode = VK_SAMPLER_MIPMAP_MODE_NEAREST,

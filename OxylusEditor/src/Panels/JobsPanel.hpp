@@ -17,7 +17,7 @@ public:
   JobsPanel();
 
   auto on_update(this JobsPanel& self) -> void {}
-  auto on_render(this JobsPanel& self, const SwapchainInfo& swapchain_info) -> void;
+  auto on_render(this JobsPanel& self, gir::Module& module) -> void;
 
 private:
   static constexpr usize SAMPLE_COUNT = 300;

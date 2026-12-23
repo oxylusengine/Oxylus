@@ -1,40 +1,35 @@
 #pragma once
 
+#include <algorithm>
+#include <gir/gir.hpp>
 #include <glm/vec2.hpp>
-#include <vir/Types.hpp>
 
 #include "Asset/Texture.hpp"
-#include "Utils/Log.hpp"
+#include "Core/App.hpp"
+#include "Render/RenderContext.hpp"
 
 namespace ox {
-// the image a panel renders a scene into and then shows through ImGui, which samples it by bindless
-// index, replaced when the panel resizes, the old one retires once the frames reading it are done
+// the image a panel renders a scene into and then shows through ImGui. It outlives the frame because ImGui samples it
+// by bindless index, and it is replaced when the panel resizes
 struct SceneTarget {
   Texture texture = {};
 
-  auto ensure(this SceneTarget& self, glm::uvec2 size, vir::Format format) -> const Texture& {
-    const auto extent = vir::Extent3D{std::max(size.x, 1u), std::max(size.y, 1u), 1};
-    const auto current = self.texture.get_extent();
-    if (
-      !self.texture || current.width != extent.width || current.height != extent.height ||
-      self.texture.get_format() != format
-    ) {
+  // the frame's hold on it, for a texture that is `size` big
+  auto begin(this SceneTarget& self, gir::Module& module, glm::uvec2 size) -> gir::ValueId {
+    const auto format = App::get_rendercontext().swapchain_format;
+    const auto extent = gir::Extent3D{std::max(size.x, 1_u32), std::max(size.y, 1_u32), 1};
+    if (!self.texture || self.texture.image.extent != extent || self.texture.image.format != format) {
       self.texture = Texture::create({
         .format = format,
         .extent = extent,
-        .usage = vir::ImageUsageFlags::ColorAttachment | vir::ImageUsageFlags::Sampled |
-                 vir::ImageUsageFlags::TransferSrc | vir::ImageUsageFlags::TransferDst,
+        .usage = gir::ImageUsage::ColorAttachment | gir::ImageUsage::Sampled | gir::ImageUsage::TransferSrc |
+                 gir::ImageUsage::TransferDst,
       });
-      const auto cleared = self.texture.clear(
-        vir::ClearValue::rgba_f32(0.0f, 0.0f, 0.0f, 1.0f),
-        vir::Access::FragmentSampled
-      );
-      if (!cleared) {
-        OX_LOG_FATAL("failed to initialize the panel target ({})", std::to_underlying(cleared.error()));
-      }
+      // so it rests where the UI samples it whether or not this frame runs
+      self.texture.clear(gir::ClearValue::color(0.0f, 0.0f, 0.0f, 1.0f), gir::Access::FragmentSampled);
     }
 
-    return self.texture;
+    return module.import_image(self.texture.image, self.texture.access);
   }
 };
 } // namespace ox

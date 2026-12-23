@@ -86,8 +86,8 @@ ox::App(argc, argv).with_name(name).with_window(...).with(ox::DefaultModules{}).
 ```
 
 A **module** is any type satisfying the `Module` concept in `Core/ModuleRegistry.hpp`: it has
-`init()`, `deinit()`, and a `static constexpr MODULE_NAME`. `update(const Timestep&)` and
-`render(VkExtent3D, VkFormat)` are optional and detected via concepts. Declare a
+`init()`, `deinit()`, and a `static constexpr MODULE_NAME`. `update(const Timestep&)` is
+optional and detected via a concept. Declare a
 `using module_dependencies = std::tuple<...>` member and the registry fatal-errors at `add()` time if
 a dependency is missing — so **registration order matters**. `init`/`deinit` return
 `std::expected<void, std::string>`.
@@ -201,7 +201,6 @@ across a frame or handed to a job that may outlive it; such a reader takes `Asse
 A model's meshes stream in after it is published. Its per-mesh fields (`gpu_meshes`, `gpu_mesh_buffers`,
 `lod0_index_ranges`, `lod0_meshlet_counts`, `collision_meshes`) are `mutable`, written once by that
 mesh's upload job before it sets `mesh_ready[i]`; read a mesh's entries only after `is_mesh_ready(i)`.
-`mesh_blases` is a lazily built cache whose slots are claimed with an atomic exchange.
 
 The registry itself keeps its `std::shared_mutex`: `get_asset` returns a `ReadGuard<Asset>`
 (`Memory/ReadGuard.hpp`) that holds it. Don't store one past its use site, and drop it before calling
@@ -278,41 +277,53 @@ clip its skeleton, a particle system its material and mesh) in `AssetManager::ch
 
 ### Rendering
 
-The renderer uses `vir`, the C++ render graph, with a bindless descriptor set held by `RenderContext`.
-vir lives in its own repo (`oxylusengine/vir`) and ships as the `vir` package in the oxylus xmake-repo,
-pinned by commit. To pick up a vir change, push it, add a version to that package, then bump the `vir`
-version in `xmake/packages.lua`. `Renderer` owns shared resources and pipelines. `RendererInstance` caches
-compile-once `vir::Program`s in an LRU keyed by `FrameShape`. Extents, feature switches and injected
-stage names determine the shape. Passes record directly into a `vir::Module`; each cached program's
-`PreparedFrame` holds its variable IDs, while `FrameData` holds current host data. `FrameRecording` is
-plain recording data: the shape, prepared variables and resource values. Passes receive the Module
-explicitly and declare variables where they record their uses; there is no separate declaration phase.
-Repeated culls reuse their existing IDs, while indexed mip/volume inputs keep distinct IDs. Before each
-execution, `bind_frame` and the pass groups' `bind_*_variables` fill those variables with `Program::set` / `set_bytes`,
-then submit through `RenderContext::execute`. Setting an absent variable is a no-op; guard staging
-allocations and optional feature calculations with `has_variable` so unused inputs allocate nothing.
-Callbacks declared with a body read current state during execution, never copies captured when recording. `OX_DUMP_IR=1` logs each newly
-compiled scene program.
+**The renderer is being written from the beginning on `gir`** (`exdal/gir`, C++ API in `gir/*.hpp`).
+`RendererInstance::render` only clears its target so far, and the passes the engine used to have are in git history.
+The shaders, their TOML manifests, `GPU/Shared.hpp` and the CVars are kept for it. Until it draws, the viewport has no
+grid, picking or highlight, and models and materials have no thumbnail (`CAN_RENDER_SCENES` in `ThumbnailManager.cpp`).
 
-Write render-graph resource declarations directly at their use sites, including their extent, format,
-usage and name. Do not wrap module calls in pass-through helpers or lambdas that hide those parameters.
+**A frame is one `gir::Module`, recorded from scratch every time.** `RenderContext::begin_frame` hands it out,
+everything that draws takes it as an argument and records into it, and `end_frame` presents and submits it. gir hashes
+the recording and caches the compiled plan, so nothing here caches programs, tracks frame shapes or binds variables.
+Value IDs die with the frame: never keep one in a member.
 
-Every pass declares the precise stage-specific `vir::Access` for every resource it touches, including
-buffers read through device addresses. vir derives synchronization from these declarations and does
-not compare them with shader layouts. Use `Module::mip` and `subrange` for independent subresources.
-Dynamic draw lists and scattered uploads use `record_from` callbacks with declared accesses.
+- `begin_frame` is empty while the window is minimized or when the device failed, and the caller skips the frame.
+  `render_context.last_dropped_frame` names a frame that never ran. Whatever draws once and keeps the result compares it.
+- What a pass needs is an argument, and passes hand `gir::ValueId`s to each other as plain values. `Module::image_info`
+  tells an image's extent and format. Don't bring back named resource maps or stages.
+- Write resource declarations at their use sites, with extent, format, usage and name. A transient image needs its
+  `usage` spelled out, gir doesn't derive it. Don't wrap module calls in helpers that hide those parameters.
+- Every pass declares the stage-specific `gir::Access` of each resource it touches, buffers read through device
+  addresses included. Memory the host wrote before the submit is the exception, the submit makes it visible.
+- A persistent resource is imported at the access it rests at (`Texture::access`), which means it has to be cleared or
+  uploaded when it is made. `RenderContext::leave_at` returns it there. That exports it at the end of the frame, while
+  `Module::export_to` forbids any later use, so it is for resources nothing else in the frame can touch.
+- A `record` callback runs inside the submit. Capture values, not references into something that can go away before
+  the frame ends.
+- gir reports recording errors on stderr, not in the log, and drops the pass. `frame_context->stats().record_errors`
+  counts them.
 
-Persistent resources use strong slot-map IDs and retire through `RenderContext`. Destroy requests
-remove them from lookup immediately. Seal retirements with the final successful frame submission
-ticket, then collect them after that ticket completes. Readbacks poll `is_retired(ticket)` and
-invalidate mapped memory before reading. Frame counts are not evidence of GPU completion.
+Scratch for one frame comes from `frame_context->frame_allocator()`. Persistent buffers and images come from
+`RenderContext::allocator()` and go back through `RenderContext::free` right after their last use, frames in flight keep
+them. Host visible memory is coherent and mapped, nothing is flushed or invalidated. Data for a GPU resource goes
+through `queue_upload` (`Texture::upload`, `Texture::clear`), which any thread may call and which is submitted ahead of
+the frame. Work the CPU waits for, a bake or a readback, is a module of its own from `begin_upload` and
+`end_upload`, also while a frame records. Anything polled later keeps the frame's `gir::SyncPoint` and asks
+`is_reached`. Frame counts are not evidence of GPU completion.
+
+The bindless set is set 1 and `RenderContext` owns it. An `ImageViewID`'s or `SamplerID`'s slot is its index in the
+shaders. Images in it are read in the general layout, so they have to rest at `FragmentSampled` or the like when drawn.
+
+Editor panels render into a `SceneTarget` (`OxylusEditor/src/Utils/SceneTarget.hpp`) and pass its value to
+`ImGuiRenderer::add_image`, which makes the UI pass wait for it. Games call `App::render_scene(scene, draw_ui)` from
+their update module after ticking the scene, and the optional callback draws ImGui inside the frame.
 
 Shaders are Slang (`Oxylus/src/Render/Shaders/`, editor-only ones under `Shaders/editor/`). They are
 **not** compiled by name discovery: every shader program must be declared in a TOML manifest —
 `OxylusEditor/Assets/engine.toml` and `editor.toml` — listing `name`, `path`, `entry_points`, and
 `bindless`. The `ox.compile_shaders` xmake rule (`xmake/rules.lua`) feeds each TOML to `rcli`, which
 produces `engine.oxpack` / `editor.oxpack` next to the binary. At runtime `Renderer::init` unpacks
-`engine.oxpack` and calls `RenderContext::create_pipeline` for each entry. ResourceCompiler stores
+`engine.oxpack` and calls `RenderContext::create_pipelines`. ResourceCompiler stores
 Slang reflection with each entry point. The runtime consumes that layout without parsing SPIR-V.
 **Adding a shader means
 editing the TOML**, and the rule parses the TOML to register `.slang` files as build dependencies.
@@ -326,21 +337,6 @@ never `#include` the header from another shader. Shader-side methods go in `exte
 `.slang` files, and C++-only helpers stay in `Scene/SceneGPU.hpp`. No `bool` fields and no field that
 exists on only one side. The `GPULayoutCheck` target runs `rcli --gpu-layout` over Slang reflection
 and static_asserts every field's offset and size, so a layout mismatch is a build error.
-
-`RendererInstance.hpp` defines the frame structure: a fixed `RenderStage` enum (Initialization,
-Culling, VisBufferEncode/Decode, Forward2D, Lighting, PostProcessing, Atmosphere, Debug, FinalOutput)
-into which callbacks are injected via `StageDependency{target_stage, Before/After, order}`.
-Injected callbacks record once per shape and store variable IDs through `RenderStageContext::variables`
-in `PreparedFrame::stage_variables`. The optional bind hook receives that stage's variables before each
-execution; register it with `add_stage_before/after(stage, name, record, bind, order)`.
-`RenderStageContext` passes named `vir::ValueID`s between stages, with a
-`SharedResources` tier that persists across stages. Pass implementations live in
-`Oxylus/src/Render/Passes/`. The editor caches its acquire, ImGui and present Program per swapchain
-generation. Panels render into persistent textures exported at `FragmentSampled` before the UI reads
-them on the same graphics queue. Games call `App::render_scene(scene, draw_ui)` from their update
-module after ticking the scene. It renders into an App-owned persistent target and presents through
-a Program cached per swapchain generation. The optional callback draws ImGui inside its frame.
-`VK_NOT_READY` means the window is minimized, other errors propagate to the caller.
 
 Rendering is configured through the CVar system (`Utils/CVars.hpp`): `RendererCVar` is **per-scene**
 (serialized with the scene), while `ContextCVar` is global and persisted to `context_config.toml`.
@@ -432,7 +428,7 @@ introducing a PCH.
   name a handle.
 - **Never pull a heavy third-party header into `Oxylus/include/`** — Jolt, ImGui, flecs,
   simdjson. Existing heavy includes such as the Jolt headers in `Scene/Scene.hpp` are debt,
-  not a precedent to copy. Render headers should use `Render/Fwd.hpp` and `<vir/Fwd.hpp>`
+  not a precedent to copy. Render headers should use `Render/Fwd.hpp` and `<gir/types.hpp>`
   for IDs and opaque graph types. Include recording and execution headers at their use sites.
   Options, in order:
   forward declaration, an opaque handle/pimpl, moving the member to the `.cpp`, or — when the
@@ -525,12 +521,9 @@ preference:
 
 ### Threading
 
-- Graph recording, allocation and submission are serialized by the queue's submit mutex. Ticket
-  waits run outside that lock. Finish all Program variable updates before execution and never mutate
-  a Program while it is executing. Concurrent upload jobs use separate frame allocators and retain
-  staging resources until their submission tickets retire. Persistent allocator bookkeeping is
-  locked, but callers still control resource lifetime. Flush mapped uploads before submission and
-  invalidate GPU-to-host mappings after completion.
+- Frames are recorded and submitted on the main thread. Jobs only allocate, free and `queue_upload`, which
+  `RenderContext` locks for them. One module per `gir::Context` records at a time, so work beside the frame goes through
+  `begin_upload`.
 
 - **Don't take a lock you don't need.** Lock-free atomics beat any mutex — if the shared state is a
   counter, a flag, an index, or anything else a single `std::atomic` / `std::atomic_ref` operation

@@ -26,7 +26,6 @@
 #include "Mcp/McpServer.hpp"
 #include "Mcp/McpTools.hpp"
 #include "Panels/ContentPanel.hpp"
-#include "Render/Utils/TextureFormat.hpp"
 #include "Utils/JsonWriter.hpp"
 
 namespace ox {
@@ -442,11 +441,11 @@ static auto write_asset_details(JsonWriter& writer, const UUID& uuid, const Asse
         break;
       }
 
-      const auto extent = texture->get_extent();
+      const auto& extent = texture->image.extent;
       writer["width"] = extent.width;
       writer["height"] = extent.height;
-      writer["mip_levels"] = texture->get_level_count();
-      writer["format"] = format_name(texture->get_format());
+      writer["mip_levels"] = texture->image.level_count;
+      writer["format"] = gir::to_string(texture->image.format);
     } break;
     default: break;
   }

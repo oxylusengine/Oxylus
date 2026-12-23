@@ -1,4 +1,3 @@
-#include <VkBootstrap.h>
 #include <algorithm>
 #include <array>
 #include <fstream>
@@ -7,14 +6,8 @@
 #include <span>
 #include <string_view>
 #include <vector>
-#include <vir/Allocator.hpp>
-#include <vir/Context.hpp>
 
-#ifdef OX_PLATFORM_LINUX
-  #include <dlfcn.h>
-  #include <link.h>
-#endif
-
+#include "../GPUTest.hpp"
 #include "Asset/AssetFile.hpp"
 #include "Asset/AssetManager.hpp"
 #include "Asset/MeshBuilder.hpp"
@@ -27,25 +20,6 @@
 namespace ox {
 // defined in AssetManager_Model.cpp, not part of a header
 auto to_collision_mesh(const ModelData::Mesh& mesh) -> Model::CollisionMesh;
-
-static auto retain_model_load_driver_modules() -> void {
-#ifdef OX_PLATFORM_LINUX
-  // keep driver process globals visible to leak checking after the Vulkan loader closes them
-  dl_iterate_phdr(
-    [](dl_phdr_info* info, usize, void*) -> i32 {
-      const auto path = std::string_view(info->dlpi_name);
-      if (path.find("libvulkan_") != std::string_view::npos || path.find("libVkLayer_") != std::string_view::npos) {
-        if (auto* module = dlopen(info->dlpi_name, RTLD_LAZY | RTLD_NOLOAD | RTLD_NODELETE)) {
-          dlclose(module);
-        }
-      }
-
-      return 0;
-    },
-    nullptr
-  );
-#endif
-}
 
 // a grid of quads, enough triangles for the simplifier to make several LODs out of
 static auto grid_mesh(u32 cells, std::string name) -> ModelData::Mesh {
@@ -81,62 +55,14 @@ static auto same_collision(const Model::CollisionMesh& lhs, const Model::Collisi
   return std::ranges::equal(lhs.positions, rhs.positions) && std::ranges::equal(lhs.indices, rhs.indices);
 }
 
-class ModelLoadGPUTest : public ::testing::Test {
+class ModelLoadGPUTest : public GPUTest {
 protected:
   void SetUp() override {
-    loguru::g_stderr_verbosity = loguru::Verbosity_OFF;
-
-    auto instance = vkb::InstanceBuilder{}
-                      .set_headless()
-                      .require_api_version(1, 3, 0)
-                      .enable_extension(VK_KHR_SURFACE_EXTENSION_NAME)
-                      .build();
-    if (!instance) {
-      GTEST_SKIP() << "headless Vulkan instance unavailable: " << instance.error().message();
+    GPUTest::SetUp();
+    if (IsSkipped() || HasFatalFailure()) {
+      return;
     }
 
-    vkb_instance = *instance;
-
-    auto features12 = VkPhysicalDeviceVulkan12Features{};
-    features12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
-    features12.timelineSemaphore = VK_TRUE;
-    features12.bufferDeviceAddress = VK_TRUE;
-    auto features13 = VkPhysicalDeviceVulkan13Features{};
-    features13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
-    features13.synchronization2 = VK_TRUE;
-    const auto physical = vkb::PhysicalDeviceSelector(vkb_instance)
-                            .require_present(false)
-                            .set_minimum_version(1, 3)
-                            .add_required_extension(VK_KHR_SWAPCHAIN_EXTENSION_NAME)
-                            .set_required_features_12(features12)
-                            .set_required_features_13(features13)
-                            .select();
-    if (!physical) {
-      GTEST_SKIP() << "no Vulkan device to load meshes onto: " << physical.error().message();
-    }
-
-    const auto device = vkb::DeviceBuilder(*physical).build();
-    ASSERT_TRUE(device) << device.error().message();
-    vkb_device = *device;
-
-    auto context = vir::Context::create(
-      {.instance = vkb_instance.instance,
-       .physical_device = physical->physical_device,
-       .device = vkb_device.device,
-       .get_instance_proc_addr = vkb_instance.fp_vkGetInstanceProcAddr}
-    );
-    ASSERT_TRUE(context);
-    const auto queue = vkb_device.get_queue_index(vkb::QueueType::graphics);
-    ASSERT_TRUE(queue);
-    ASSERT_TRUE((*context)->create_command_queue(*queue, vir::DomainFlag::Graphics));
-
-    auto render = std::make_unique<RenderContext>();
-    ASSERT_TRUE(render->initialize_graph(std::move(*context)));
-
-    static char arg0[] = "TestModelLoadGPU";
-    static char* argv[] = {arg0, nullptr};
-    app = std::make_unique<App>(1, argv);
-    app->with_render_context(std::move(render));
     // registered for the dependency check only, nothing here plays audio
     app->with<AudioEngine>().with<AssetManager>();
     ASSERT_TRUE(asset_man().init().has_value());
@@ -152,20 +78,7 @@ protected:
       EXPECT_TRUE(asset_man().deinit().has_value());
     }
 
-    if (app) {
-      App::get_rendercontext().wait();
-      app.reset();
-    }
-
-    if (vkb_device.device != VK_NULL_HANDLE) {
-      retain_model_load_driver_modules();
-      vkb::destroy_device(vkb_device);
-    }
-
-    if (vkb_instance.instance != VK_NULL_HANDLE) {
-      vkb::destroy_instance(vkb_instance);
-    }
-
+    GPUTest::TearDown();
     std::filesystem::remove_all(directory);
   }
 
@@ -210,7 +123,7 @@ protected:
   }
 
   static auto buffer_base(const Model& model, usize mesh_index) -> u64 {
-    return App::get_rendercontext().buffer(model.gpu_mesh_buffers[mesh_index]).device_address;
+    return App::get_rendercontext().device_address(model.gpu_mesh_buffers[mesh_index]);
   }
 
   // everything a mesh job leaves in the model, with the device addresses taken relative to the mesh's own buffer, as
@@ -254,9 +167,6 @@ protected:
     EXPECT_TRUE(same_collision(*lazy, *eager));
   }
 
-  vkb::Instance vkb_instance = {};
-  vkb::Device vkb_device = {};
-  std::unique_ptr<App> app = nullptr;
   bool is_ready = false;
   std::filesystem::path directory = {};
   std::filesystem::path pack_path = {};
@@ -299,23 +209,23 @@ TEST_F(ModelLoadGPUTest, InlineLoadPutsTheDecodedBlobInTheBuffer) {
     expect_same_mesh(*from_pack, *from_memory, mesh_index);
 
     const auto& mesh = loaded.data.meshes[mesh_index];
-    const auto buffer = App::get_rendercontext().buffer(from_pack->gpu_mesh_buffers[mesh_index]);
+    const auto buffer = from_pack->gpu_mesh_buffers[mesh_index];
     ASSERT_NE(buffer.mapped, nullptr);
+    const auto* mapped = static_cast<const u8*>(buffer.mapped);
     ASSERT_GE(buffer.size, mesh.blob.size());
 
     // everything but the LOD table, which only becomes addresses once there is a buffer to put them relative to
     const auto table_begin = mesh.lod_metadata_offset;
     const auto table_end = table_begin + mesh.lod_count * sizeof(GPU::MeshLOD);
+    EXPECT_TRUE(std::equal(mesh.blob.begin(), mesh.blob.begin() + static_cast<std::ptrdiff_t>(table_begin), mapped));
     EXPECT_TRUE(
-      std::equal(mesh.blob.begin(), mesh.blob.begin() + static_cast<std::ptrdiff_t>(table_begin), buffer.mapped)
-    );
-    EXPECT_TRUE(
-      std::equal(mesh.blob.begin() + static_cast<std::ptrdiff_t>(table_end), mesh.blob.end(), buffer.mapped + table_end)
+      std::equal(mesh.blob.begin() + static_cast<std::ptrdiff_t>(table_end), mesh.blob.end(), mapped + table_end)
     );
   }
 }
 
 TEST_F(ModelLoadGPUTest, ACorruptMeshFailsWithoutHangingTheLoad) {
+  is_log_checked = false;
   const auto cells = std::array{3_u32, 12_u32, 8_u32};
   auto data = make_data(cells);
   auto file = AssetFile{.source_hash = 3};
@@ -357,9 +267,9 @@ TEST_F(ModelLoadGPUTest, ACorruptMeshFailsWithoutHangingTheLoad) {
   EXPECT_TRUE(model->is_mesh_ready(0));
   EXPECT_FALSE(model->is_mesh_ready(1));
   EXPECT_TRUE(model->is_mesh_ready(2));
-  EXPECT_EQ(model->gpu_mesh_buffers[1], BufferID::Invalid);
-  EXPECT_NE(model->gpu_mesh_buffers[0], BufferID::Invalid);
-  EXPECT_NE(model->gpu_mesh_buffers[2], BufferID::Invalid);
+  EXPECT_TRUE(model->gpu_mesh_buffers[1].is_null());
+  EXPECT_FALSE(model->gpu_mesh_buffers[0].is_null());
+  EXPECT_FALSE(model->gpu_mesh_buffers[2].is_null());
   // its collision chunks weren't touched
   EXPECT_NE(model->collision_mesh(1), nullptr);
 }

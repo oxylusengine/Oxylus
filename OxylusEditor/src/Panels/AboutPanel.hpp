@@ -9,7 +9,7 @@ public:
   AboutPanel();
 
   auto on_update(this AboutPanel& self) -> void {}
-  auto on_render(this AboutPanel& self, const SwapchainInfo& swapchain_info) -> void;
+  auto on_render(this AboutPanel& self, gir::Module& module) -> void;
 
 private:
   f64 copied_until = 0.0;

@@ -1,9 +1,7 @@
 #pragma once
 
-#include "Render/Fwd.hpp"
-
-
 #include "Panels/EditorPanelState.hpp"
+#include "Render/Fwd.hpp"
 #include "UI/TextEditor.hpp"
 
 namespace ox {
@@ -13,7 +11,7 @@ public:
 
   TextEditorPanel();
 
-  auto on_update(this TextEditorPanel& self) -> void{}
-  auto on_render(this TextEditorPanel& self, const SwapchainInfo& swapchain_info) -> void;
+  auto on_update(this TextEditorPanel& self) -> void {}
+  auto on_render(this TextEditorPanel& self, gir::Module& module) -> void;
 };
 } // namespace ox

@@ -24,7 +24,7 @@ Be aware that Oxylus is still in it's early stages of development. Some importan
 - The editor is optional, build entire games programmatically or use the editor as a productivity aid
 
 ## Feature Highlights 
-- Modular Vulkan renderer built using [vir](https://github.com/oxylusengine/vir) with modern rendering features:
+- Modular Vulkan renderer built using [gir](https://github.com/exdal/gir) with modern rendering features:
 	- Meshlet Rendering
 		- Using both `VK_EXT_mesh_shader` and traditional compute based techniques for coverage.
 		- Occlusion, frustum and triangle culling

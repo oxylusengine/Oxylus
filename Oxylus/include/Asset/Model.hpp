@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <filesystem>
+#include <gir/types.hpp>
 #include <glm/gtx/quaternion.hpp>
 #include <memory>
 
@@ -81,16 +82,13 @@ struct Model {
   mutable std::vector<u32> lod0_meshlet_counts = {};
   mutable std::vector<IndexRange> lod0_index_ranges = {};
   mutable std::vector<GPU::Mesh> gpu_meshes = {};
-  mutable std::vector<BufferID> gpu_mesh_buffers = {};
+  mutable std::vector<gir::Buffer> gpu_mesh_buffers = {};
   // device address of each mesh's snorm to mesh space affine for its BLAS build, zero on a skinned mesh
   mutable std::vector<u64> blas_transforms = {};
   // set up before the model is published, see `use_in_memory_collision` and `use_pack_collision`
   std::shared_ptr<CollisionCache> collision = {};
   mutable std::vector<std::atomic_flag> mesh_ready = {};
   mutable u32 pending_meshes = 0;
-
-  // built lazily by `AssetManager::resolve_mesh_blas`, each slot claimed with an atomic exchange
-  mutable std::vector<AccelerationStructureID> mesh_blases = {};
 
   usize default_scene_index = 0;
 

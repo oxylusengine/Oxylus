@@ -3,7 +3,6 @@ local fmt_configs = { header_only = false, shared = false }
 local imgui_version = "v1.92.9b-docking"
 local simdjson_version = "v4.2.4"
 local vulkan_headers_version = "1.4.335+0"
-local vma_version = "v3.1.0"
 local unordered_dense_version = "v4.8.1"
 local svector_version = "v1.0.3"
 local tracy_version = "v0.15.0"
@@ -17,6 +16,29 @@ local tracy_configs = {
   exit = true,
   system_tracing = true,
 }
+
+-- lives here while gir and the renderer change together, then goes to the oxylus xmake-repo
+package("gir")
+  set_homepage("https://github.com/exdal/gir")
+  set_description("Graphics Intermediate Representation, a render graph recorded every frame")
+
+  add_urls("https://github.com/exdal/gir.git")
+  add_versions("2026.12.23", "1fc982d5a96f0b66544ec546d3f767d090b7ebd9")
+
+  add_deps("vulkan-headers")
+  add_links("gir_vulkan", "gir")
+  if is_plat("linux") then
+    add_syslinks("pthread")
+  end
+
+  on_install("windows|x64", "macosx|x86_64", "macosx|arm64", "linux|x86_64", "linux|arm64", function (package)
+    import("package.tools.xmake").install(package)
+  end)
+
+  on_test(function (package)
+    assert(os.isfile(path.join(package:installdir("include"), "gir", "vulkan.hpp")))
+  end)
+package_end()
 
 packages = {
   ["miniaudio 0.11.25"] = {},
@@ -50,14 +72,7 @@ packages = {
   },
   ["vk-bootstrap v1.4.354"] = { system = false, debug = is_mode("debug") },
   ["vulkan-headers " .. vulkan_headers_version] = { system = false },
-  ["vir 2026.12.10.1"] = {
-    debug = is_mode("debug"),
-    system = false,
-    -- vir's logging macros use __VA_OPT__, which MSVC's traditional preprocessor rejects
-    configs = {
-      cxflags = is_plat("windows") and (get_config("toolchain") or "msvc") == "msvc" and "/Zc:preprocessor" or nil,
-    },
-  },
+  ["gir 2026.12.23"] = { debug = is_mode("debug"), system = false },
   ["toml++ v3.4.0"] = {
     configs = {
       header_only = true,
@@ -126,61 +141,12 @@ confs = {
   },
 
   {
-    package = "fmt",
-    override = "vir.fmt",
-    configs = {
-      override = true,
-      version = fmt_version,
-      configs = fmt_configs,
-      system = false,
-    },
-  },
-
-  {
-    package = "tracy",
-    override = "vir.tracy",
-    configs = {
-      override = true,
-      version = tracy_version,
-      configs = tracy_configs,
-    },
-  },
-
-  {
     package = "vulkan-headers",
-    override = "vir.vulkan-headers",
+    override = "gir.vulkan-headers",
     configs = {
       override = true,
       version = vulkan_headers_version,
       system = false,
-    },
-  },
-
-  {
-    package = "vulkan-memory-allocator",
-    override = "vir.vulkan-memory-allocator",
-    configs = {
-      override = true,
-      version = vma_version,
-      system = false,
-    },
-  },
-
-  {
-    package = "unordered_dense",
-    override = "vir.unordered_dense",
-    configs = {
-      override = true,
-      version = unordered_dense_version,
-    },
-  },
-
-  {
-    package = "svector",
-    override = "vir.svector",
-    configs = {
-      override = true,
-      version = svector_version,
     },
   },
 }

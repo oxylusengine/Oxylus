@@ -1,6 +1,7 @@
 #include "Scene/Scene.hpp"
 
 #include "Render/RenderContext.hpp"
+#include "Render/Renderer.hpp"
 
 // clang-format off
 #include <Jolt/Jolt.h>
@@ -30,6 +31,7 @@
 #include <ankerl/svector.h>
 #include <cmath>
 #include <cstring>
+#include <gir/module.hpp>
 #include <glm/gtx/compatibility.hpp>
 #include <glm/gtx/matrix_decompose.hpp>
 #include <memory>
@@ -48,7 +50,6 @@
 #include "Physics/Physics.hpp"
 #include "Physics/PhysicsInterfaces.hpp"
 #include "Physics/PhysicsMaterial.hpp"
-#include "Render/AccelerationStructure.hpp"
 #include "Render/Camera.hpp"
 #include "Render/DebugRenderer.hpp"
 #include "Scene/ComponentRegistry.hpp"
@@ -460,7 +461,6 @@ static auto append_gpu_mesh_instance(
         .lod0_meshlet_count = lod0_meshlet_count,
       }
     );
-    scene.gpu_mesh_blas_addresses.emplace_back(0_u64);
     scene.gpu_mesh_index_by_source.emplace(source, mesh_index);
     scene.is_gpu_meshes_changed = true;
   }
@@ -1040,10 +1040,6 @@ Scene::~Scene() {
   }
 
   rml_view.reset();
-
-  if (renderer_instance) {
-    renderer_instance->release_queries();
-  }
 
   // ecs_fini removes every entity still alive, and the observers that runs reach transforms, mesh_instances and the
   // rest, which are declared after the world and so would already be destroyed by the time its own destructor ran
@@ -1648,7 +1644,7 @@ auto Scene::init(this Scene& self, const std::string& name) -> void {
     .each([&self](const TransformComponent& tc, CameraComponent& cc) {
       auto ri = self.get_renderer_instance();
       if (ri)
-        Camera::update(cc, tc, ri->get_viewport_size());
+        Camera::update(cc, tc, ri->viewport_size);
     });
 
   // the cvar is checked once per frame rather than per entity, and an iterator left unfinished has to
@@ -1722,7 +1718,7 @@ auto Scene::init(this Scene& self, const std::string& name) -> void {
       }
 
       // the frame lives on the sprite, the material is shared and never edited from here
-      const auto texture_size = glm::vec2(albedo_texture->get_extent().width, albedo_texture->get_extent().height);
+      const auto texture_size = glm::vec2(albedo_texture->image.extent.width, albedo_texture->image.extent.height);
       const auto frame_uv_size = sprite_animation.frame_size / texture_size;
       sprite_animation.frame_uv_size = frame_uv_size;
       sprite_animation.frame_uv_offset = frame_uv_size * glm::vec2(frame_x, frame_y);
@@ -1976,8 +1972,6 @@ auto Scene::prepare_render(this Scene& self) -> void {
     memory::ScopedStack stack;
     auto& asset_man = App::mod<AssetManager>();
     auto& gpu_meshes = self.gpu_meshes;
-    // Parallel to `gpu_meshes`, so the TLAS build can look a BLAS up by mesh index.
-    auto& blas_addresses = self.gpu_mesh_blas_addresses;
     auto& mesh_sources = self.gpu_mesh_sources;
     auto& gpu_mesh_instances = self.gpu_mesh_instances;
     auto& gpu_index_by_slot = self.gpu_mesh_instance_index_by_slot;
@@ -2032,7 +2026,6 @@ auto Scene::prepare_render(this Scene& self) -> void {
 
     if (self.meshes_dirty) {
       gpu_meshes.clear();
-      blas_addresses.clear();
       mesh_sources.clear();
       gpu_mesh_instances.clear();
       self.gpu_mesh_index_by_source.clear();
@@ -2150,38 +2143,6 @@ auto Scene::prepare_render(this Scene& self) -> void {
       }
     }
 
-    // a BLAS address is a raw pointer the TLAS build dereferences, and nothing promises that whatever
-    // moves one also raises `meshes_dirty`, so the table is re-read from the models every frame
-    // instead of being captured once at rebuild. Only while something traces, because the TLAS build is
-    // its one reader and this runs before the renderer uploads it, so a frame that starts tracing
-    // refreshes whatever went stale meanwhile
-    auto& render_context = App::get_rendercontext();
-    const auto is_tracing = render_context.use_ray_tracing() &&
-                            self.renderer_instance->tlas_has_consumer(self.renderer_cvar);
-    if (is_tracing) {
-      // static structures are built only once something traces against the TLAS, and a mesh still
-      // without one keeps address zero, which leaves its instances out of the TLAS
-      auto build_budget = StaticBLASBudget{
-        .triangle_budget = static_cast<u64>(std::max(0, self.renderer_cvar.cvar_rt_static_build_budget.get())),
-      };
-      auto cached_model_id = ModelID::Invalid;
-      auto cached_model = AssetView<Model>();
-      for (const auto& [source, address] : std::views::zip(mesh_sources, blas_addresses)) {
-        if (source.model_id != cached_model_id) {
-          cached_model.reset();
-          cached_model = asset_man.get_model(source.model_id);
-          cached_model_id = source.model_id;
-        }
-
-        address = cached_model ? AssetManager::resolve_mesh_blas(
-                                   render_context,
-                                   *cached_model.value,
-                                   source.mesh_node_index,
-                                   &build_budget
-                                 )
-                               : 0_u64;
-      }
-    }
     // Upload this frame's dirty transforms plus last frame's: the `previous_world` fix-up below
     // runs after the upload, so a transform's corrected previous matrix only reaches the GPU on the
     // following frame. Duplicates are collapsed inside the uploader.
@@ -2201,7 +2162,6 @@ auto Scene::prepare_render(this Scene& self) -> void {
       .dirty_transform_ids = transform_upload_ids,
       .gpu_transforms = self.transforms.slots_unsafe(),
       .gpu_meshes = gpu_meshes,
-      .gpu_mesh_blas_addresses = blas_addresses,
       .gpu_mesh_instances = gpu_mesh_instances,
       .dirty_mesh_instance_indices = dirty_mesh_instance_gpu_indices.first(dirty_mesh_instance_count),
       .changed_mesh_instance_indices = self.changed_mesh_instance_indices,
@@ -4467,12 +4427,13 @@ auto Scene::destroy_vehicle(this Scene& self, VehicleComponent& component) -> vo
 
 auto Scene::render(
   this Scene& self,
-  const vir::ImageAttachment& target,
+  gir::Module& module,
+  gir::ValueId target,
   glm::ivec2 viewport_origin,
   glm::ivec2 viewport_size,
   glm::ivec2 surface_size,
   bool keyboard_focused
-) -> std::expected<vir::SubmitTicket, VkResult> {
+) -> void {
   ZoneScoped;
 
   auto ri = self.get_renderer_instance();
@@ -4489,49 +4450,23 @@ auto Scene::render(
     self.rml_view->set_viewport(viewport_origin, viewport_size, keyboard_focused);
   }
 
-  self.for_each_script([&self, &target](SceneScript& script) { script.on_scene_render(&self, target.extent); });
+  const auto target_extent = module.image_info(target).extent;
+  self.for_each_script([&self, target_extent](SceneScript& script) { script.on_scene_render(&self, target_extent); });
 
-  // Paired with the render below: the GPU-side work is built here rather than in `runtime_update` so
-  // that a scene which ticks without rendering never leaves an unsubmitted graph behind.
+  // built here rather than in `runtime_update`, so a scene that ticks without rendering prepares nothing
   self.prepare_render();
+  ri->render(module, target, viewport_origin, viewport_size);
 
   if (self.rml_view) {
-    self.rml_view->render(App::get_rendercontext());
-    // registered whether or not there is UI this frame, the program skips the composite when there isn't
-    ri->add_stage_after(
-      RenderStage::FinalOutput,
-      "rmlui",
-      [view = self.rml_view.get()](RenderStageContext& ctx) {
-        auto variables = RmlCompositeVariables{};
-        ctx.set_image_resource(
-          "result_attachment",
-          view->record(
-            ctx.module,
-            ctx.render_context,
-            ctx.get_image_resource("result_attachment"),
-            {ctx.display_size.x, ctx.display_size.y, 1},
-            variables
-          )
-        );
-        ctx.variables["rmlui output"] = variables.image;
-        ctx.variables["rmlui visible"] = variables.is_visible;
-      },
-      [view = self.rml_view.get()](vir::Program& program, const StageVariables& variables) {
-        view->bind(program, {.image = variables.at("rmlui output"), .is_visible = variables.at("rmlui visible")});
-      }
-    );
+    self.rml_view->render(module, target);
   }
 
-  const auto ticket = ri->render(target, viewport_origin, viewport_size, surface_size, self.renderer_cvar);
-  if (ticket) {
-    self.dirty_transforms.clear();
-    self.dirty_mesh_instances.clear();
-    self.removed_mesh_bounds.clear();
-    self.changed_mesh_instance_indices.clear();
-    self.is_gpu_meshes_changed = false;
-    self.meshes_dirty = false;
-  }
-  return ticket;
+  self.dirty_transforms.clear();
+  self.dirty_mesh_instances.clear();
+  self.removed_mesh_bounds.clear();
+  self.changed_mesh_instance_indices.clear();
+  self.is_gpu_meshes_changed = false;
+  self.meshes_dirty = false;
 }
 
 auto Scene::get_rml_context(this const Scene& self) -> Rml::Context* {

@@ -12,7 +12,7 @@
 
 namespace ox {
 class AudioSource;
-class Texture;
+struct Texture;
 struct Skeleton;
 struct AnimationClip;
 struct Model;

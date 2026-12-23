@@ -1,6 +1,7 @@
 #include <filesystem>
 #include <gtest/gtest.h>
-#include <vir/Pipeline.hpp>
+#include <map>
+#include <utility>
 
 #include "Asset/AssetFile.hpp"
 
@@ -18,7 +19,7 @@ static auto shader_pack(std::string_view name) -> option<std::filesystem::path> 
   return nullopt;
 }
 
-// what declaring the pipeline checks, run over every pipeline the build ships
+// the stages of a pipeline share its descriptor sets, so they have to agree on what is in them
 TEST(EngineShaders, EveryPipelineLayoutIsConsistentAcrossItsStages) {
   for (const auto* name : {"engine.oxpack", "editor.oxpack"}) {
     const auto path = shader_pack(name);
@@ -33,37 +34,22 @@ TEST(EngineShaders, EveryPipelineLayoutIsConsistentAcrossItsStages) {
       }
 
       SCOPED_TRACE(pipeline->module_name);
-      auto layouts = std::vector<vir::ShaderLayout>{};
+      auto declared = std::map<std::pair<u32, u32>, DescriptorBinding>{};
       for (const auto& entry_point : pipeline->entry_points) {
         EXPECT_FALSE(entry_point.spirv.empty()) << entry_point.name;
         EXPECT_EQ(entry_point.layout.entry_point, entry_point.name);
-        auto layout = entry_point.layout;
-        for (auto& binding : layout.bindings) {
+        for (const auto& binding : entry_point.layout.bindings) {
           EXPECT_TRUE(
             binding.set == 0 || (binding.set == 1 && (pipeline->required_features & ShaderFeatureFlag::Bindless))
           ) << "unexpected descriptor set "
             << binding.set << " at binding " << binding.binding;
-          binding.access = vir::descriptor_access(binding.usage, binding.stages);
+
+          const auto [other, is_new] = declared.try_emplace({binding.set, binding.binding}, binding);
+          EXPECT_TRUE(
+            is_new || (other->second.descriptor_type == binding.descriptor_type && other->second.count == binding.count)
+          ) << "stages disagree on set "
+            << binding.set << " binding " << binding.binding;
         }
-
-        layouts.push_back(std::move(layout));
-      }
-
-      auto bindless = option<vir::BindlessDescriptorSet>{};
-      if (pipeline->required_features & ShaderFeatureFlag::Bindless) {
-        bindless = vir::BindlessDescriptorSet{
-          .index = 1,
-          .layout = reinterpret_cast<VkDescriptorSetLayout>(uintptr_t{1}),
-          .set = reinterpret_cast<VkDescriptorSet>(uintptr_t{1}),
-        };
-      }
-
-      EXPECT_TRUE(vir::validate_descriptor_bindings(layouts, bindless).has_value());
-      const auto is_ray_tracing = std::ranges::any_of(layouts, [](const vir::ShaderLayout& layout) {
-        return layout.stage == vir::ShaderStage::RayGeneration;
-      });
-      if (is_ray_tracing) {
-        EXPECT_TRUE(vir::validate_shader_groups(layouts, vir::default_shader_groups(layouts)).has_value());
       }
     }
   }

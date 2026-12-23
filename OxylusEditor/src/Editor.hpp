@@ -3,7 +3,6 @@
 #include <atomic>
 #include <string>
 #include <vector>
-#include <vir/Fwd.hpp>
 
 #include "Core/EventSystem.hpp"
 #include "Mcp/AgentCursor.hpp"
@@ -96,7 +95,7 @@ public:
   auto deinit(this Editor& self) -> std::expected<void, std::string>;
 
   auto update(this Editor& self, const Timestep& timestep) -> void;
-  auto render(this Editor& self, const SwapchainInfo& swapchain_info) -> void;
+  auto render(this Editor& self, gir::Module& module) -> void;
 
   // Removes all viewports then adds one and resets the SceneManager
   auto reset(this Editor& self) -> void;
@@ -139,10 +138,6 @@ public:
 private:
   // Context
   EditorContext editor_context = {};
-
-  std::unique_ptr<vir::Program> frame_program = {};
-  ImGuiVariables imgui_variables = {};
-  u64 frame_program_generation = 0;
 
   // the optional test cook runs on a worker, one at a time
   std::atomic<bool> cooking_assets = false;

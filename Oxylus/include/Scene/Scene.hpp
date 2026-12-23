@@ -258,7 +258,6 @@ public:
   std::vector<GPU::Mesh> gpu_meshes = {};
   std::vector<GPUMeshSource> gpu_mesh_sources = {};
   // parallel to `gpu_meshes`, and unlike the rest of these it is refreshed every frame
-  std::vector<u64> gpu_mesh_blas_addresses = {};
   std::vector<GPU::MeshInstance> gpu_mesh_instances = {};
   // `mesh_instances` slot index to its entry in `gpu_mesh_instances`, ~0 for a free slot
   std::vector<u32> gpu_mesh_instance_index_by_slot = {};
@@ -465,15 +464,16 @@ public:
   auto create_vehicle(this Scene& self, flecs::entity entity, VehicleComponent& component) -> void;
   auto destroy_vehicle(this Scene& self, VehicleComponent& component) -> void;
 
-  // renders into `target`, which the frame leaves at `vir::Access::FragmentSampled`
+  // records the scene and its UI over the whole of `target`
   auto render(
     this Scene& self,
-    const vir::ImageAttachment& target,
+    gir::Module& module,
+    gir::ValueId target,
     glm::ivec2 viewport_origin,
     glm::ivec2 viewport_size,
     glm::ivec2 surface_size,
     bool keyboard_focused = true
-  ) -> std::expected<vir::SubmitTicket, VkResult>;
+  ) -> void;
   auto get_renderer_instance() const -> RendererInstance* { return renderer_instance.get(); }
   auto get_rml_context(this const Scene& self) -> Rml::Context*;
   auto get_rml_context_name(this const Scene& self) -> std::string_view;

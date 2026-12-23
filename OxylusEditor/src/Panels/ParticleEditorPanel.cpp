@@ -19,9 +19,9 @@
 #include "Memory/Stack.hpp"
 #include "Render/RenderContext.hpp"
 #include "Scene/Components.hpp"
+#include "UI/ImGuiRenderer.hpp"
 #include "UI/PayloadData.hpp"
 #include "UI/UI.hpp"
-#include "Utils/EditorGrid.hpp"
 #include "Utils/Log.hpp"
 
 namespace ed = ax::NodeEditor;
@@ -32,7 +32,6 @@ constexpr static u64 PARTICLE_LINK_ID_BASE = 0x0100'0000_u64;
 constexpr static u64 PARTICLE_PINS_PER_NODE = 64;
 
 constexpr static f32 PARTICLE_LITERAL_RANGE = 1.0e6f;
-constexpr static f32 PARTICLE_PREVIEW_GRID_DISTANCE = 200.0f;
 
 constexpr static u32 PARTICLE_PREVIEW_RING_SEGMENTS = 48;
 
@@ -1730,7 +1729,7 @@ auto ParticleEditorPanel::draw_shape_overlay(
   draw_list->PopClipRect();
 }
 
-auto ParticleEditorPanel::draw_preview(this ParticleEditorPanel& self, const SwapchainInfo& swapchain_info) -> void {
+auto ParticleEditorPanel::draw_preview(this ParticleEditorPanel& self, gir::Module& module) -> void {
   ZoneScoped;
 
   self.ensure_preview_scene();
@@ -1742,9 +1741,9 @@ auto ParticleEditorPanel::draw_preview(this ParticleEditorPanel& self, const Swa
     std::max(available.y - UI::scale(64.0f), minimum_preview_size),
   };
 
-  const auto& preview_image = self.preview_target_texture.ensure(
-    {static_cast<u32>(self.preview_size.x), static_cast<u32>(self.preview_size.y)},
-    swapchain_info.format
+  const auto preview_target = self.preview_target_texture.begin(
+    module,
+    {static_cast<u32>(self.preview_size.x), static_cast<u32>(self.preview_size.y)}
   );
 
   const auto orbit = glm::vec3(
@@ -1768,7 +1767,7 @@ auto ParticleEditorPanel::draw_preview(this ParticleEditorPanel& self, const Swa
   }
 
   // Pause and speed ride on the component the emitter tick already reads, so the scene still gets a
-  // full update every frame. `RendererInstance::render` asserts that `update` ran this frame.
+  // full update every frame.
   if (self.preview_emitter.has<ParticleSystemComponent>()) {
     self.preview_emitter.get_mut<ParticleSystemComponent>().simulation_speed = self.preview_playing ? self.preview_speed
                                                                                                     : 0.0f;
@@ -1778,28 +1777,15 @@ auto ParticleEditorPanel::draw_preview(this ParticleEditorPanel& self, const Swa
   // inside another panel's on_render, by which point update_all has already run past it.
   self.preview_scene->runtime_update(App::get_timestep());
 
-  if (self.preview_grid_enabled) {
-    if (auto* renderer_instance = self.preview_scene->get_renderer_instance(); renderer_instance != nullptr) {
-      add_editor_grid_stage(*renderer_instance, [] { return PARTICLE_PREVIEW_GRID_DISTANCE; });
-    }
-  }
-
-  if (
-    const auto rendered = self.preview_scene->render(
-      preview_image.attachment_info(),
-      glm::ivec2(0),
-      glm::ivec2(static_cast<i32>(self.preview_size.x), static_cast<i32>(self.preview_size.y)),
-      glm::ivec2(static_cast<i32>(self.preview_size.x), static_cast<i32>(self.preview_size.y)),
-      false
-    );
-    !rendered
-  ) {
-    OX_LOG_ERROR("failed to render the preview ({})", std::to_underlying(rendered.error()));
-  }
+  const auto render_size = glm::ivec2(static_cast<i32>(self.preview_size.x), static_cast<i32>(self.preview_size.y));
+  self.preview_scene->render(module, preview_target, {}, render_size, render_size, false);
 
   const auto image_size = ImVec2(self.preview_size.x, self.preview_size.y);
   const auto image_cursor = ImGui::GetCursorPos();
-  UI::image(preview_image.view(), image_size);
+  ImGui::Image(
+    App::mod<ImGuiRenderer>().add_image(self.preview_target_texture.texture.view(), preview_target),
+    image_size
+  );
 
   // An image is not an interactive item, so a drag over it would reach ImGui as a window move. The
   // invisible button claims the mouse for the orbit instead.
@@ -1860,7 +1846,7 @@ auto ParticleEditorPanel::draw_preview(this ParticleEditorPanel& self, const Swa
   ImGui::Text("Pool capacity: %u", alive_particles);
 }
 
-auto ParticleEditorPanel::on_render(this ParticleEditorPanel& self, const SwapchainInfo& swapchain_info) -> void {
+auto ParticleEditorPanel::on_render(this ParticleEditorPanel& self, gir::Module& module) -> void {
   ZoneScoped;
 
   self.sync_node_editor_scale();
@@ -1944,7 +1930,7 @@ auto ParticleEditorPanel::on_render(this ParticleEditorPanel& self, const Swapch
     ImGuiChildFlags_Borders,
     ImGuiWindowFlags_NoScrollWithMouse
   );
-  self.draw_preview(swapchain_info);
+  self.draw_preview(module);
   ImGui::EndChild();
 
   drag_splitter("##preview_splitter", self.inspector_width);

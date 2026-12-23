@@ -3,11 +3,6 @@
 #include <algorithm>
 
 namespace ox {
-static auto pack_pass(const RmlPass& pass) -> u32 {
-  return static_cast<u32>(pass.kind) | (static_cast<u32>(pass.blend_mode) << 4) |
-         (static_cast<u32>(pass.clip_write) << 6) | (static_cast<u32>(pass.stencil) << 8);
-}
-
 auto operator==(const RmlDrawCmd& lhs, const RmlDrawCmd& rhs) -> bool {
   const auto is_same_gradient = lhs.gradient.has_value() == rhs.gradient.has_value() &&
                                 (!lhs.gradient.has_value() || *lhs.gradient == *rhs.gradient);
@@ -61,41 +56,6 @@ auto RmlRangeAllocator::is_empty(this const RmlRangeAllocator& self) -> bool {
 
 auto RmlFilter::is_blurred(this const RmlFilter& self) -> bool {
   return self.kind == RmlFilterKind::Blur || (self.kind == RmlFilterKind::DropShadow && self.value >= 0.5f);
-}
-
-auto RmlRenderPlan::signature(this const RmlRenderPlan& self, std::vector<u32>& out) -> void {
-  out.clear();
-  out.push_back(static_cast<u32>(self.extent.x));
-  out.push_back(static_cast<u32>(self.extent.y));
-  out.push_back(self.layer_count | (static_cast<u32>(self.mask_count) << 16));
-  out.push_back(static_cast<u32>(self.saved_textures.size()) | (self.uses_stencil ? 1_u32 << 31 : 0_u32));
-
-  for (const auto& pass : self.passes) {
-    out.push_back(pack_pass(pass));
-    out.push_back(static_cast<u32>(pass.layer) | (static_cast<u32>(pass.source) << 16));
-
-    switch (pass.kind) {
-      case RmlPassKind::Draw: {
-        out.push_back(pass.read_count);
-        for (u32 i = 0; i < pass.read_count; i++) {
-          out.push_back(static_cast<u32>(self.texture_reads[pass.first_read + i]));
-        }
-      } break;
-      case RmlPassKind::Composite: {
-        out.push_back(pass.filter_count);
-        for (u32 i = 0; i < pass.filter_count; i++) {
-          const auto& filter = self.filters[pass.first_filter + i];
-          out.push_back(
-            static_cast<u32>(filter.kind) | (filter.is_blurred() ? 1_u32 << 8 : 0_u32) |
-            (static_cast<u32>(filter.mask) << 16)
-          );
-        }
-      } break;
-      case RmlPassKind::SaveTexture: out.push_back(static_cast<u32>(pass.saved_texture)); break;
-      case RmlPassKind::SaveMask   : out.push_back(static_cast<u32>(pass.mask)); break;
-      default                      : break;
-    }
-  }
 }
 
 auto RmlPlanBuilder::begin(this RmlPlanBuilder& self, glm::ivec2 extent) -> void {

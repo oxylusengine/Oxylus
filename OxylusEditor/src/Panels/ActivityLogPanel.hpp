@@ -1,12 +1,11 @@
 #pragma once
 
-#include "Render/Fwd.hpp"
-
 #include <array>
 #include <string_view>
 #include <vector>
 
 #include "Panels/EditorPanelState.hpp"
+#include "Render/Fwd.hpp"
 #include "Utils/Notification.hpp"
 
 namespace ox {
@@ -17,7 +16,7 @@ public:
   auto set_system(this ActivityLogPanel& self, NotificationSystem* system) -> void;
 
   auto on_update(this ActivityLogPanel& self) -> void {}
-  auto on_render(this ActivityLogPanel& self, const SwapchainInfo& swapchain_info) -> void;
+  auto on_render(this ActivityLogPanel& self, gir::Module& module) -> void;
 
 private:
   static constexpr u32 TYPE_COUNT = 4;

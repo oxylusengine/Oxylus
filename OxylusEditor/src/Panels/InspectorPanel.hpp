@@ -22,7 +22,7 @@ public:
   InspectorPanel();
 
   auto on_update(this InspectorPanel& self) -> void {}
-  auto on_render(this InspectorPanel& self, const SwapchainInfo& swapchain_info) -> void;
+  auto on_render(this InspectorPanel& self, gir::Module& module) -> void;
 
   auto handle_editor_context(this InspectorPanel& self) -> void;
 

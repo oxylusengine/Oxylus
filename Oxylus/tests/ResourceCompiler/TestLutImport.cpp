@@ -15,7 +15,6 @@
 #include "Asset/AssetFile.hpp"
 #include "AssetImport.hpp"
 #include "ResourceCompiler.hpp"
-#include "vir/Types.hpp"
 
 using namespace ox;
 
@@ -197,7 +196,7 @@ TEST(LutImport, NeutralPngKeepsItsTexels) {
   ASSERT_EQ(result.textures.size(), 1_sz);
 
   const auto& texture = result.textures[0];
-  EXPECT_EQ(texture.vk_format, static_cast<u32>(vir::Format::RGBA8Unorm));
+  EXPECT_EQ(texture.vk_format, static_cast<u32>(VK_FORMAT_R8G8B8A8_UNORM));
   EXPECT_EQ(texture.width, 256_u32);
   EXPECT_EQ(texture.height, 16_u32);
   ASSERT_EQ(texture.mips.size(), 1_sz);
@@ -216,7 +215,7 @@ TEST(LutImport, NeutralCubeBecomesHalfFloatStrip) {
   ASSERT_EQ(result.textures.size(), 1_sz);
 
   const auto& texture = result.textures[0];
-  EXPECT_EQ(texture.vk_format, static_cast<u32>(vir::Format::RGBA16Sfloat));
+  EXPECT_EQ(texture.vk_format, static_cast<u32>(VK_FORMAT_R16G16B16A16_SFLOAT));
   EXPECT_EQ(texture.width, 289_u32);
   EXPECT_EQ(texture.height, 17_u32);
   ASSERT_EQ(texture.mips.size(), 1_sz);
@@ -291,10 +290,10 @@ TEST(LutImport, CubeWithMissingRowFails) {
 // not a lut, but it wants the same png writer: the usage nobody stated comes from the file name
 TEST(TextureUsageInference, PackedMapNamesCookLinear) {
   for (const auto& [name, format] : {
-         std::pair{"wood_arm.png", vir::Format::BC7UnormBlock},
-         std::pair{"wood_ORM.png", vir::Format::BC7UnormBlock},
-         std::pair{"wood_charm.png", vir::Format::BC7SrgbBlock},
-         std::pair{"wood_diff.png", vir::Format::BC7SrgbBlock},
+         std::pair{"wood_arm.png", VK_FORMAT_BC7_UNORM_BLOCK},
+         std::pair{"wood_ORM.png", VK_FORMAT_BC7_UNORM_BLOCK},
+         std::pair{"wood_charm.png", VK_FORMAT_BC7_SRGB_BLOCK},
+         std::pair{"wood_diff.png", VK_FORMAT_BC7_SRGB_BLOCK},
        }) {
     const auto root = fresh_root("ox_test_packed_map");
     write_bytes(root / "Assets" / name, encode_png(256, 16, neutral_strip_rgba(16)));

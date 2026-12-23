@@ -11,7 +11,7 @@ public:
   EditorSettingsPanel();
 
   auto on_update(this EditorSettingsPanel& self) -> void {}
-  auto on_render(this EditorSettingsPanel& self, const SwapchainInfo& swapchain_info) -> void;
+  auto on_render(this EditorSettingsPanel& self, gir::Module& module) -> void;
 
 private:
   enum class OptionRows : u32 {

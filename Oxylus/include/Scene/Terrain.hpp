@@ -1,8 +1,8 @@
 #pragma once
 
 #include <expected>
+#include <gir/types.hpp>
 #include <vector>
-#include <vir/Fwd.hpp>
 
 #include "Asset/TerrainEdits.hpp"
 #include "Asset/Texture.hpp"
@@ -21,17 +21,17 @@ constexpr u32 TERRAIN_COLLISION_MAX_SAMPLES = 4096;
 auto terrain_collision_sample_count(u32 requested) -> u32;
 
 struct TerrainMapValues {
-  vir::ValueID heightmap = vir::ValueID::Invalid;
-  vir::ValueID ridgemap = vir::ValueID::Invalid;
-  vir::ValueID normalmap = vir::ValueID::Invalid;
-  vir::ValueID splatmap = vir::ValueID::Invalid;
-  vir::ValueID patch_minmax = vir::ValueID::Invalid;
-  vir::ValueID height_edit = vir::ValueID::Invalid;
-  vir::ValueID splat_edit = vir::ValueID::Invalid;
-  vir::ValueID region = vir::ValueID::Invalid;
-  vir::ValueID track = vir::ValueID::Invalid;
-  vir::ValueID track_points = vir::ValueID::Invalid;
-  vir::ValueID stamps = vir::ValueID::Invalid;
+  gir::ValueId heightmap = gir::ValueId::Invalid;
+  gir::ValueId ridgemap = gir::ValueId::Invalid;
+  gir::ValueId normalmap = gir::ValueId::Invalid;
+  gir::ValueId splatmap = gir::ValueId::Invalid;
+  gir::ValueId patch_minmax = gir::ValueId::Invalid;
+  gir::ValueId height_edit = gir::ValueId::Invalid;
+  gir::ValueId splat_edit = gir::ValueId::Invalid;
+  gir::ValueId region = gir::ValueId::Invalid;
+  gir::ValueId track = gir::ValueId::Invalid;
+  gir::ValueId track_points = gir::ValueId::Invalid;
+  gir::ValueId stamps = gir::ValueId::Invalid;
 };
 
 // every texel the generate pass writes tests every segment
@@ -55,51 +55,25 @@ struct TerrainWaypoint {
 };
 
 auto record_terrain_generate(
-  vir::Module& module,
+  gir::Module& module,
   const RenderContext& render_context,
-  TerrainMapValues& maps,
+  const TerrainMapValues& maps,
   const GPU::TerrainGenerate& settings,
   glm::uvec2 dispatch_texels
 ) -> void;
 auto record_terrain_derive(
-  vir::Module& module,
+  gir::Module& module,
   const RenderContext& render_context,
-  TerrainMapValues& maps,
+  const TerrainMapValues& maps,
   const GPU::TerrainDerive& settings,
   glm::uvec2 dispatch_texels
 ) -> void;
 auto record_terrain_minmax(
-  vir::Module& module,
+  gir::Module& module,
   const RenderContext& render_context,
-  TerrainMapValues& maps,
+  const TerrainMapValues& maps,
   const GPU::TerrainMinMax& settings,
   glm::uvec2 dispatch_patches
-) -> void;
-
-// the same passes for a program recorded once, with the settings and group counts in variables
-auto record_terrain_generate(
-  vir::Module& module,
-  const RenderContext& render_context,
-  TerrainMapValues& maps,
-  vir::ValueID settings,
-  vir::ValueID groups_x,
-  vir::ValueID groups_y
-) -> void;
-auto record_terrain_derive(
-  vir::Module& module,
-  const RenderContext& render_context,
-  TerrainMapValues& maps,
-  vir::ValueID settings,
-  vir::ValueID groups_x,
-  vir::ValueID groups_y
-) -> void;
-auto record_terrain_minmax(
-  vir::Module& module,
-  const RenderContext& render_context,
-  TerrainMapValues& maps,
-  vir::ValueID settings,
-  vir::ValueID groups_x,
-  vir::ValueID groups_y
 ) -> void;
 
 struct TerrainBrush {

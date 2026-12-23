@@ -3,7 +3,6 @@
 #include <fstream>
 #include <gtest/gtest.h>
 #include <string_view>
-#include <vir/Types.hpp>
 
 #include "Asset/AssetFile.hpp"
 #include "ResourceCompiler.hpp"
@@ -104,13 +103,13 @@ static auto compile_layouts() -> std::vector<ShaderEntryPointData> {
   return pipeline ? pipeline->entry_points : std::vector<ShaderEntryPointData>{};
 }
 
-static auto entry(std::span<const ShaderEntryPointData> entries, std::string_view name) -> const vir::ShaderLayout* {
+static auto entry(std::span<const ShaderEntryPointData> entries, std::string_view name) -> const ShaderLayout* {
   const auto it = std::ranges::find(entries, name, &ShaderEntryPointData::name);
   return it == entries.end() ? nullptr : &it->layout;
 }
 
-static auto binding(const vir::ShaderLayout& layout, u32 set, u32 index) -> const vir::DescriptorBinding* {
-  const auto it = std::ranges::find_if(layout.bindings, [set, index](const vir::DescriptorBinding& candidate) {
+static auto binding(const ShaderLayout& layout, u32 set, u32 index) -> const DescriptorBinding* {
+  const auto it = std::ranges::find_if(layout.bindings, [set, index](const DescriptorBinding& candidate) {
     return candidate.set == set && candidate.binding == index;
   });
   return it == layout.bindings.end() ? nullptr : &*it;
@@ -120,31 +119,29 @@ TEST(ShaderLayout, ComputeLayoutComesFromSlangReflection) {
   const auto entries = compile_layouts();
   const auto* layout = entry(entries, "cs_main");
   ASSERT_NE(layout, nullptr);
-  EXPECT_EQ(layout->stage, vir::ShaderStage::Compute);
   EXPECT_EQ(layout->entry_point, "cs_main");
   EXPECT_EQ(layout->local_size, (std::array<u32, 3>{8, 4, 1}));
   EXPECT_EQ(layout->push_constant_offset, 0u);
   EXPECT_EQ(layout->push_constant_size, 20u);
 
-  const auto expect = [&](u32 set, u32 index, VkDescriptorType type, vir::DescriptorUsage usage) {
+  const auto expect = [&](u32 set, u32 index, VkDescriptorType type, DescriptorUsage usage) {
     SCOPED_TRACE(index);
     const auto* found = binding(*layout, set, index);
     ASSERT_NE(found, nullptr);
     EXPECT_EQ(found->descriptor_type, type);
     EXPECT_EQ(found->usage, usage);
-    EXPECT_EQ(found->stages, vir::ShaderStage::Compute);
   };
-  expect(0, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, vir::DescriptorUsage::Read);
-  expect(0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, vir::DescriptorUsage::ReadWrite);
-  expect(0, 2, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, vir::DescriptorUsage::Sampled);
-  expect(0, 3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, vir::DescriptorUsage::ReadWrite);
-  expect(0, 4, VK_DESCRIPTOR_TYPE_SAMPLER, vir::DescriptorUsage::None);
-  expect(0, 5, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, vir::DescriptorUsage::Uniform);
-  expect(1, 0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, vir::DescriptorUsage::Sampled);
+  expect(0, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, DescriptorUsage::Read);
+  expect(0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, DescriptorUsage::ReadWrite);
+  expect(0, 2, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, DescriptorUsage::Sampled);
+  expect(0, 3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, DescriptorUsage::ReadWrite);
+  expect(0, 4, VK_DESCRIPTOR_TYPE_SAMPLER, DescriptorUsage::None);
+  expect(0, 5, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, DescriptorUsage::Uniform);
+  expect(1, 0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, DescriptorUsage::Sampled);
   EXPECT_TRUE(binding(*layout, 1, 0)->is_variable_count);
   EXPECT_EQ(binding(*layout, 0, 6), nullptr) << "a binding the entry point never reads is dropped";
 
-  const auto spec = std::ranges::find(layout->spec_constants, 7u, &vir::SpecConstant::id);
+  const auto spec = std::ranges::find(layout->spec_constants, 7u, &SpecConstant::id);
   ASSERT_NE(spec, layout->spec_constants.end());
   EXPECT_EQ(spec->size, 4u);
 }
@@ -157,7 +154,7 @@ TEST(ShaderLayout, EntryPointParameterBlocksGetTheirOwnSet) {
   // sets 0 and 1 belong to the module's globals
   EXPECT_EQ(layout->bindings[0].set, 2u);
   EXPECT_EQ(layout->bindings[0].descriptor_type, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
-  EXPECT_EQ(layout->bindings[0].usage, vir::DescriptorUsage::ReadWrite);
+  EXPECT_EQ(layout->bindings[0].usage, DescriptorUsage::ReadWrite);
   EXPECT_GE(layout->push_constant_size, 4u);
 }
 
@@ -165,13 +162,12 @@ TEST(ShaderLayout, VertexInputsSkipSystemValuesAndFollowLocations) {
   const auto entries = compile_layouts();
   const auto* layout = entry(entries, "vs_main");
   ASSERT_NE(layout, nullptr);
-  EXPECT_EQ(layout->stage, vir::ShaderStage::Vertex);
   EXPECT_EQ(
     layout->vertex_inputs,
-    (std::vector<vir::VertexInput>{
-      {.location = 0, .format = vir::Format::RGB32Sfloat, .size = 12},
-      {.location = 1, .format = vir::Format::RG32Sfloat, .size = 8},
-      {.location = 2, .format = vir::Format::R32Uint, .size = 4},
+    (std::vector<VertexInput>{
+      {.location = 0, .format = VK_FORMAT_R32G32B32_SFLOAT},
+      {.location = 1, .format = VK_FORMAT_R32G32_SFLOAT},
+      {.location = 2, .format = VK_FORMAT_R32_UINT},
     })
   );
 }

@@ -28,7 +28,6 @@
 
 namespace ox {
 class AudioEngine;
-struct StaticBLASBudget;
 
 struct Asset {
   UUID uuid = {};
@@ -153,12 +152,6 @@ public:
 
   auto get_model(this AssetManager& self, const UUID& uuid) -> AssetView<Model>;
   auto get_model(this AssetManager& self, ModelID model_id) -> AssetView<Model>;
-  // the device address of a mesh's ray tracing structure, 0 while it has none. Static structures are built here and
-  // nowhere else: a ready mesh without one gets it first when `budget` admits it, blocking until it is done. A null
-  // `budget` builds nothing
-  static auto resolve_mesh_blas(
-    RenderContext& render_context, const Model& model, usize mesh_index, StaticBLASBudget* budget
-  ) -> u64;
 
   auto get_texture(this AssetManager& self, const UUID& uuid) -> AssetView<Texture>;
   auto get_texture(this AssetManager& self, TextureID texture_id) -> AssetView<Texture>;

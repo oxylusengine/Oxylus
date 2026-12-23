@@ -7,7 +7,6 @@
 #include <implot.h>
 #include <memory>
 #include <span>
-#include <vir/Types.hpp>
 
 #include "Asset/Texture.hpp"
 #include "Core/App.hpp"
@@ -29,11 +28,11 @@ auto EditorTheme::init(this EditorTheme& self) -> void {
   ZoneScoped;
 
   self.engine_banner = std::make_unique<Texture>(Texture::create({
-    .format = vir::Format::RGBA8Srgb,
+    .format = gir::Format::RGBA8Srgb,
     .extent = {.width = editor_bannerWidth, .height = editor_bannerHeight, .depth = 1},
-    .usage = vir::ImageUsageFlags::Sampled,
+    .usage = gir::ImageUsage::Sampled,
   }));
-  self.engine_banner->upload(std::span(editor_banner), vir::Access::FragmentSampled);
+  self.engine_banner->upload(std::span(editor_banner), gir::Access::FragmentSampled);
 
   auto& vfs = App::get_vfs();
   auto regular_font_path = vfs.resolve_physical_dir(VFS::APP_DIR, "Fonts/FiraSans-Regular.ttf");

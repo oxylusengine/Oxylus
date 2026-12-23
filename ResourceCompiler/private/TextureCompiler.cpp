@@ -14,17 +14,15 @@
 #include <fmt/std.h>
 #include <glm/gtc/packing.hpp>
 #include <mutex>
-#include <vir/Types.hpp>
 #include <vulkan/vulkan_core.h>
 
 #include "Memory/Stack.hpp"
 #include "OS/File.hpp"
 #include "Parallel.hpp"
-#include "Render/Utils/TextureFormat.hpp"
 #include "Session.hpp"
 
 namespace ox::rc {
-// vir::ComponentSwizzle per channel. a one-channel pack reads back the way the grayscale image it came from would, and
+// VkComponentSwizzle per channel. a one-channel pack reads back the way the grayscale image it came from would, and
 // a BC5 normal map gets a blue of one: the shader rebuilds z anyway, but previews look like a normal map again and
 // anything sampling it without the rebuild still gets a normal facing outward
 constexpr static auto GRAYSCALE_COMPONENTS = std::array<u8, 4>{3, 3, 3, 2};
@@ -74,18 +72,28 @@ static auto mip_count(u32 width, u32 height) -> u32 {
   return count;
 }
 
+static auto to_srgb_block_format(VkFormat format) -> VkFormat {
+  switch (format) {
+    case VK_FORMAT_BC1_RGBA_UNORM_BLOCK: return VK_FORMAT_BC1_RGBA_SRGB_BLOCK;
+    case VK_FORMAT_BC2_UNORM_BLOCK     : return VK_FORMAT_BC2_SRGB_BLOCK;
+    case VK_FORMAT_BC3_UNORM_BLOCK     : return VK_FORMAT_BC3_SRGB_BLOCK;
+    case VK_FORMAT_BC7_UNORM_BLOCK     : return VK_FORMAT_BC7_SRGB_BLOCK;
+    default                            : return format;
+  }
+}
+
 static auto block_bytes(TextureUsage usage) -> u32 { return usage == TextureUsage::Mask ? 8 : 16; }
 
-static auto block_format(TextureUsage usage) -> vir::Format {
+static auto block_format(TextureUsage usage) -> VkFormat {
   switch (usage) {
-    case TextureUsage::Color : return vir::Format::BC7SrgbBlock;
-    case TextureUsage::Linear: return vir::Format::BC7UnormBlock;
-    case TextureUsage::Normal: return vir::Format::BC5UnormBlock;
-    case TextureUsage::Mask  : return vir::Format::BC4UnormBlock;
-    case TextureUsage::Lut   : return vir::Format::RGBA8Unorm;
+    case TextureUsage::Color : return VK_FORMAT_BC7_SRGB_BLOCK;
+    case TextureUsage::Linear: return VK_FORMAT_BC7_UNORM_BLOCK;
+    case TextureUsage::Normal: return VK_FORMAT_BC5_UNORM_BLOCK;
+    case TextureUsage::Mask  : return VK_FORMAT_BC4_UNORM_BLOCK;
+    case TextureUsage::Lut   : return VK_FORMAT_R8G8B8A8_UNORM;
   }
 
-  return vir::Format::BC7SrgbBlock;
+  return VK_FORMAT_BC7_SRGB_BLOCK;
 }
 
 // the usual names for a normal map, since nothing in a plain image says it is one
@@ -342,7 +350,7 @@ static auto lut_from_image(Session& session, std::span<const u8> bytes, basisu::
 
   auto result = TextureData{
     .name = std::string(name),
-    .vk_format = static_cast<u32>(vir::Format::RGBA8Unorm),
+    .vk_format = static_cast<u32>(VK_FORMAT_R8G8B8A8_UNORM),
     .width = image.get_width(),
     .height = image.get_height(),
   };
@@ -409,21 +417,21 @@ static auto compile_dds(Session& session, std::span<const u8> bytes, std::string
     return encode_image(session, std::move(image), resolved, name);
   }
 
-  auto format = vir::Format::Undefined;
+  auto format = VK_FORMAT_UNDEFINED;
   auto components = std::array<u8, 4>{};
   switch (kind) {
-    case Kind::cBC1: format = vir::Format::BC1RGBAUnormBlock; break;
-    case Kind::cBC2: format = vir::Format::BC2UnormBlock; break;
-    case Kind::cBC3: format = vir::Format::BC3UnormBlock; break;
+    case Kind::cBC1: format = VK_FORMAT_BC1_RGBA_UNORM_BLOCK; break;
+    case Kind::cBC2: format = VK_FORMAT_BC2_UNORM_BLOCK; break;
+    case Kind::cBC3: format = VK_FORMAT_BC3_UNORM_BLOCK; break;
     case Kind::cBC4: {
-      format = vir::Format::BC4UnormBlock;
+      format = VK_FORMAT_BC4_UNORM_BLOCK;
       components = GRAYSCALE_COMPONENTS;
     } break;
     case Kind::cBC5: {
-      format = vir::Format::BC5UnormBlock;
+      format = VK_FORMAT_BC5_UNORM_BLOCK;
       components = NORMAL_COMPONENTS;
     } break;
-    case Kind::cBC7: format = vir::Format::BC7UnormBlock; break;
+    case Kind::cBC7: format = VK_FORMAT_BC7_UNORM_BLOCK; break;
     default        : {
       session.push_error(fmt::format("'{}' holds a DDS format basisu can't read.", name));
       return nullopt;
@@ -434,7 +442,7 @@ static auto compile_dds(Session& session, std::span<const u8> bytes, std::string
   const auto is_srgb = usage.has_value() ? *usage == TextureUsage::Color : dds.is_srgb();
   auto result = TextureData{
     .name = std::string(name),
-    .vk_format = static_cast<u32>(apply_srgb_preference(format, is_srgb)),
+    .vk_format = static_cast<u32>(is_srgb ? to_srgb_block_format(format) : format),
     .width = dds.get_width(),
     .height = dds.get_height(),
     .components = components,
@@ -753,7 +761,7 @@ static auto compile_cube(Session& session, std::span<const u8> bytes, std::strin
 
   auto result = TextureData{
     .name = std::string(name),
-    .vk_format = static_cast<u32>(vir::Format::RGBA16Sfloat),
+    .vk_format = static_cast<u32>(VK_FORMAT_R16G16B16A16_SFLOAT),
     .width = size * size,
     .height = size,
   };

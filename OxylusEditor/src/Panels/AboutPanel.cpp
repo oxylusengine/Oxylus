@@ -34,7 +34,7 @@ AboutPanel::AboutPanel() : EditorPanelState("About Oxylus", ICON_MDI_INFORMATION
   window_center_cond = ImGuiCond_Appearing;
 }
 
-auto AboutPanel::on_render(this AboutPanel& self, const SwapchainInfo&) -> void {
+auto AboutPanel::on_render(this AboutPanel& self, gir::Module&) -> void {
   ZoneScoped;
 
   ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, UI::scale(ImVec2(24.0f, 20.0f)));

@@ -139,7 +139,7 @@ auto ActivityLogPanel::set_system(this ActivityLogPanel& self, NotificationSyste
   self.notification_system = system;
 }
 
-auto ActivityLogPanel::on_render(this ActivityLogPanel& self, const SwapchainInfo& swapchain_info) -> void {
+auto ActivityLogPanel::on_render(this ActivityLogPanel& self, gir::Module& module) -> void {
   ZoneScoped;
   memory::ScopedStack stack;
 

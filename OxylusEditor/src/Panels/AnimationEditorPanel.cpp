@@ -18,9 +18,9 @@
 #include "Render/DebugRenderer.hpp"
 #include "Render/RenderContext.hpp"
 #include "Scene/Components.hpp"
+#include "UI/ImGuiRenderer.hpp"
 #include "UI/UI.hpp"
 #include "Utils/AnimationAssets.hpp"
-#include "Utils/EditorGrid.hpp"
 #include "Utils/Log.hpp"
 
 namespace ox {
@@ -378,15 +378,15 @@ auto AnimationEditorPanel::on_update(this AnimationEditorPanel& self) -> void {
   // the preview scene ticks in `draw_preview`, immediately before its render
 }
 
-auto AnimationEditorPanel::draw_preview(this AnimationEditorPanel& self, const SwapchainInfo& swapchain_info) -> void {
+auto AnimationEditorPanel::draw_preview(this AnimationEditorPanel& self, gir::Module& module) -> void {
   ZoneScoped;
 
   const auto available = ImGui::GetContentRegionAvail();
   self.preview_size = {glm::max(available.x, 32.0f), glm::max(available.y, 32.0f)};
 
-  const auto& preview_image = self.preview_target_texture.ensure(
-    {static_cast<u32>(self.preview_size.x), static_cast<u32>(self.preview_size.y)},
-    swapchain_info.format
+  const auto preview_target = self.preview_target_texture.begin(
+    module,
+    {static_cast<u32>(self.preview_size.x), static_cast<u32>(self.preview_size.y)}
   );
 
   const auto orbit = glm::vec3(
@@ -409,7 +409,7 @@ auto AnimationEditorPanel::draw_preview(this AnimationEditorPanel& self, const S
   }
 
   // pause and speed ride on the component `update_animations` already reads, so the scene still
-  // gets a full update every frame, which `RendererInstance::render` asserts on
+  // gets a full update every frame
   if (self.preview_animator && self.preview_animator.has<AnimatorComponent>()) {
     auto& animator = self.preview_animator.get_mut<AnimatorComponent>();
     animator.playing = self.preview_playing;
@@ -427,28 +427,15 @@ auto AnimationEditorPanel::draw_preview(this AnimationEditorPanel& self, const S
     self.draw_skeleton();
   }
 
-  if (self.preview_grid_enabled) {
-    if (auto* renderer_instance = self.preview_scene->get_renderer_instance(); renderer_instance != nullptr) {
-      add_editor_grid_stage(*renderer_instance, [&self] { return self.preview_grid_distance; });
-    }
-  }
-
-  if (
-    const auto rendered = self.preview_scene->render(
-      preview_image.attachment_info(),
-      glm::ivec2(0),
-      glm::ivec2(static_cast<i32>(self.preview_size.x), static_cast<i32>(self.preview_size.y)),
-      glm::ivec2(static_cast<i32>(self.preview_size.x), static_cast<i32>(self.preview_size.y)),
-      false
-    );
-    !rendered
-  ) {
-    OX_LOG_ERROR("failed to render the preview ({})", std::to_underlying(rendered.error()));
-  }
+  const auto render_size = glm::ivec2(static_cast<i32>(self.preview_size.x), static_cast<i32>(self.preview_size.y));
+  self.preview_scene->render(module, preview_target, {}, render_size, render_size, false);
 
   const auto image_size = ImVec2(self.preview_size.x, self.preview_size.y);
   const auto image_cursor = ImGui::GetCursorPos();
-  UI::image(preview_image.view(), image_size);
+  ImGui::Image(
+    App::mod<ImGuiRenderer>().add_image(self.preview_target_texture.texture.view(), preview_target),
+    image_size
+  );
 
   // an image is not an interactive item, so a drag over it would reach ImGui as a window move, and
   // the invisible button claims the mouse for the orbit instead
@@ -565,7 +552,7 @@ auto AnimationEditorPanel::draw_toolbar(this AnimationEditorPanel& self) -> void
   }
 }
 
-auto AnimationEditorPanel::on_render(this AnimationEditorPanel& self, const SwapchainInfo& swapchain_info) -> void {
+auto AnimationEditorPanel::on_render(this AnimationEditorPanel& self, gir::Module& module) -> void {
   ZoneScoped;
 
   if (!self.on_begin()) {
@@ -580,7 +567,7 @@ auto AnimationEditorPanel::on_render(this AnimationEditorPanel& self, const Swap
   }
 
   self.draw_toolbar();
-  self.draw_preview(swapchain_info);
+  self.draw_preview(module);
 
   self.on_end();
 }

@@ -14,7 +14,7 @@
 #include "EditorPanelState.hpp"
 #include "Render/Fwd.hpp"
 
-// FileWatch.hpp pulls in <windows.h>, whose macros (TRANSPARENT) break vir headers that follow it
+// FileWatch.hpp pulls in <windows.h>, whose macros (TRANSPARENT) break gir headers that follow it
 namespace filewatch {
 template <class StringType>
 class FileWatch;
@@ -25,7 +25,7 @@ namespace ox {
 enum class CSharpScriptKind : u8;
 #endif
 
-class Texture;
+struct Texture;
 
 enum class FileType {
   Unknown = 0,
@@ -58,7 +58,7 @@ public:
 
   auto init(this ContentPanel& self) -> void;
   auto on_update(this ContentPanel& self) -> void;
-  auto on_render(this ContentPanel& self, const SwapchainInfo& swapchain_info) -> void;
+  auto on_render(this ContentPanel& self, gir::Module& module) -> void;
 
 private:
   enum class SortField : u8 {
