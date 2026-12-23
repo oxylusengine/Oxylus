@@ -116,6 +116,8 @@ private:
   option<GPU::VBGTAOSettings> ambient_occlusion = nullopt;
 
   PostProcess post_process = {};
+  // made once a scene has color grading
+  ColorGradingLut color_grading_lut = {};
   // empty while the exposure is fixed
   option<GPU::EyeAdaptationSettings> eye_adaptation = nullopt;
   // what `adapt_exposure` keeps, made once a scene asks for it

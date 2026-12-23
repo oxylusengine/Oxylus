@@ -17,6 +17,7 @@
 #include "Render/Utils/FilledBuffer.hpp"
 #include "Render/Utils/PushConstants.hpp"
 #include "Render/Utils/Samplers.hpp"
+#include "Render/Utils/TextureFormat.hpp"
 #include "Scene/Components.hpp"
 #include "Scene/Scene.hpp"
 #include "Utils/OxMath.hpp"
@@ -481,7 +482,7 @@ auto RendererInstance::update_post_process(this RendererInstance& self, const Re
   ZoneScoped;
 
   self.post_process = PostProcess{
-    .settings = {.exposure = cvar.cvar_exposure.get()},
+    .exposure = cvar.cvar_exposure.get(),
     .is_background_transparent = cvar.cvar_transparent_background.as_bool(),
   };
   self.scene.world.each([&self](const TonemappingComponent& component) -> void {
@@ -496,6 +497,43 @@ auto RendererInstance::update_post_process(this RendererInstance& self, const Re
       .hue_preservation = component.hue_preservation,
     };
   });
+
+  if (cvar.cvar_bloom_enable.as_bool() && cvar.cvar_bloom_intensity.get() > 0.0f) {
+    self.post_process.bloom = BloomSettings{
+      .threshold = cvar.cvar_bloom_threshold.get(),
+      .soft_threshold = cvar.cvar_bloom_soft_threshold.get(),
+      .clamp = cvar.cvar_bloom_clamp.get(),
+      .radius = cvar.cvar_bloom_radius.get(),
+      .intensity = cvar.cvar_bloom_intensity.get(),
+    };
+  }
+
+  self.scene.world.each([&self](const ColorGradingComponent& component) -> void {
+    auto grading = ColorGrading{
+      .settings = {
+        .temperature = component.temperature,
+        .tint = component.tint,
+        .saturation = component.saturation,
+        .contrast = component.contrast,
+        .lift = component.lift,
+        .gamma = component.gamma,
+        .gain = component.gain,
+        .lut_contribution = component.lut_contribution,
+        // the tonemap curve is baked into the same lookup
+        .filmic = self.post_process.settings.filmic,
+      },
+    };
+    if (const auto lut = component.lut.get()) {
+      grading.settings.user_lut_view_index = lut->view_index();
+      grading.settings.is_user_lut_srgb = is_srgb_format(lut->image.format) ? 1_u32 : 0_u32;
+      grading.user_lut = lut->image;
+      grading.user_lut_view = lut->view_id;
+    }
+    self.post_process.color_grading = grading;
+  });
+  if (self.post_process.color_grading && !self.color_grading_lut.create()) {
+    self.post_process.color_grading = nullopt;
+  }
 
   self.eye_adaptation = nullopt;
   self.scene.world.each([&self](const AutoExposureComponent& component) -> void {
@@ -850,8 +888,16 @@ auto RendererInstance::render(
     const auto adaptation = self.is_camera_cut ? 1.0f
                                                : 1.0f - std::exp(-self.eye_adaptation->adaptation_speed * delta_time);
     exposure = adapt_exposure(module, render_context, color, self.exposure_buffer, *self.eye_adaptation, adaptation);
+  } else {
+    const auto fixed = GPU::HistogramLuminance{.exposure = self.post_process.exposure};
+    exposure = filled_buffer(module, gir::BufferUsage::Uniform, fixed, "fixed exposure");
   }
 
-  draw_tonemap(module, render_context, color, exposure, target, self.post_process);
+  auto bloom = gir::ValueId::Invalid;
+  if (self.post_process.bloom) {
+    bloom = draw_bloom(module, render_context, color, exposure, *self.post_process.bloom);
+  }
+
+  draw_tonemap(module, render_context, color, exposure, bloom, target, self.post_process, self.color_grading_lut);
 }
 } // namespace ox

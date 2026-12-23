@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "../GPUTest.hpp"
+#include "Asset/AssetFile.hpp"
 #include "Asset/AssetManager.hpp"
 #include "Asset/Material.hpp"
 #include "Asset/MeshBuilder.hpp"
@@ -438,6 +439,7 @@ protected:
 
     scene->renderer_cvar.cvar_debug_view.set(std::to_underlying(GPU::DebugView::None));
     camera.set<TonemappingComponent>({.tonemap_type = GPU::TonemapType::None});
+    scene->renderer_cvar.cvar_bloom_enable.set(0);
   }
 
   auto add_light(LightComponent light, glm::vec3 position, glm::vec3 direction = {0.0f, 0.0f, -1.0f}) -> flecs::entity {
@@ -463,6 +465,39 @@ protected:
 
   static auto facing(glm::vec3 direction) -> glm::quat {
     return glm::rotation(glm::vec3(0.0f, 0.0f, -1.0f), glm::normalize(direction));
+  }
+
+  // a LUT strip as an artist would save it, 16 slices of 16x16 with what `grade` makes of every color
+  template <typename Fn>
+  static auto create_lut(VkFormat format, Fn grade) -> AssetHandle<Texture> {
+    constexpr auto LUT_SIZE = 16_u32;
+    auto mip = TextureMipData{.width = LUT_SIZE * LUT_SIZE, .height = LUT_SIZE};
+    for (auto g = 0_u32; g < LUT_SIZE; g++) {
+      for (auto b = 0_u32; b < LUT_SIZE; b++) {
+        for (auto r = 0_u32; r < LUT_SIZE; r++) {
+          for (const auto value : {r, g, b}) {
+            mip.pixels.push_back(static_cast<u8>(grade(value * 255 / (LUT_SIZE - 1))));
+          }
+          mip.pixels.push_back(255);
+        }
+      }
+    }
+
+    auto& asset_man = App::mod<AssetManager>();
+    const auto uuid = asset_man.create_asset(AssetType::Texture);
+    auto data = TextureData{
+      .name = "lut",
+      .vk_format = static_cast<u32>(format),
+      .width = mip.width,
+      .height = mip.height,
+    };
+    data.mips.push_back(std::move(mip));
+    EXPECT_TRUE(asset_man.load_asset(uuid, std::move(data)));
+
+    auto handle = AssetHandle<Texture>();
+    handle.take_over(uuid);
+
+    return handle;
   }
 
   // a wall 10 units across the screen, and a small square in front of it that is only lit from the right
@@ -664,8 +699,119 @@ TEST_F(SceneLightingGPU, AnOrthographicCameraHasNoAmbientOcclusion) {
   }
 }
 
+// the lamp covers the pixels 29 to 34, in front of nothing
+TEST_F(SceneLightingGPU, WhatIsBrightGlows) {
+  auto& cvar = scene->renderer_cvar;
+  auto sky = add_sky({}, {});
+  auto lamp = add_square("lamp", {0.0f, 0.0f, -5.0f}, 0.5f, {1.0f, 1.0f, 1.0f});
+  auto sun = add_sun({0.0f, 0.0f, 1.0f}, 4.0f * glm::pi<f32>());
+  EXPECT_TRUE(is_near(draw_frame().at(38, 32), BLACK));
+
+  cvar.cvar_bloom_enable.set(1);
+  cvar.cvar_bloom_intensity.set(1.0f);
+  const auto glowing = draw_frame();
+  EXPECT_GT(glowing.at(38, 32)[0], 25);
+  EXPECT_GT(glowing.at(38, 32)[0], glowing.at(44, 32)[0]);
+  EXPECT_GT(glowing.at(44, 32)[0], glowing.at(60, 32)[0]);
+  EXPECT_TRUE(is_near(glowing.at(38, 32), glowing.at(25, 32), 8));
+  EXPECT_TRUE(is_near(glowing.at(32, 38), glowing.at(32, 25), 8));
+
+  cvar.cvar_bloom_intensity.set(0.25f);
+  EXPECT_LT(draw_frame().at(38, 32)[0], glowing.at(38, 32)[0] - 15);
+  cvar.cvar_bloom_intensity.set(1.0f);
+
+  cvar.cvar_bloom_threshold.set(100.0f);
+  EXPECT_TRUE(is_near(draw_frame().at(38, 32), BLACK));
+  cvar.cvar_bloom_threshold.set(1.0f);
+
+  // bright is what looks bright, so the exposure counts
+  cvar.cvar_exposure.set(0.1f);
+  EXPECT_TRUE(is_near(draw_frame().at(38, 32), BLACK));
+  cvar.cvar_exposure.set(8.0f);
+  sun.get_mut<LightComponent>().intensity = 0.5f * glm::pi<f32>();
+  sun.modified<LightComponent>();
+  EXPECT_TRUE(is_near(draw_frame().at(38, 32), glowing.at(38, 32)));
+
+  // exposed to 1 / 9.6 and not bright anymore, it looks the same as without any glow
+  lamp.destruct();
+  camera.set<AutoExposureComponent>({});
+  sky.set<SkyComponent>({.solid_color = glm::vec4(4.0f)});
+  EXPECT_TRUE(is_near(draw_frame().at(32, 32), {91, 91, 91, 255}));
+}
+
+TEST_F(SceneLightingGPU, ColorGradingChangesWhatIsDrawn) {
+  add_sky({0.5f, 0.25f, 0.1f}, {});
+  const auto ungraded = draw_frame().at(32, 32);
+  EXPECT_TRUE(is_near(ungraded, {188, 137, 89, 255}));
+
+  auto grade = scene->create_entity("grade");
+  grade.set<ColorGradingComponent>({});
+  EXPECT_TRUE(is_near(draw_frame().at(32, 32), ungraded));
+
+  grade.set<ColorGradingComponent>({.saturation = 0.0f});
+  const auto gray = draw_frame().at(32, 32);
+  EXPECT_NEAR(gray[0], gray[1], 3);
+  EXPECT_NEAR(gray[1], gray[2], 3);
+  EXPECT_GT(gray[0], ungraded[2]);
+  EXPECT_LT(gray[0], ungraded[0]);
+
+  // half and twice as much, which an upload module bakes as well and leaves behind for the next frame
+  grade.set<ColorGradingComponent>({.gain = {0.5f, 1.0f, 2.0f}});
+  constexpr auto GAINED = Pixel{137, 137, 124, 255};
+  EXPECT_TRUE(is_near(draw_upload().at(32, 32), GAINED));
+  EXPECT_TRUE(is_near(draw_frame().at(32, 32), GAINED));
+
+  grade.set<ColorGradingComponent>({.temperature = 3000.0f});
+  const auto balanced = draw_frame().at(32, 32);
+  EXPECT_LT(balanced[0], ungraded[0] - 10);
+  EXPECT_GT(balanced[2], ungraded[2] + 10);
+
+  // the tonemap curve is part of what is baked, so it alone has to change the image too
+  grade.set<ColorGradingComponent>({});
+  EXPECT_TRUE(is_near(draw_frame().at(32, 32), ungraded));
+  camera.set<TonemappingComponent>({.tonemap_type = GPU::TonemapType::AgX});
+  const auto graded_agx = draw_frame().at(32, 32);
+  grade.disable();
+  EXPECT_TRUE(is_near(graded_agx, draw_frame().at(32, 32)));
+  EXPECT_FALSE(is_near(graded_agx, ungraded));
+  camera.set<TonemappingComponent>({.tonemap_type = GPU::TonemapType::None});
+  EXPECT_TRUE(is_near(draw_frame().at(32, 32), ungraded));
+}
+
+// how the image is stored says nothing about the grade in it, the same file may load either way
+TEST_F(SceneLightingGPU, ColorGradingTakesALutOfAnyFormat) {
+  add_sky({0.5f, 0.25f, 0.1f}, {});
+  const auto ungraded = draw_frame().at(32, 32);
+  const auto same = [](u32 value) -> u32 {
+    return value;
+  };
+  const auto inverted = [](u32 value) -> u32 {
+    return 255 - value;
+  };
+  const auto negative = Pixel{
+    static_cast<u8>(255 - ungraded[0]),
+    static_cast<u8>(255 - ungraded[1]),
+    static_cast<u8>(255 - ungraded[2]),
+    255,
+  };
+
+  auto grade = scene->create_entity("grade");
+  for (const auto format : {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB}) {
+    SCOPED_TRACE(static_cast<i32>(format));
+    grade.set<ColorGradingComponent>({.lut = create_lut(format, inverted)});
+    EXPECT_TRUE(is_near(draw_frame().at(32, 32), negative, 5));
+
+    grade.set<ColorGradingComponent>({.lut = create_lut(format, same)});
+    EXPECT_TRUE(is_near(draw_frame().at(32, 32), ungraded, 5));
+  }
+
+  grade.set<ColorGradingComponent>({.lut = create_lut(VK_FORMAT_R8G8B8A8_UNORM, inverted), .lut_contribution = 0.0f});
+  EXPECT_TRUE(is_near(draw_frame().at(32, 32), ungraded));
+}
+
 // smaller than what a group of any pass covers, and with fewer mips than some of them want
 TEST_F(SceneLightingGPU, DrawsIntoTargetsOfAnySize) {
+  scene->renderer_cvar.cvar_bloom_enable.set(1);
   add_sky({}, glm::vec3(1.0f));
   add_square("wall", {0.0f, 0.0f, -5.0f}, 5.0f, {0.5f, 0.5f, 0.5f});
   auto& context = App::get_rendercontext();

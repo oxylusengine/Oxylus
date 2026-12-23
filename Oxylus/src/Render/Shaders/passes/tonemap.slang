@@ -58,12 +58,7 @@ f32x4 fs_main(VertexOutput input) {
         color = FfxLensSampleWithChromaticAberration(input_image, sampler, i32x2(input.position.xy), C.screen_size / 2, rgmag.x, rgmag.y);
     }
 
-    if ((scene_flags & SceneFlags::HasEyeAdaptation) != 0) {
-        let exposure = histogram_luminance.exposure;
-        color *= exposure;
-    } else {
-        color *= C.post_process_settings.exposure;
-    }
+    color *= histogram_luminance.exposure;
 
     if ((scene_flags & SceneFlags::HasBloom) != 0) {
         let bloom = bloom_image.SampleLevel(sampler, input.tex_coord, 0.0).rgb;

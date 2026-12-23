@@ -637,7 +637,6 @@ struct SSSRSettings {
 };
 
 struct PostProcessSettings {
-  f32 exposure = 1.0f;
   f32 chromatic_aberration_amount = 0.5f;
   f32 vignette_amount = 0.5f;
   f32 film_grain_scale = 1.0f;
@@ -664,6 +663,8 @@ struct ColorGradingSettings {
   f32x3 gain = {1.0f, 1.0f, 1.0f};
   f32 lut_contribution = 1.0f;
   u32 user_lut_view_index = ~0u;
+  // whether sampling the user's LUT already decodes it
+  u32 is_user_lut_srgb = 0;
   FilmicSettings filmic = {};
 };
 

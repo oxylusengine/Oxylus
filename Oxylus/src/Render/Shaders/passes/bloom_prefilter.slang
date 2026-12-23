@@ -4,8 +4,6 @@ import scene;
 
 #include <passes/histogram.slang>
 
-[[vk::constant_id(0)]] const u32 scene_flags = 0;
-
 [[vk::binding(0, 0)]] StorageImage2D<f32x4, ImageFormat::R11F_G11F_B10F> result_image;
 [[vk::binding(1, 0)]] Image2D<f32x4> source_image;
 [[vk::binding(2, 0)]] SamplerState sampler;
@@ -62,10 +60,7 @@ func cs_main(u32x3 thread_id : SV_DispatchThreadID, uniform PushConstants pc) {
   let l = sample_color(source_image, sampler, uv, texel_size * f32x2(-1.0, -1.0));
   let m = sample_color(source_image, sampler, uv, texel_size * f32x2( 1.0, -1.0));
 
-  var exposure = 1.0;
-  if ((scene_flags & SceneFlags::HasEyeAdaptation) != 0)
-    exposure = histogram_luminance.exposure;
-
+  let exposure = histogram_luminance.exposure;
   let groups = Array<f32x3, 5>(
     (a + b + d + e) * 0.25 * exposure,
     (b + c + e + f) * 0.25 * exposure,
