@@ -280,7 +280,8 @@ auto draw_lighting(
   const GPU::Camera& camera,
   gir::ValueId camera_buffer,
   gir::ValueId depth,
-  const GBuffer& gbuffer
+  const GBuffer& gbuffer,
+  gir::ValueId ambient_occlusion
 ) -> gir::ValueId {
   ZoneScoped;
 
@@ -296,6 +297,9 @@ auto draw_lighting(
   }
   if (lighting.is_background_transparent) {
     flags |= GPU::SceneFlags::TransparentBackground;
+  }
+  if (ambient_occlusion != gir::ValueId::Invalid) {
+    flags |= GPU::SceneFlags::HasGTAO;
   }
 
   // the shaders normalize the direction even when there is no sun
@@ -331,7 +335,7 @@ auto draw_lighting(
                                                   "sky"
                                                 );
 
-  // nothing is occluded yet and there may be no shadows, so these stand in for both
+  // there may be no shadows and nothing occluded, so these stand in for both
   const auto no_pages = module.transient_image({
     .extent = {1, 1, 1},
     .format = gir::Format::R32Uint,
@@ -347,6 +351,9 @@ auto draw_lighting(
   });
   module.clear(no_pages, gir::ClearValue::color_u32({0, 0, 0, 0}))
     .clear(white, gir::ClearValue::color(1.0f, 1.0f, 1.0f, 1.0f));
+  if (ambient_occlusion == gir::ValueId::Invalid) {
+    ambient_occlusion = white;
+  }
 
   const auto color = module.transient_image({
     .extent = module.image_info(depth).extent,
@@ -362,6 +369,7 @@ auto draw_lighting(
     {gbuffer.normal, gir::Access::FragmentSampled},
     {gbuffer.emissive, gir::Access::FragmentSampled},
     {gbuffer.metallic_roughness, gir::Access::FragmentSampled},
+    {ambient_occlusion, gir::Access::FragmentSampled},
     {no_pages, gir::Access::FragmentSampled},
     {white, gir::Access::FragmentSampled},
     {camera_buffer, gir::Access::FragmentUniformRead},
@@ -412,7 +420,7 @@ auto draw_lighting(
     .bind_image(0, 5, gbuffer.normal)
     .bind_image(0, 6, gbuffer.emissive)
     .bind_image(0, 7, gbuffer.metallic_roughness)
-    .bind_image(0, 8, white)
+    .bind_image(0, 8, ambient_occlusion)
     .bind_buffer(0, 9, camera_buffer)
     .bind_image(0, 10, shadows ? shadows->sun_pages : no_pages)
     .bind_image(0, 11, shadows ? shadows->pointspot_pages : no_pages)

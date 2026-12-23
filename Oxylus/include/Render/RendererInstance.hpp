@@ -112,6 +112,9 @@ private:
   bool has_shadows = false;
   bool has_warned_shadow_memory = false;
 
+  // empty while nothing is occluded
+  option<GPU::VBGTAOSettings> ambient_occlusion = nullopt;
+
   PostProcess post_process = {};
   // empty while the exposure is fixed
   option<GPU::EyeAdaptationSettings> eye_adaptation = nullopt;
@@ -120,6 +123,7 @@ private:
 
   auto update_camera(this RendererInstance& self, const RendererCVar& cvar) -> void;
   auto update_lighting(this RendererInstance& self, const RendererCVar& cvar) -> void;
+  auto update_ambient_occlusion(this RendererInstance& self, const RendererCVar& cvar) -> void;
   auto update_post_process(this RendererInstance& self, const RendererCVar& cvar) -> void;
   auto upload_scene(this RendererInstance& self, const RendererInstanceUpdateInfo& info) -> bool;
   auto update_occlusion_culling(this RendererInstance& self, const RendererCVar& cvar) -> void;

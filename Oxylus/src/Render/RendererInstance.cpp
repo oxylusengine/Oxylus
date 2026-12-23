@@ -1,6 +1,7 @@
 #include "Render/RendererInstance.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <gir/gir.hpp>
 #include <utility>
@@ -8,6 +9,7 @@
 #include "Core/App.hpp"
 #include "Core/Enum.hpp"
 #include "Memory/Stack.hpp"
+#include "Render/Passes/AmbientOcclusion.hpp"
 #include "Render/Passes/CullGeometry.hpp"
 #include "Render/RenderContext.hpp"
 #include "Render/Renderer.hpp"
@@ -24,8 +26,20 @@ constexpr static auto OVERDRAW_HEATMAP_SCALE = 5.0f;
 // further than this in one frame, the camera shows another place instead of having moved there
 constexpr static auto CAMERA_CUT_DISTANCE = 5.0f;
 
+struct AmbientOcclusionQuality {
+  u32 slice_count = 0;
+  u32 samples_per_slice_side = 0;
+};
+// low, medium, high and ultra
+constexpr static auto AMBIENT_OCCLUSION_QUALITIES = std::array{
+  AmbientOcclusionQuality{.slice_count = 1, .samples_per_slice_side = 2},
+  AmbientOcclusionQuality{.slice_count = 2, .samples_per_slice_side = 2},
+  AmbientOcclusionQuality{.slice_count = 3, .samples_per_slice_side = 3},
+  AmbientOcclusionQuality{.slice_count = 9, .samples_per_slice_side = 3},
+};
+
 // the views what is drawn so far can fill in. Everything else shows the lit scene
-static auto to_shown_view(GPU::DebugView view) -> GPU::DebugView {
+static auto to_shown_view(GPU::DebugView view, bool has_ambient_occlusion) -> GPU::DebugView {
   switch (view) {
     case GPU::DebugView::Triangles      :
     case GPU::DebugView::Meshlets       :
@@ -42,6 +56,7 @@ static auto to_shown_view(GPU::DebugView view) -> GPU::DebugView {
     case GPU::DebugView::GeometricNormal:
     case GPU::DebugView::RMVSM          :
     case GPU::DebugView::RMVSMPointSpot : return view;
+    case GPU::DebugView::GTAO           : return has_ambient_occlusion ? view : GPU::DebugView::None;
     default                             : return GPU::DebugView::None;
   }
 }
@@ -238,10 +253,16 @@ static auto draw_debug_view(
   gir::ValueId meshlet_instances,
   const VisBuffer& visbuffer,
   const GBuffer& gbuffer,
+  gir::ValueId ambient_occlusion,
   gir::ValueId target,
   GPU::DebugView view
 ) -> void {
   ZoneScoped;
+
+  // only its own view reads it, which isn't shown without it
+  if (ambient_occlusion == gir::ValueId::Invalid) {
+    ambient_occlusion = gbuffer.albedo;
+  }
 
   module //
     .begin_rendering(
@@ -253,6 +274,7 @@ static auto draw_debug_view(
        {gbuffer.normal, gir::Access::FragmentSampled},
        {gbuffer.emissive, gir::Access::FragmentSampled},
        {gbuffer.metallic_roughness, gir::Access::FragmentSampled},
+       {ambient_occlusion, gir::Access::FragmentSampled},
        {meshlet_instances, gir::Access::FragmentRead},
        {scene.mesh_instances, gir::Access::FragmentRead},
        {scene.meshes, gir::Access::FragmentRead}}
@@ -269,8 +291,7 @@ static auto draw_debug_view(
     .bind_image(0, 5, gbuffer.normal)
     .bind_image(0, 6, gbuffer.emissive)
     .bind_image(0, 7, gbuffer.metallic_roughness)
-    // ambient occlusion, which nothing computes yet and `to_shown_view` keeps from being read
-    .bind_image(0, 8, gbuffer.albedo)
+    .bind_image(0, 8, ambient_occlusion)
     .bind_buffer(0, 9, meshlet_instances)
     .bind_buffer(0, 10, scene.mesh_instances)
     .bind_buffer(0, 11, scene.meshes)
@@ -425,6 +446,28 @@ auto RendererInstance::update_lighting(this RendererInstance& self, const Render
   });
 
   lighting.is_background_transparent = cvar.cvar_transparent_background.as_bool();
+}
+
+auto RendererInstance::update_ambient_occlusion(this RendererInstance& self, const RendererCVar& cvar) -> void {
+  ZoneScoped;
+
+  self.ambient_occlusion = nullopt;
+  // how the shaders turn a depth into a position doesn't hold for an orthographic camera
+  const auto is_perspective = self.camera && self.camera->projection[2][3] != 0.0f;
+  if (!cvar.cvar_vbgtao_enable.as_bool() || !is_perspective) {
+    return;
+  }
+
+  constexpr auto BEST_QUALITY = static_cast<i32>(AMBIENT_OCCLUSION_QUALITIES.size()) - 1;
+  const auto& quality = AMBIENT_OCCLUSION_QUALITIES[std::clamp(cvar.cvar_vbgtao_quality_level.get(), 0, BEST_QUALITY)];
+  self.ambient_occlusion = GPU::VBGTAOSettings{
+    .thickness = cvar.cvar_vbgtao_thickness.get(),
+    .slice_count = quality.slice_count,
+    .samples_per_slice_side = quality.samples_per_slice_side,
+    // the shader divides by it, so zero would turn the frame into NaN
+    .effect_radius = std::max(cvar.cvar_vbgtao_radius.get(), 1e-3f),
+    .final_power = cvar.cvar_vbgtao_final_power.get(),
+  };
 }
 
 auto RendererInstance::update_post_process(this RendererInstance& self, const RendererCVar& cvar) -> void {
@@ -596,10 +639,14 @@ auto RendererInstance::update(
   // nothing draws them yet, and the scene adds more every frame
   self.scene.debug_renderer.discard();
 
-  self.debug_view = to_shown_view(static_cast<GPU::DebugView>(cvar.cvar_debug_view.get()));
   self.update_camera(cvar);
   self.update_lighting(cvar);
+  self.update_ambient_occlusion(cvar);
   self.update_post_process(cvar);
+  self.debug_view = to_shown_view(
+    static_cast<GPU::DebugView>(cvar.cvar_debug_view.get()),
+    self.ambient_occlusion.has_value()
+  );
   self.mesh_instance_count = info.mesh_instance_count;
   self.max_meshlet_instance_count = info.max_meshlet_instance_count;
   // what loaded after the renderer's own update, like the model of a thumbnail, isn't in the buffer yet
@@ -641,6 +688,7 @@ auto RendererInstance::render(
   const auto lights = upload_lights(module, render_context, self.lighting.lights, glm::vec3(camera.position));
 
   auto shadows = option<ShadowValues>();
+  auto ambient_occlusion = gir::ValueId::Invalid;
   if (self.has_geometry) {
     const auto mesh_instances = module.import_buffer(self.mesh_instances_buffer, gir::Access::MemoryRead);
     const auto scene = SceneValues{
@@ -680,8 +728,31 @@ auto RendererInstance::render(
     }
 
     decode_visbuffer(module, render_context, scene, meshlet_instances, visbuffer, gbuffer);
-    if (!is_lit && !is_shadow_view) {
-      draw_debug_view(module, render_context, scene, meshlet_instances, visbuffer, gbuffer, target, self.debug_view);
+    const auto is_gbuffer_view = !is_lit && !is_shadow_view;
+    if (self.ambient_occlusion && (!is_gbuffer_view || self.debug_view == GPU::DebugView::GTAO)) {
+      ambient_occlusion = generate_ambient_occlusion(
+        module,
+        render_context,
+        camera,
+        camera_buffer,
+        visbuffer.depth,
+        gbuffer.normal,
+        *self.ambient_occlusion
+      );
+    }
+
+    if (is_gbuffer_view) {
+      draw_debug_view(
+        module,
+        render_context,
+        scene,
+        meshlet_instances,
+        visbuffer,
+        gbuffer,
+        ambient_occlusion,
+        target,
+        self.debug_view
+      );
       return;
     }
 
@@ -737,7 +808,8 @@ auto RendererInstance::render(
     camera,
     camera_buffer,
     visbuffer.depth,
-    gbuffer
+    gbuffer,
+    ambient_occlusion
   );
 
   auto exposure = gir::ValueId::Invalid;

@@ -601,6 +601,100 @@ TEST_F(SceneLightingGPU, AnAtmosphereLightsTheScene) {
   EXPECT_LT(facing_away[0], facing_sun[0] - 30);
 }
 
+// a unit of the wall is 6.4 pixels, and what is within about 0.7 units of each other occludes
+TEST_F(SceneLightingGPU, WhatIsCloseTogetherGetsLessAmbientLight) {
+  constexpr auto WHITE = Pixel{255, 255, 255, 255};
+
+  auto& cvar = scene->renderer_cvar;
+  add_sky({}, glm::vec3(1.0f));
+  add_square("wall", {0.0f, 0.0f, -5.0f}, 5.0f, {0.5f, 0.5f, 0.5f});
+  auto square = add_square("square", {0.0f, 0.0f, -4.8f}, 1.0f, {0.5f, 0.5f, 0.5f});
+
+  // the square ends between 25 and 26
+  cvar.cvar_debug_view.set(std::to_underlying(GPU::DebugView::GTAO));
+  auto frame = draw_frame();
+  EXPECT_LT(frame.at(24, 32)[0], 245);
+  EXPECT_LT(frame.at(24, 32)[0], frame.at(22, 32)[0]);
+  EXPECT_EQ(frame.at(32, 32), WHITE);
+  EXPECT_EQ(frame.at(12, 32), WHITE);
+
+  cvar.cvar_debug_view.set(std::to_underlying(GPU::DebugView::None));
+  const auto occluded = draw_frame();
+  EXPECT_LT(occluded.at(24, 32)[0], occluded.at(12, 32)[0] - 10);
+  EXPECT_TRUE(is_near(occluded.at(32, 32), occluded.at(12, 32)));
+
+  cvar.cvar_vbgtao_enable.set(0);
+  const auto open = draw_frame();
+  EXPECT_TRUE(is_near(open.at(24, 32), open.at(12, 32)));
+  EXPECT_TRUE(is_near(open.at(12, 32), occluded.at(12, 32)));
+
+  // as large on screen, but too far from the wall
+  cvar.cvar_vbgtao_enable.set(1);
+  square.set<TransformComponent>({.position = {0.0f, 0.0f, -2.4f}, .scale = glm::vec3(0.5f)});
+  frame = draw_frame();
+  EXPECT_TRUE(is_near(frame.at(24, 32), frame.at(12, 32)));
+}
+
+TEST_F(SceneLightingGPU, AmbientOcclusionLeavesDirectLightAlone) {
+  add_wall_and_caster({0.0f, 0.0f, -4.8f}, 1.0f);
+  auto sun = add_sun({0.0f, 0.0f, 1.0f}, glm::pi<f32>());
+  sun.get_mut<LightComponent>().cast_shadows = false;
+  sun.modified<LightComponent>();
+
+  const auto frame = draw_frame();
+  EXPECT_GT(frame.at(12, 32)[0], 100);
+  EXPECT_TRUE(is_near(frame.at(24, 32), frame.at(12, 32)));
+}
+
+TEST_F(SceneLightingGPU, AnOrthographicCameraHasNoAmbientOcclusion) {
+  auto& cvar = scene->renderer_cvar;
+  camera.set<CameraComponent>({.projection = CameraComponent::Orthographic, .zoom = 5.0f});
+  add_sky({}, glm::vec3(1.0f));
+  add_square("wall", {0.0f, 0.0f, -5.0f}, 5.0f, {0.5f, 0.5f, 0.5f});
+  add_square("square", {0.0f, 0.0f, -4.8f}, 1.0f, {0.5f, 0.5f, 0.5f});
+
+  // its view shows the lit scene then
+  for (const auto view : {GPU::DebugView::None, GPU::DebugView::GTAO}) {
+    cvar.cvar_debug_view.set(std::to_underlying(view));
+    const auto frame = draw_frame();
+    EXPECT_GT(frame.at(12, 32)[0], 100);
+    EXPECT_LT(frame.at(12, 32)[0], 230);
+    EXPECT_TRUE(is_near(frame.at(24, 32), frame.at(12, 32)));
+    EXPECT_TRUE(is_near(frame.at(32, 32), frame.at(12, 32)));
+  }
+}
+
+// smaller than what a group of any pass covers, and with fewer mips than some of them want
+TEST_F(SceneLightingGPU, DrawsIntoTargetsOfAnySize) {
+  add_sky({}, glm::vec3(1.0f));
+  add_square("wall", {0.0f, 0.0f, -5.0f}, 5.0f, {0.5f, 0.5f, 0.5f});
+  auto& context = App::get_rendercontext();
+  App::mod<AssetManager>().commit();
+  for (const auto size : {glm::ivec2(1, 1), glm::ivec2(3, 2), glm::ivec2(17, 15), glm::ivec2(333, 7)}) {
+    SCOPED_TRACE(fmt::format("{}x{}", size.x, size.y));
+    scene->runtime_update(App::get_timestep());
+    scene->prepare_render();
+    auto module = context.begin_upload();
+    ASSERT_TRUE(module);
+    const auto target = module->transient_image({
+      .extent = {static_cast<u32>(size.x), static_cast<u32>(size.y), 1},
+      .format = gir::Format::RGBA8Srgb,
+      .usage = gir::ImageUsage::ColorAttachment | gir::ImageUsage::TransferSrc | gir::ImageUsage::TransferDst,
+      .name = "scene target",
+    });
+    scene->get_renderer_instance()->render(*module, target, {}, size);
+    const auto copy = module->import_buffer(readback, gir::Access::None);
+    module->copy_image_to_buffer(target, copy).export_to(copy, gir::Access::HostRead);
+    ASSERT_TRUE(context.end_upload(std::move(*module)));
+
+    // the wall in the middle, all of it open
+    const auto middle = static_cast<usize>(size.y / 2 * size.x + size.x / 2);
+    auto pixel = Pixel{};
+    EXPECT_TRUE(readback.read(middle * sizeof(Pixel), pixel));
+    EXPECT_GT(pixel[0], 100);
+  }
+}
+
 // a frame takes no time in a test, so the exposure only moves when the camera cuts
 TEST_F(SceneLightingGPU, TheExposureAdaptsToWhatTheCameraSees) {
   auto sky = add_sky(glm::vec3(4.0f), {});

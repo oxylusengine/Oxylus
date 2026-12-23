@@ -72,7 +72,8 @@ auto upload_lights(
 ) -> LightValues;
 
 // lights the G-buffer and draws the background behind it, in linear HDR. `atmosphere_images` have to exist when the
-// scene has an atmosphere, and no light may have a slot in the shadow maps without `shadows`
+// scene has an atmosphere, and no light may have a slot in the shadow maps without `shadows`. `ambient_occlusion` is
+// what `generate_ambient_occlusion` returned, or Invalid when nothing is occluded
 auto draw_lighting(
   gir::Module& module,
   RenderContext& render_context,
@@ -83,6 +84,7 @@ auto draw_lighting(
   const GPU::Camera& camera,
   gir::ValueId camera_buffer,
   gir::ValueId depth,
-  const GBuffer& gbuffer
+  const GBuffer& gbuffer,
+  gir::ValueId ambient_occlusion
 ) -> gir::ValueId;
 } // namespace ox
