@@ -41,6 +41,8 @@ struct SceneLighting {
   option<GPU::Atmosphere> atmosphere = nullopt;
   option<GPU::Sky> sky = nullopt;
   bool is_background_transparent = false;
+  // seconds, what water moves by
+  f64 time = 0.0;
 };
 
 // the lights of this frame

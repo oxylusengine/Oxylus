@@ -47,16 +47,22 @@ auto cull_meshes(
   };
 
   // what isn't routed lands with the opaque ones, whose list and command stand in then
-  auto blend_list = visible.meshlet_instances;
+  auto transparent_list = visible.meshlet_instances;
   auto blend_command = visible.cull_meshlets_command;
+  auto refractor_command = visible.cull_meshlets_command;
+  if (flags & (GPU::CullFlag::RouteBlend | GPU::CullFlag::RouteRefractors)) {
+    transparent_list = create_meshlet_list(module, scene, "transparent meshlet instances");
+    visible.transparent_meshlet_instances = transparent_list;
+  }
   if (flags & GPU::CullFlag::RouteBlend) {
-    blend_list = create_meshlet_list(module, scene, "blend meshlet instances");
     blend_command = create_dispatch_command(module, "cull blend meshlets command");
-    visible.blend_meshlet_instances = blend_list;
     visible.cull_blend_meshlets_command = blend_command;
   }
+  if (flags & GPU::CullFlag::RouteRefractors) {
+    refractor_command = create_dispatch_command(module, "cull refractor meshlets command");
+    visible.cull_refractor_meshlets_command = refractor_command;
+  }
 
-  // binding 9 is the command for refractors, which are never routed yet
   module //
     .begin_compute(
       {{scene.meshes, gir::Access::ComputeRead},
@@ -66,8 +72,9 @@ auto cull_meshes(
        {visible.counts, gir::Access::ComputeRW},
        {visible.cull_meshlets_command, gir::Access::ComputeRW},
        {scene.materials, gir::Access::ComputeRead},
-       {blend_list, gir::Access::ComputeWrite},
-       {blend_command, gir::Access::ComputeRW}}
+       {transparent_list, gir::Access::ComputeWrite},
+       {blend_command, gir::Access::ComputeRW},
+       {refractor_command, gir::Access::ComputeRW}}
     )
     .with_name("cull meshes")
     .bind_compute_pipeline(render_context.pipeline("cull_meshes"))
@@ -78,9 +85,9 @@ auto cull_meshes(
     .bind_buffer(0, 4, visible.counts)
     .bind_buffer(0, 5, visible.cull_meshlets_command)
     .bind_buffer(0, 6, scene.materials)
-    .bind_buffer(0, 7, blend_list)
+    .bind_buffer(0, 7, transparent_list)
     .bind_buffer(0, 8, blend_command)
-    .bind_buffer(0, 9, blend_command)
+    .bind_buffer(0, 9, refractor_command)
     .specialize_constant(0, std::to_underlying(flags))
     .push_constants(cull_camera)
     .dispatch_invocations(scene.mesh_instance_count)
@@ -91,7 +98,10 @@ auto cull_meshes(
 
 // a camera's flags for `cull_meshes`
 static auto with_routes(GPU::CullFlag flags, const SceneValues& scene) -> GPU::CullFlag {
-  return scene.has_blend_materials ? flags | GPU::CullFlag::RouteBlend : flags;
+  flags |= scene.has_blend_materials ? GPU::CullFlag::RouteBlend : GPU::CullFlag::None;
+  flags |= scene.has_refractor_materials ? GPU::CullFlag::RouteRefractors : GPU::CullFlag::None;
+
+  return flags;
 }
 
 auto create_visible_meshlets(gir::Module& module, const SceneValues& scene) -> VisibleMeshlets {
@@ -388,17 +398,20 @@ auto cull_late_geometry(
   );
 }
 
-auto cull_blend_geometry(
+auto cull_transparent_geometry(
   gir::Module& module,
   RenderContext& render_context,
   const SceneValues& scene,
   const GPU::CullCamera& cull_camera,
   gir::ValueId hiz,
-  const CameraGeometry& opaque
+  const CameraGeometry& opaque,
+  GPU::MaterialClass material_class
 ) -> VisibleGeometry {
   ZoneScoped;
 
-  constexpr auto CULL_FLAGS = GPU::CullFlag::TestFrustum | GPU::CullFlag::Transparent;
+  const auto is_refractor = material_class == GPU::MaterialClass::Refractor;
+  const auto cull_flags = GPU::CullFlag::TestFrustum | GPU::CullFlag::Transparent |
+                          (is_refractor ? GPU::CullFlag::RefractorList : GPU::CullFlag::None);
 
   // the shader always tests against one, and nothing is behind the furthest depth
   if (hiz == gir::ValueId::Invalid) {
@@ -412,13 +425,14 @@ auto cull_blend_geometry(
   }
 
   const auto meshes = VisibleMeshes{
-    .meshlet_instances = opaque.meshes.blend_meshlet_instances,
+    .meshlet_instances = opaque.meshes.transparent_meshlet_instances,
     .counts = opaque.meshes.counts,
-    .cull_meshlets_command = opaque.meshes.cull_blend_meshlets_command,
+    .cull_meshlets_command = is_refractor ? opaque.meshes.cull_refractor_meshlets_command
+                                          : opaque.meshes.cull_blend_meshlets_command,
   };
   const auto meshlets = VisibleMeshlets{
     .indices = opaque.meshlets.indices,
-    .cull_triangles_command = create_dispatch_command(module, "cull blend triangles command"),
+    .cull_triangles_command = create_dispatch_command(module, "cull transparent triangles command"),
   };
   // it has no visibility from the last frame, so the counts are only there to be bound
   cull_meshlets_by_occlusion(
@@ -430,8 +444,8 @@ auto cull_blend_geometry(
     cull_camera,
     meshes.counts,
     hiz,
-    CULL_FLAGS,
-    "cull blend meshlets"
+    cull_flags,
+    is_refractor ? "cull refractor meshlets" : "cull blend meshlets"
   );
 
   return cull_triangles(
@@ -442,7 +456,7 @@ auto cull_blend_geometry(
     meshlets,
     opaque.visible.indices,
     cull_camera,
-    CULL_FLAGS
+    cull_flags
   );
 }
 } // namespace ox

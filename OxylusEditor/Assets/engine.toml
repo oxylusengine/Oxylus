@@ -141,6 +141,12 @@ entry_points = ["vs_main", "fs_main"]
 requires = ["bindless"]
 
 [[shader_sessions.programs]]
+name = "transparent_forward_split"
+path = "passes/transparent_forward.slang"
+entry_points = ["vs_main", "fs_split"]
+requires = ["bindless"]
+
+[[shader_sessions.programs]]
 name = "transparent_forward_ms"
 path = "passes/transparent_forward_ms.slang"
 entry_points = ["ts_main", "ms_main", "fs_main"]

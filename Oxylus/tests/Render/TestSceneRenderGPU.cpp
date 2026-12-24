@@ -118,11 +118,18 @@ protected:
       glm::vec3(0.0f, 0.0f, 1.0f),
       glm::vec3(0.0f, 0.0f, 1.0f),
     };
+    const auto texcoords = std::array{
+      glm::vec2(0.0f, 1.0f),
+      glm::vec2(1.0f, 1.0f),
+      glm::vec2(1.0f, 0.0f),
+      glm::vec2(0.0f, 0.0f),
+    };
     const auto indices = std::array{0_u32, 1_u32, 2_u32, 0_u32, 2_u32, 3_u32};
     auto data = build_runtime_model(
       std::array{RuntimeMeshSource{
         .positions = positions,
         .normals = normals,
+        .texcoords = texcoords,
         .indices = indices,
         .material = material,
       }}
@@ -166,10 +173,11 @@ protected:
     return frame;
   }
 
-  auto draw_frame() -> Frame {
+  // the clock of the app stands still in a test
+  auto draw_frame(const Timestep& step = App::get_timestep()) -> Frame {
     auto& context = App::get_rendercontext();
     App::mod<AssetManager>().commit();
-    scene->runtime_update(App::get_timestep());
+    scene->runtime_update(step);
 
     auto module = context.begin_frame();
     EXPECT_TRUE(module);
@@ -471,26 +479,21 @@ protected:
     return glm::rotation(glm::vec3(0.0f, 0.0f, -1.0f), glm::normalize(direction));
   }
 
-  // a LUT strip as an artist would save it, 16 slices of 16x16 with what `grade` makes of every color
+  // `paint` gives the pixel at every x and y
   template <typename Fn>
-  static auto create_lut(VkFormat format, Fn grade) -> AssetHandle<Texture> {
-    constexpr auto LUT_SIZE = 16_u32;
-    auto mip = TextureMipData{.width = LUT_SIZE * LUT_SIZE, .height = LUT_SIZE};
-    for (auto g = 0_u32; g < LUT_SIZE; g++) {
-      for (auto b = 0_u32; b < LUT_SIZE; b++) {
-        for (auto r = 0_u32; r < LUT_SIZE; r++) {
-          for (const auto value : {r, g, b}) {
-            mip.pixels.push_back(static_cast<u8>(grade(value * 255 / (LUT_SIZE - 1))));
-          }
-          mip.pixels.push_back(255);
-        }
+  static auto create_texture(VkFormat format, u32 width, u32 height, Fn paint) -> AssetHandle<Texture> {
+    auto mip = TextureMipData{.width = width, .height = height};
+    for (auto y = 0_u32; y < height; y++) {
+      for (auto x = 0_u32; x < width; x++) {
+        const Pixel pixel = paint(x, y);
+        mip.pixels.insert(mip.pixels.end(), pixel.begin(), pixel.end());
       }
     }
 
     auto& asset_man = App::mod<AssetManager>();
     const auto uuid = asset_man.create_asset(AssetType::Texture);
     auto data = TextureData{
-      .name = "lut",
+      .name = "painted",
       .vk_format = static_cast<u32>(format),
       .width = mip.width,
       .height = mip.height,
@@ -504,6 +507,18 @@ protected:
     return handle;
   }
 
+  // a LUT strip as an artist would save it, 16 slices of 16x16 with what `grade` makes of every color
+  template <typename Fn>
+  static auto create_lut(VkFormat format, Fn grade) -> AssetHandle<Texture> {
+    constexpr auto LUT_SIZE = 16_u32;
+    return create_texture(format, LUT_SIZE * LUT_SIZE, LUT_SIZE, [&grade](u32 x, u32 y) -> Pixel {
+      const auto to_color = [&grade](u32 value) -> u8 {
+        return static_cast<u8>(grade(value * 255 / (LUT_SIZE - 1)));
+      };
+      return {to_color(x % LUT_SIZE), to_color(y), to_color(x / LUT_SIZE), 255};
+    });
+  }
+
   // the same color in any light
   static auto glowing(glm::vec3 color, f32 alpha) -> Material {
     return {
@@ -511,6 +526,11 @@ protected:
       .emissive_color = color,
       .alpha_mode = alpha < 1.0f ? AlphaMode::Blend : AlphaMode::Opaque,
     };
+  }
+
+  // lets everything through but the 4% it reflects, tinted by `color`
+  static auto clear_glass(glm::vec3 color) -> Material {
+    return {.albedo_color = glm::vec4(color, 1.0f), .roughness_factor = 0.0f, .transmission_factor = 1.0f};
   }
 
   // a wall 10 units across the screen, and a small square in front of it that is only lit from the right
@@ -963,6 +983,9 @@ TEST_F(SceneLightingGPU, DrawsIntoTargetsOfAnySize) {
   add_sky({}, glm::vec3(1.0f));
   add_square("wall", {0.0f, 0.0f, -5.0f}, 5.0f, {0.5f, 0.5f, 0.5f});
   add_square("pane", {0.0f, 0.0f, -4.0f}, 4.0f, glowing({1.0f, 1.0f, 1.0f}, 0.5f));
+  auto rough_glass = clear_glass({1.0f, 1.0f, 1.0f});
+  rough_glass.roughness_factor = 1.0f;
+  add_square("glass", {0.0f, 0.0f, -3.0f}, 3.0f, rough_glass);
   auto& context = App::get_rendercontext();
   App::mod<AssetManager>().commit();
   for (const auto size : {glm::ivec2(1, 1), glm::ivec2(3, 2), glm::ivec2(17, 15), glm::ivec2(333, 7)}) {
@@ -1047,9 +1070,9 @@ TEST_F(SceneLightingGPU, BlendingNeedsNoOrder) {
   EXPECT_TRUE(is_near(frames[1].at(32, 32), pixel));
 }
 
-// the two are lit by shaders of their own. The shadow of the caster has its left edge on the wall at -1 or -2, and
-// close up it is only as sharp as the pages that were drawn for whichever wall is there
-TEST_F(SceneLightingGPU, WhatBlendsIsLitLikeWhatIsOpaque) {
+// what blends and what refracts each have a shader of their own. The shadow of the caster has its left edge on the wall
+// at -1 or -2, and close up it is only as sharp as the pages that were drawn for whichever wall is there
+TEST_F(SceneLightingGPU, WhatIsNotOpaqueIsLitLikeWhatIs) {
   scene->renderer_cvar.cvar_vbgtao_enable.set(0);
   add_square("caster", {2.0f, 0.0f, -3.0f}, 1.0f, {0.5f, 0.5f, 0.5f});
 
@@ -1060,19 +1083,25 @@ TEST_F(SceneLightingGPU, WhatBlendsIsLitLikeWhatIsOpaque) {
     const auto opaque = draw_frame();
     wall.destruct();
 
-    material.alpha_mode = AlphaMode::Blend;
-    wall = add_square("blend wall", {0.0f, 0.0f, -5.0f}, 5.0f, material);
-    const auto blended = draw_frame();
-    wall.destruct();
-
     EXPECT_GT(opaque.at(4, 32)[0], 40);
-    auto different = 0;
-    for (auto y = 0_u32; y < SIZE; y++) {
-      for (auto x = 0_u32; x < SIZE; x++) {
-        different += is_near(blended.at(x, y), opaque.at(x, y), 6) ? 0 : 1;
+
+    for (const auto is_blending : {true, false}) {
+      SCOPED_TRACE(is_blending ? "blends" : "refracts");
+      // as little of the background as it takes not to be opaque
+      material.alpha_mode = is_blending ? AlphaMode::Blend : AlphaMode::Opaque;
+      material.transmission_factor = is_blending ? 0.0f : 1e-3f;
+      wall = add_square("other wall", {0.0f, 0.0f, -5.0f}, 5.0f, material);
+      const auto frame = draw_frame();
+      wall.destruct();
+
+      auto different = 0;
+      for (auto y = 0_u32; y < SIZE; y++) {
+        for (auto x = 0_u32; x < SIZE; x++) {
+          different += is_near(frame.at(x, y), opaque.at(x, y), 6) ? 0 : 1;
+        }
       }
+      EXPECT_EQ(different, 0);
     }
-    EXPECT_EQ(different, 0);
   };
 
   auto sky = add_sky({}, glm::vec3(0.5f));
@@ -1143,6 +1172,182 @@ TEST_F(SceneLightingGPU, TheCoverageViewShowsWhatBlends) {
   add_square("hidden", {0.0f, 0.0f, -6.0f}, 6.0f, glowing({0.0f, 1.0f, 0.0f}, 0.5f));
   const auto frame = draw_frame();
   EXPECT_TRUE(is_near(frame.at(32, 32), {188, 0, 0, 255}));
+  EXPECT_EQ(frame.at(8, 32), BLACK);
+}
+
+TEST_F(SceneLightingGPU, GlassTintsWhatIsBehindIt) {
+  auto& cvar = scene->renderer_cvar;
+  add_sky({}, {});
+  auto wall = add_square("wall", {0.0f, 0.0f, -5.0f}, 5.0f, glowing({1.0f, 1.0f, 1.0f}, 1.0f));
+  auto glass = add_square("glass", {0.0f, 0.0f, -4.0f}, 2.0f, clear_glass({1.0f, 0.5f, 0.0f}));
+
+  // 0.96 and half of that in sRGB
+  constexpr auto TINTED = Pixel{250, 184, 0, 255};
+  constexpr auto WHITE = Pixel{255, 255, 255, 255};
+  const auto frame = draw_frame();
+  EXPECT_TRUE(is_near(frame.at(32, 32), TINTED));
+  EXPECT_TRUE(is_near(frame.at(8, 32), WHITE));
+  EXPECT_TRUE(is_near(draw_upload().at(32, 32), TINTED));
+
+  // culled another way
+  cvar.cvar_culling_occlusion.set(0);
+  EXPECT_TRUE(is_near(draw_frame().at(32, 32), TINTED));
+  cvar.cvar_culling_occlusion.set(1);
+
+  glass.set<TransformComponent>({.position = {0.0f, 0.0f, -6.0f}});
+  EXPECT_TRUE(is_near(draw_frame().at(32, 32), WHITE));
+
+  // over nothing there is only what it reflects
+  wall.destruct();
+  EXPECT_TRUE(is_near(draw_frame().at(32, 32), BLACK));
+  cvar.cvar_transparent_background.set(1);
+  EXPECT_NEAR(draw_frame().at(32, 32)[3], 10, 2);
+}
+
+TEST_F(SceneLightingGPU, RoughGlassBlursWhatIsBehindIt) {
+  add_sky({}, {});
+  add_square("wall", {-5.0f, 0.0f, -5.0f}, 5.0f, glowing({1.0f, 1.0f, 1.0f}, 1.0f));
+
+  // the wall ends in the middle, and both sides are a few pixels away from there
+  auto material = clear_glass({1.0f, 1.0f, 1.0f});
+  auto glass = add_square("clear glass", {0.0f, 0.0f, -2.0f}, 2.0f, material);
+  auto frame = draw_frame();
+  EXPECT_TRUE(is_near(frame.at(28, 32), {250, 250, 250, 255}));
+  EXPECT_TRUE(is_near(frame.at(35, 32), BLACK));
+  glass.destruct();
+
+  material.roughness_factor = 1.0f;
+  add_square("rough glass", {0.0f, 0.0f, -2.0f}, 2.0f, material);
+  frame = draw_frame();
+  EXPECT_LT(frame.at(28, 32)[0], 240);
+  EXPECT_GT(frame.at(35, 32)[0], 60);
+}
+
+TEST_F(SceneLightingGPU, ThickGlassBendsAndAbsorbs) {
+  add_sky({}, {});
+  // ends 15 pixels to the right of the middle
+  add_square("wall", {0.0f, 0.0f, -5.0f}, 2.34f, glowing({1.0f, 1.0f, 1.0f}, 1.0f));
+
+  auto material = clear_glass({1.0f, 1.0f, 1.0f});
+  auto glass = add_square("thin glass", {0.0f, 0.0f, -4.0f}, 4.0f, material);
+  EXPECT_TRUE(is_near(draw_frame().at(48, 32), BLACK));
+  glass.destruct();
+
+  // light goes through it steeper, so it shows what is 3 pixels closer to the middle there, and half the red is left
+  material.thickness_factor = 4.0f;
+  material.attenuation_color = {0.5f, 1.0f, 1.0f};
+  material.attenuation_distance = 4.0f;
+  add_square("thick glass", {0.0f, 0.0f, -4.0f}, 4.0f, material);
+  const auto frame = draw_frame();
+  EXPECT_TRUE(is_near(frame.at(48, 32), {184, 250, 250, 255}, 6));
+  EXPECT_TRUE(is_near(frame.at(54, 32), BLACK));
+}
+
+TEST_F(SceneLightingGPU, WaterAbsorbsMoreTheDeeperItIs) {
+  auto sky = add_sky({}, {});
+  auto floor = add_square("floor", {0.0f, 0.0f, -5.0f}, 10.0f, glowing({1.0f, 1.0f, 1.0f}, 1.0f));
+  add_square(
+    "water",
+    {0.0f, 0.0f, -4.0f},
+    4.0f,
+    {
+      .roughness_factor = 0.0f,
+      .ior = 1.33f,
+      .attenuation_color = {0.5f, 1.0f, 1.0f},
+      .attenuation_distance = 1.0f,
+      .shading_model = ShadingModel::Water,
+      .water_scatter_color = {1.0f, 0.0f, 0.0f},
+    }
+  );
+
+  // 2% is reflected, and half of the red is left after every unit
+  EXPECT_TRUE(is_near(draw_frame().at(32, 32), {186, 253, 253, 255}));
+  floor.set<TransformComponent>({.position = {0.0f, 0.0f, -7.0f}});
+  EXPECT_TRUE(is_near(draw_frame().at(32, 32), {98, 253, 253, 255}));
+
+  // over nothing it shows the light it scatters itself, next to a reflection without a color
+  floor.destruct();
+  EXPECT_TRUE(is_near(draw_frame().at(32, 32), BLACK));
+  sky.set<SkyComponent>({.solid_color = glm::vec4(0.0f, 0.0f, 0.0f, 1.0f), .ambient_color = glm::vec3(0.5f)});
+  const auto pixel = draw_frame().at(32, 32);
+  EXPECT_GT(pixel[0], 150);
+  EXPECT_LT(pixel[1], 60);
+}
+
+TEST_F(SceneLightingGPU, WaterMovesWithTheClockOfTheScene) {
+  add_sky({}, {});
+  add_square("floor", {-5.0f, 0.0f, -8.0f}, 5.0f, glowing({1.0f, 1.0f, 1.0f}, 1.0f));
+  const auto waves = create_texture(VK_FORMAT_R8G8B8A8_UNORM, 16, 16, [](u32 x, u32) -> Pixel {
+    return {static_cast<u8>(x < 8 ? 40 : 215), 128, 220, 255};
+  });
+  add_square(
+    "water",
+    {0.0f, 0.0f, -4.0f},
+    4.0f,
+    {
+      .roughness_factor = 0.0f,
+      .ior = 1.33f,
+      .shading_model = ShadingModel::Water,
+      .water_flow = {0.5f, 0.0f},
+      .normal_texture = waves.uuid(),
+    }
+  );
+
+  const auto first = draw_frame();
+  EXPECT_EQ(draw_frame().pixels, first.pixels);
+
+  // half a texture later
+  const auto moved = draw_frame(Timestep(1000.0));
+  EXPECT_NE(moved.pixels, first.pixels);
+  EXPECT_EQ(draw_frame().pixels, moved.pixels);
+}
+
+TEST_F(SceneLightingGPU, WhatBlendsStaysOnItsSideOfTheGlass) {
+  auto& cvar = scene->renderer_cvar;
+  const auto draw_coverage = [this, &cvar]() -> Frame {
+    cvar.cvar_debug_view.set(std::to_underlying(GPU::DebugView::TransparencyCoverage));
+    auto frame = draw_frame();
+    cvar.cvar_debug_view.set(std::to_underlying(GPU::DebugView::None));
+
+    return frame;
+  };
+
+  add_sky({}, {});
+  add_square("wall", {0.0f, 0.0f, -5.0f}, 5.0f, glowing({0.0f, 0.0f, 1.0f}, 1.0f));
+  add_square("glass", {0.0f, 0.0f, -4.0f}, 2.0f, clear_glass({0.0f, 0.0f, 1.0f}));
+  auto pane = add_square("pane", {0.0f, 0.0f, -4.5f}, 4.0f, glowing({1.0f, 0.0f, 0.0f}, 0.5f));
+
+  // the glass takes the red of what is behind it, half of the blue is behind the pane
+  EXPECT_TRUE(is_near(draw_frame().at(32, 32), {0, 0, 184, 255}));
+  EXPECT_TRUE(is_near(draw_frame().at(12, 32), {188, 0, 188, 255}));
+  EXPECT_TRUE(is_near(draw_coverage().at(32, 32), {188, 0, 0, 255}));
+
+  // but not of what is in front
+  pane.set<TransformComponent>({.position = {0.0f, 0.0f, -3.5f}});
+  EXPECT_TRUE(is_near(draw_frame().at(32, 32), {188, 0, 184, 255}));
+  EXPECT_TRUE(is_near(draw_coverage().at(32, 32), {0, 188, 0, 255}));
+}
+
+TEST_F(SceneLightingGPU, TheRefractorViewsShowWhatRefracts) {
+  auto& cvar = scene->renderer_cvar;
+  add_sky({}, {});
+  add_square("wall", {0.0f, 0.0f, -9.0f}, 9.0f, glowing({0.0f, 0.0f, 1.0f}, 1.0f));
+
+  // nothing refracts, so it stays the lit scene
+  cvar.cvar_debug_view.set(std::to_underlying(GPU::DebugView::RefractorDepth));
+  EXPECT_TRUE(is_near(draw_frame().at(32, 32), {0, 0, 255, 255}));
+
+  auto glass = add_square("glass", {0.0f, 0.0f, -4.0f}, 2.0f, clear_glass({1.0f, 1.0f, 1.0f}));
+  auto frame = draw_frame();
+  EXPECT_TRUE(is_near(frame.at(32, 32), {238, 238, 238, 255}));
+  EXPECT_EQ(frame.at(8, 32), BLACK);
+  // darker the further away it is
+  glass.set<TransformComponent>({.position = {0.0f, 0.0f, -8.0f}});
+  EXPECT_TRUE(is_near(draw_frame().at(32, 32), {221, 221, 221, 255}));
+
+  cvar.cvar_debug_view.set(std::to_underlying(GPU::DebugView::Refractors));
+  frame = draw_frame();
+  EXPECT_NE(frame.at(32, 32), BLACK);
   EXPECT_EQ(frame.at(8, 32), BLACK);
 }
 

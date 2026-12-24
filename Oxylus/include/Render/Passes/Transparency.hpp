@@ -2,12 +2,14 @@
 
 #include <gir/types.hpp>
 
+#include "Core/Option.hpp"
 #include "Render/Fwd.hpp"
 #include "Render/GPU/Shared.hpp"
 
 namespace ox {
 struct LightingValues;
 struct SceneValues;
+struct VisBuffer;
 struct VisibleGeometry;
 
 // every blending surface of a pixel summed up, which needs no order. Closer ones weigh more, so a mix of colors is only
@@ -19,29 +21,50 @@ struct BlendedSurfaces {
   gir::ValueId revealage = gir::ValueId::Invalid;
 };
 
-// lights what blends and isn't behind `depth`
+// a refractor bends what is behind it, so what blends is resolved before and after them
+struct BlendedLayers {
+  // behind the nearest refractor of its pixel, or everything when the frame has none
+  BlendedSurfaces back = {};
+  // the rest of it, Invalid when the frame has none
+  BlendedSurfaces front = {};
+};
+
+// lights what blends and isn't behind `depth`. `refractor_depth` is Invalid when nothing refracts
 auto accumulate_blended_surfaces(
   gir::Module& module,
   RenderContext& render_context,
   const SceneValues& scene,
   const LightingValues& lighting,
   const VisibleGeometry& visible,
-  gir::ValueId depth
-) -> BlendedSurfaces;
+  gir::ValueId depth,
+  gir::ValueId refractor_depth
+) -> BlendedLayers;
 
 // puts them in front of the lit scene
 auto resolve_blended_surfaces(
   gir::Module& module, const RenderContext& render_context, const BlendedSurfaces& surfaces, gir::ValueId color
 ) -> void;
 
-// shows how much they cover of every pixel
-auto draw_blend_coverage_view(
+// lights the glass and water in `refractors` and draws them over the lit scene, which they show bent, blurred and
+// tinted. Every pixel has a single one, so one behind another isn't seen
+auto draw_refractors(
+  gir::Module& module,
+  RenderContext& render_context,
+  const SceneValues& scene,
+  const LightingValues& lighting,
+  const VisBuffer& refractors,
+  gir::ValueId depth,
+  gir::ValueId color
+) -> void;
+
+// for the coverage of what blends, and for what refracts and how far away that is. Only takes what its view needs
+auto draw_transparency_view(
   gir::Module& module,
   const RenderContext& render_context,
   const SceneValues& scene,
-  const VisibleGeometry& visible,
-  const BlendedSurfaces& surfaces,
-  gir::ValueId visbuffer_ids,
-  gir::ValueId target
+  const BlendedLayers& blended,
+  const option<VisBuffer>& refractors,
+  gir::ValueId target,
+  GPU::DebugView view
 ) -> void;
 } // namespace ox

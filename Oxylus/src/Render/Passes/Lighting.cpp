@@ -380,6 +380,7 @@ auto prepare_lighting(
         .base_ambient_color = BASE_AMBIENT_COLOR,
         .light_count = lights.count,
         .light_grid_origin = lights.grid_origin,
+        .time = static_cast<f32>(lighting.time),
         .contact_shadows = lighting.contact_shadows.value_or(GPU::ContactShadowTraceSettings{}),
         .sun_contact_shadow_strength = lighting.sun_contact_shadow_strength,
       },
@@ -443,7 +444,7 @@ auto draw_lighting(
   const auto color = module.transient_image({
     .extent = module.image_info(depth).extent,
     .format = gir::Format::RGBA16Float,
-    .usage = gir::ImageUsage::ColorAttachment | gir::ImageUsage::Sampled,
+    .usage = gir::ImageUsage::ColorAttachment | gir::ImageUsage::Sampled | gir::ImageUsage::TransferSrc,
     .name = "lit color",
   });
 

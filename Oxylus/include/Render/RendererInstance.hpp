@@ -87,8 +87,9 @@ private:
   bool is_uploaded = false;
   // whether there is anything of that to draw
   bool has_geometry = false;
-  // whether any of it may blend with what is behind it
+  // whether any of it may blend with or refract what is behind it
   bool has_blend_materials = false;
+  bool has_refractor_materials = false;
 
   // empty when the scene has no camera to look through
   option<GPU::Camera> camera = nullopt;

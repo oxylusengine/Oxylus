@@ -18,8 +18,9 @@ struct SceneValues {
   u32 mesh_instance_count = 0;
   // enough for every instance at its most detailed LOD
   u32 max_meshlet_instance_count = 0;
-  // whether a camera keeps what blends apart from what is opaque
+  // whether a camera keeps what blends and what refracts apart from what is opaque
   bool has_blend_materials = false;
+  bool has_refractor_materials = false;
 };
 
 // the nearest surface behind every pixel
@@ -30,8 +31,9 @@ struct VisBuffer {
   gir::ValueId depth = gir::ValueId::Invalid;
   // a single texel unless its view is the one shown
   gir::ValueId overdraw = gir::ValueId::Invalid;
-  // the list `ids` counts in
+  // the list `ids` counts in, and the instances with the LODs that list was made for
   gir::ValueId meshlet_instances = gir::ValueId::Invalid;
+  gir::ValueId mesh_instances = gir::ValueId::Invalid;
 };
 
 // the meshlets of every mesh that survived
@@ -40,9 +42,11 @@ struct VisibleMeshes {
   // a GPU::MeshletInstanceVisibility
   gir::ValueId counts = gir::ValueId::Invalid;
   gir::ValueId cull_meshlets_command = gir::ValueId::Invalid;
-  // the same for the ones that blend, Invalid when those aren't kept apart
-  gir::ValueId blend_meshlet_instances = gir::ValueId::Invalid;
+  // the ones that aren't opaque share a list, what blends fills it from the front and what refracts from the back.
+  // All three are Invalid when their kind isn't kept apart
+  gir::ValueId transparent_meshlet_instances = gir::ValueId::Invalid;
   gir::ValueId cull_blend_meshlets_command = gir::ValueId::Invalid;
+  gir::ValueId cull_refractor_meshlets_command = gir::ValueId::Invalid;
 };
 
 // the ones of those that survived on their own
@@ -122,14 +126,15 @@ auto cull_late_geometry(
   const CameraGeometry& early
 ) -> VisibleGeometry;
 
-// what blends, which `opaque` kept apart. `hiz` is Invalid when nothing hides it. Reuses the indices of `opaque`,
-// which has to be drawn by now
-auto cull_blend_geometry(
+// what blends or what refracts, which `opaque` kept apart. `hiz` is Invalid when nothing hides it. Reuses the indices
+// of `opaque`, so that and whatever else reused them has to be drawn by now
+auto cull_transparent_geometry(
   gir::Module& module,
   RenderContext& render_context,
   const SceneValues& scene,
   const GPU::CullCamera& cull_camera,
   gir::ValueId hiz,
-  const CameraGeometry& opaque
+  const CameraGeometry& opaque,
+  GPU::MaterialClass material_class
 ) -> VisibleGeometry;
 } // namespace ox

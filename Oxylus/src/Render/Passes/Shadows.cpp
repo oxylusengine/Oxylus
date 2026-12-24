@@ -732,7 +732,7 @@ static auto mark_sun_pages(
 ) -> void {
   ZoneScoped;
 
-  const auto is_blending = surface.depth != opaque_depth;
+  const auto is_transparent = surface.depth != opaque_depth;
   module //
     .begin_compute(with_page_lists(
       {{scene.camera, gir::Access::ComputeUniformRead},
@@ -744,14 +744,14 @@ static auto mark_sun_pages(
        {surface.ids, gir::Access::ComputeSampled},
        {opaque_depth, gir::Access::ComputeSampled},
        {surface.meshlet_instances, gir::Access::ComputeRead},
-       {scene.mesh_instances, gir::Access::ComputeRead},
+       {surface.mesh_instances, gir::Access::ComputeRead},
        {scene.meshes, gir::Access::ComputeRead},
        {scene.transforms, gir::Access::ComputeRead},
        {scene.materials, gir::Access::ComputeRead}},
       allocator,
       gir::Access::ComputeRW
     ))
-    .with_name(is_blending ? "mark blend sun pages" : "mark visible sun pages")
+    .with_name(is_transparent ? "mark transparent sun pages" : "mark visible sun pages")
     .bind_compute_pipeline(render_context.pipeline("rmvsm_mark_visible_pages"))
     .bind_buffer(0, 0, scene.camera)
     .bind_buffer(0, 1, sun.clipmaps)
@@ -762,11 +762,11 @@ static auto mark_sun_pages(
     .bind_image(0, 7, surface.ids)
     .bind_image(0, 8, opaque_depth)
     .bind_buffer(0, 9, surface.meshlet_instances)
-    .bind_buffer(0, 10, scene.mesh_instances)
+    .bind_buffer(0, 10, surface.mesh_instances)
     .bind_buffer(0, 11, scene.meshes)
     .bind_buffer(0, 12, scene.transforms)
     .bind_buffer(0, 13, scene.materials)
-    .specialize_constant(0, is_blending)
+    .specialize_constant(0, is_transparent)
     .push_constants(sun.context)
     .dispatch_invocations_per_pixel(surface.depth)
     .end_compute();
@@ -784,7 +784,7 @@ static auto mark_pointspot_pages(
 ) -> void {
   ZoneScoped;
 
-  const auto is_blending = surface.depth != opaque_depth;
+  const auto is_transparent = surface.depth != opaque_depth;
   module //
     .begin_compute(with_page_lists(
       with_mips(
@@ -801,7 +801,7 @@ static auto mark_pointspot_pages(
       allocator,
       gir::Access::ComputeRW
     ))
-    .with_name(is_blending ? "mark blend point and spot pages" : "mark visible point and spot pages")
+    .with_name(is_transparent ? "mark transparent point and spot pages" : "mark visible point and spot pages")
     .bind_compute_pipeline(render_context.pipeline("rmvsm_mark_visible_pages_pointspot"))
     .bind_buffer(0, 0, camera_buffer)
     .bind_buffer(0, 1, pointspot.views)
@@ -816,7 +816,7 @@ static auto mark_pointspot_pages(
     .bind_buffer(0, 11, allocator.state)
     .bind_image(0, 12, surface.ids)
     .bind_image(0, 13, opaque_depth)
-    .specialize_constant(0, is_blending)
+    .specialize_constant(0, is_transparent)
     .push_constants(PushConstants(pointspot.context, lights.grid_origin))
     .dispatch_invocations_per_pixel(surface.depth)
     .end_compute();
@@ -1445,7 +1445,7 @@ auto draw_shadows(
   const LightValues& lights,
   const SceneValues& scene,
   const VisBuffer& visbuffer,
-  const option<VisBuffer>& blend_visbuffer,
+  std::span<const VisBuffer> transparent_surfaces,
   const GBuffer& gbuffer,
   glm::vec3 camera_position
 ) -> ShadowValues {
@@ -1497,10 +1497,8 @@ auto draw_shadows(
     };
   }
 
-  auto surfaces = ankerl::svector<VisBuffer, 2>{visbuffer};
-  if (blend_visbuffer) {
-    surfaces.push_back(*blend_visbuffer);
-  }
+  auto surfaces = ankerl::svector<VisBuffer, 3>{visbuffer};
+  surfaces.insert(surfaces.end(), transparent_surfaces.begin(), transparent_surfaces.end());
 
   if (has_sun) {
     invalidate_sun_pages(module, render_context, sun, scene, changed);

@@ -1,6 +1,7 @@
 #include "Render/RendererInstance.hpp"
 
 #include <algorithm>
+#include <ankerl/svector.h>
 #include <array>
 #include <cmath>
 #include <gir/gir.hpp>
@@ -43,7 +44,9 @@ constexpr static auto AMBIENT_OCCLUSION_QUALITIES = std::array{
 };
 
 // the views what is drawn so far can fill in. Everything else shows the lit scene
-static auto to_shown_view(GPU::DebugView view, bool has_ambient_occlusion, bool has_blend_materials) -> GPU::DebugView {
+static auto to_shown_view(
+  GPU::DebugView view, bool has_ambient_occlusion, bool has_blend_materials, bool has_refractor_materials
+) -> GPU::DebugView {
   switch (view) {
     case GPU::DebugView::Triangles           :
     case GPU::DebugView::Meshlets            :
@@ -62,6 +65,8 @@ static auto to_shown_view(GPU::DebugView view, bool has_ambient_occlusion, bool 
     case GPU::DebugView::RMVSMPointSpot      : return view;
     case GPU::DebugView::GTAO                : return has_ambient_occlusion ? view : GPU::DebugView::None;
     case GPU::DebugView::TransparencyCoverage: return has_blend_materials ? view : GPU::DebugView::None;
+    case GPU::DebugView::Refractors          :
+    case GPU::DebugView::RefractorDepth      : return has_refractor_materials ? view : GPU::DebugView::None;
     default                                  : return GPU::DebugView::None;
   }
 }
@@ -218,8 +223,8 @@ static auto draw_visbuffer(
     .end_rendering();
 }
 
-// the nearest surface that blends, where that isn't behind something opaque
-static auto draw_blend_visbuffer(
+// the nearest of the surfaces that aren't opaque, where that isn't behind one that is
+static auto draw_transparent_visbuffer(
   gir::Module& module,
   const RenderContext& render_context,
   const SceneValues& scene,
@@ -230,11 +235,12 @@ static auto draw_blend_visbuffer(
 
   const auto extent = module.image_info(opaque.depth).extent;
   const auto visbuffer = VisBuffer{
-    .ids = create_visbuffer_ids(module, extent, "blend visbuffer"),
-    .depth = create_depth(module, extent, "blend depth"),
+    .ids = create_visbuffer_ids(module, extent, "transparent visbuffer"),
+    .depth = create_depth(module, extent, "transparent depth"),
     // only there to be bound
     .overdraw = opaque.overdraw,
     .meshlet_instances = visible.meshlet_instances,
+    .mesh_instances = scene.mesh_instances,
   };
   module.copy_image(opaque.depth, visbuffer.depth);
   draw_visbuffer(module, render_context, scene, visible, visbuffer, false);
@@ -491,6 +497,12 @@ auto RendererInstance::update_lighting(this RendererInstance& self, const Render
   });
 
   lighting.is_background_transparent = cvar.cvar_transparent_background.as_bool();
+
+  // a running scene moves by its own clock, which stands still with it. One that is only being edited always moves
+  const auto step = self.scene.is_running() ? static_cast<f64>(self.scene.last_step_delta)
+                                            : App::get_timestep().get_seconds();
+  // starts over every hour, so that a float in a shader stays precise enough
+  lighting.time = std::fmod(lighting.time + step, 3600.0);
 }
 
 auto RendererInstance::update_ambient_occlusion(this RendererInstance& self, const RendererCVar& cvar) -> void {
@@ -791,10 +803,12 @@ auto RendererInstance::update(
   self.has_geometry = self.is_uploaded && info.mesh_instance_count != 0 && info.max_meshlet_instance_count != 0 &&
                       !App::mod<Renderer>().materials_buffer.is_null();
   self.has_blend_materials = self.has_geometry && App::mod<Renderer>().blend_material_count != 0;
+  self.has_refractor_materials = self.has_geometry && App::mod<Renderer>().refractor_material_count != 0;
   self.debug_view = to_shown_view(
     static_cast<GPU::DebugView>(cvar.cvar_debug_view.get()),
     self.ambient_occlusion.has_value(),
-    self.has_blend_materials
+    self.has_blend_materials,
+    self.has_refractor_materials
   );
   self.update_occlusion_culling(cvar);
   self.update_contact_shadows(cvar);
@@ -812,6 +826,8 @@ auto RendererInstance::render(
 
   const auto is_shadow_view = self.debug_view == GPU::DebugView::RMVSM ||
                               self.debug_view == GPU::DebugView::RMVSMPointSpot;
+  const auto is_refractor_view = self.debug_view == GPU::DebugView::Refractors ||
+                                 self.debug_view == GPU::DebugView::RefractorDepth;
   const auto is_lit = self.debug_view == GPU::DebugView::None ||
                       self.debug_view == GPU::DebugView::TransparencyCoverage;
   // without geometry there is still a sky, but no debug view of it
@@ -832,6 +848,7 @@ auto RendererInstance::render(
   const auto lights = upload_lights(module, render_context, self.lighting.lights, glm::vec3(camera.position));
 
   auto scene = SceneValues{.camera = camera_buffer};
+  auto refractors = option<VisBuffer>();
   auto blend = option<VisibleGeometry>();
   auto shadows = option<ShadowValues>();
   auto ambient_occlusion = gir::ValueId::Invalid;
@@ -847,6 +864,7 @@ auto RendererInstance::render(
       .mesh_instance_count = self.mesh_instance_count,
       .max_meshlet_instance_count = self.max_meshlet_instance_count,
       .has_blend_materials = self.has_blend_materials,
+      .has_refractor_materials = self.has_refractor_materials,
     };
     auto cull_camera = self.cull_camera;
     cull_camera.resolution = camera.resolution;
@@ -873,9 +891,10 @@ auto RendererInstance::render(
       draw_visbuffer(module, render_context, scene, opaque.visible, visbuffer, is_counting_overdraw);
     }
     visbuffer.meshlet_instances = opaque.meshes.meshlet_instances;
+    visbuffer.mesh_instances = scene.mesh_instances;
 
     decode_visbuffer(module, render_context, scene, visbuffer, gbuffer);
-    const auto is_gbuffer_view = !is_lit && !is_shadow_view;
+    const auto is_gbuffer_view = !is_lit && !is_shadow_view && !is_refractor_view;
     if (self.ambient_occlusion && (!is_gbuffer_view || self.debug_view == GPU::DebugView::GTAO)) {
       ambient_occlusion = generate_ambient_occlusion(
         module,
@@ -893,14 +912,36 @@ auto RendererInstance::render(
       return;
     }
 
+    // what blends is drawn again after lighting, so it is the last one to use the indices
+    if (scene.has_refractor_materials) {
+      const auto visible = cull_transparent_geometry(
+        module,
+        render_context,
+        scene,
+        cull_camera,
+        hiz,
+        opaque,
+        GPU::MaterialClass::Refractor
+      );
+      refractors = draw_transparent_visbuffer(module, render_context, scene, visible, visbuffer);
+    }
+    if (is_refractor_view) {
+      draw_transparency_view(module, render_context, scene, {}, refractors, target, self.debug_view);
+      return;
+    }
     if (scene.has_blend_materials) {
-      blend = cull_blend_geometry(module, render_context, scene, cull_camera, hiz, opaque);
+      blend =
+        cull_transparent_geometry(module, render_context, scene, cull_camera, hiz, opaque, GPU::MaterialClass::Blend);
     }
 
     if (self.has_shadows) {
-      const auto blend_visbuffer = blend.transform([&](const VisibleGeometry& visible) -> VisBuffer {
-        return draw_blend_visbuffer(module, render_context, scene, visible, visbuffer);
-      });
+      auto transparent_surfaces = ankerl::svector<VisBuffer, 2>{};
+      if (refractors) {
+        transparent_surfaces.push_back(*refractors);
+      }
+      if (blend) {
+        transparent_surfaces.push_back(draw_transparent_visbuffer(module, render_context, scene, *blend, visbuffer));
+      }
       auto shadow_scene = scene;
       shadow_scene.mesh_instances = copy_mesh_instances(
         module,
@@ -916,7 +957,7 @@ auto RendererInstance::render(
         lights,
         shadow_scene,
         visbuffer,
-        blend_visbuffer,
+        transparent_surfaces,
         gbuffer,
         glm::vec3(camera.position)
       );
@@ -964,14 +1005,29 @@ auto RendererInstance::render(
     ambient_occlusion
   );
 
+  auto blended = BlendedLayers{};
   if (blend) {
-    const auto surfaces = accumulate_blended_surfaces(module, render_context, scene, lighting, *blend, visbuffer.depth);
+    blended = accumulate_blended_surfaces(
+      module,
+      render_context,
+      scene,
+      lighting,
+      *blend,
+      visbuffer.depth,
+      refractors ? refractors->depth : gir::ValueId::Invalid
+    );
     if (self.debug_view == GPU::DebugView::TransparencyCoverage) {
-      draw_blend_coverage_view(module, render_context, scene, *blend, surfaces, visbuffer.ids, target);
+      draw_transparency_view(module, render_context, scene, blended, refractors, target, self.debug_view);
       return;
     }
 
-    resolve_blended_surfaces(module, render_context, surfaces, color);
+    resolve_blended_surfaces(module, render_context, blended.back, color);
+  }
+  if (refractors) {
+    draw_refractors(module, render_context, scene, lighting, *refractors, visbuffer.depth, color);
+    if (blend) {
+      resolve_blended_surfaces(module, render_context, blended.front, color);
+    }
   }
 
   auto exposure = gir::ValueId::Invalid;
