@@ -70,11 +70,6 @@ struct EyeAdaptationSettings {
   f32 ev100_bias = 1.0f;
 };
 
-struct DrawBatch2D {
-  u32 offset = 0;
-  u32 count = 0;
-};
-
 // A half's raw bits only compare correctly while it is positive: the sign bit makes every negative
 // value look larger than every positive one. Flip so negatives order below positives.
 constexpr auto sprite_half_sort_key(u32 bits) -> u32 { return (bits & 0x8000u) ? (~bits & 0xFFFFu) : (bits | 0x8000u); }

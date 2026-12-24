@@ -334,7 +334,8 @@ auto ParticleSystem::recompile(this ParticleSystem& self) -> void {
 
   self.curve_atlas->upload(
     std::span(reinterpret_cast<const u8*>(texels.data()), texels.size() * sizeof(glm::u16vec4)),
-    gir::Access::FragmentSampled
+    // the programs run in compute shaders
+    gir::Access::ComputeSampled
   );
 }
 

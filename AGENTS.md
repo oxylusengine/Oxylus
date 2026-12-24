@@ -84,7 +84,7 @@ Every include in `Oxylus/include/` is paid by every user of the library. Forward
   `OX_LOG_*` or `App`.
 
 **Rendering** (being rewritten on [gir](https://github.com/exdal/gir), scenes draw lit meshes with shadows, glass,
-water and fog so far, old passes are in git history)
+water, fog, sprites and particles so far, old passes are in git history)
 - A frame is one `gir::Module` recorded from scratch. Its value IDs die with it, never store one.
 - Write a pass as one chain from `begin_rendering` or `begin_compute` to `.end_rendering()` or `.end_compute()`. gir
   drops a pass that is never ended.

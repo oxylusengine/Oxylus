@@ -5,8 +5,14 @@
 #include <array>
 #include <cmath>
 #include <gir/gir.hpp>
+#include <glm/gtc/packing.hpp>
+#include <glm/gtc/quaternion.hpp>
 #include <utility>
 
+#include "Asset/AssetManager.hpp"
+#include "Asset/Material.hpp"
+#include "Asset/ParticleEmitterProgram.hpp"
+#include "Asset/ParticleSystem.hpp"
 #include "Core/App.hpp"
 #include "Core/Enum.hpp"
 #include "Memory/Stack.hpp"
@@ -126,6 +132,136 @@ static auto to_gpu_fog_volume(const FogVolumeComponent& component, const glm::ma
     .noise_frequency = noise_frequency,
     .noise_strength = std::clamp(component.noise_strength, 0.0f, 1.0f),
   };
+}
+
+// how far a frame moves what moves by itself. A running scene goes by its own clock, which stands still with it. One
+// that is only being edited always moves
+static auto get_time_step(const Scene& scene) -> f64 {
+  return scene.is_running() ? static_cast<f64>(scene.last_step_delta) : App::get_timestep().get_seconds();
+}
+
+// moves an emitter on by `step` and returns how many particles it adds
+static auto run_emitter(
+  ParticleEmitterState& state,
+  const ParticleSystem& system,
+  const ParticleSystemComponent& component,
+  std::span<const glm::vec4> parameters,
+  f32 step
+) -> u32 {
+  ZoneScoped;
+
+  // bursts wait until time moves on
+  if (step <= 0.0f) {
+    return 0;
+  }
+
+  const auto& settings = system.emitter;
+  const auto& programs = system.programs;
+  state.time += step;
+  const auto time = state.time - settings.start_delay;
+  if (settings.looping && settings.duration > 0.0f && time > settings.duration) {
+    state.time -= settings.duration;
+  }
+
+  auto count = 0_u32;
+  const auto is_over = !settings.looping && time > settings.duration;
+  if (state.playing && time >= 0.0f && !is_over) {
+    const auto emitted = run_particle_emitter_program(
+      programs.emitter_instructions,
+      programs.emitter_constants,
+      {
+        .time = time,
+        .cycle_time = settings.duration > 0.0f ? std::min(time / settings.duration, 1.0f) : 0.0f,
+        .delta_time = step,
+        .pulse = static_cast<f32>(state.pending_burst),
+        .spawn_rate = settings.spawn_rate,
+        .seed = settings.seed ^ component.seed ^ static_cast<u32>(state.time * 1000.0f),
+        .user_params = parameters,
+        .curves = system.curves,
+        .gradients = system.gradients,
+      },
+      state.program_state
+    );
+
+    // what is less than a whole particle waits for the next frame
+    state.spawn_accumulator += emitted.spawn_rate * std::max(component.emission_rate_scale, 0.0f) * step;
+    count = static_cast<u32>(state.spawn_accumulator);
+    state.spawn_accumulator -= static_cast<f32>(count);
+    count += static_cast<u32>(emitted.spawn + 0.5f);
+  }
+
+  // a program with a Pulse node has already decided what the bursts mean. Without one they are added as they are, and
+  // whether or not the emitter is playing
+  if (!programs.emitter_consumes_pulse) {
+    count += state.pending_burst;
+  }
+  state.pending_burst = 0;
+
+  return count;
+}
+
+static auto to_emitter_flags(const ParticleSystem& system) -> GPU::ParticleEmitterFlags {
+  using enum GPU::ParticleEmitterFlags;
+
+  const auto& render = system.render;
+  auto flags = None;
+  flags |= system.emitter.simulation_space == ParticleSimulationSpace::Local ? LocalSpace : None;
+  flags |= render.blend == ParticleBlendMode::Additive ? Additive : None;
+  flags |= render.soft_particle_distance > 0.0f ? SoftParticles : None;
+  flags |= render.depth_collision ? DepthCollision : None;
+  // it also draws nothing until its mesh has loaded
+  flags |= render.render_mode == ParticleRenderMode::Mesh && render.mesh ? MeshRenderer : None;
+  switch (render.billboard) {
+    case ParticleBillboardMode::FaceCamera       : break;
+    case ParticleBillboardMode::VelocityStretched: flags |= VelocityStretched; break;
+    case ParticleBillboardMode::HorizontalPlane  : flags |= HorizontalPlane; break;
+    case ParticleBillboardMode::VerticalPlane    : flags |= VerticalPlane; break;
+  }
+
+  return flags;
+}
+
+// of the plain white one for as long as there is no other
+static auto find_material_index(AssetManager& asset_man, const UUID& uuid) -> u32 {
+  if (uuid) {
+    const auto asset = asset_man.get_asset(uuid);
+    if (asset && asset->type == AssetType::Material && asset->is_loaded()) {
+      return SlotMap_decode_id(asset->material_id).index;
+    }
+  }
+
+  return SlotMap_decode_id(asset_man.get_null_material()->material_id).index;
+}
+
+// the first mesh of the model, empty until it has loaded
+static auto to_particle_mesh(const Model& model, u32 emitter_index) -> option<ParticleMesh> {
+  if (model.gpu_meshes.empty() || !model.is_mesh_ready(0) || model.lod0_index_ranges[0].count == 0) {
+    return nullopt;
+  }
+
+  const auto& buffer = model.gpu_mesh_buffers[0];
+  const auto& indices = model.lod0_index_ranges[0];
+  return ParticleMesh{
+    .mesh = model.gpu_meshes[0],
+    .emitter_index = emitter_index,
+    .buffer = buffer,
+    .index_offset = indices.device_address - App::get_rendercontext().device_address(buffer),
+    .index_count = indices.count,
+  };
+}
+
+// only the rotation of `world`, whatever its scale. An axis that is scaled to nothing counts as unrotated
+static auto to_rotation(const glm::mat4& world) -> glm::quat {
+  auto basis = glm::mat3(1.0f);
+  for (auto axis = 0; axis < 3; axis++) {
+    const auto direction = glm::vec3(world[axis]);
+    const auto length = glm::length(direction);
+    if (length > 1e-6f) {
+      basis[axis] = direction / length;
+    }
+  }
+
+  return glm::normalize(glm::quat_cast(basis));
 }
 
 // how the shaders turn a depth into a position doesn't hold for an orthographic camera
@@ -394,7 +530,9 @@ RendererInstance::~RendererInstance() {
   render_context.free(previous_transforms_buffer);
   render_context.free(exposure_buffer);
   render_context.free(meshlet_visibility_buffer);
+  render_context.free(sprites.buffer);
   render_context.free(debug_shapes.buffer);
+  particles.destroy();
   shadow_maps.destroy();
 }
 
@@ -539,10 +677,7 @@ auto RendererInstance::update_lighting(this RendererInstance& self, const Render
 
   lighting.is_background_transparent = cvar.cvar_transparent_background.as_bool();
 
-  // a running scene moves by its own clock, which stands still with it. One that is only being edited always moves
-  const auto step = self.scene.is_running() ? static_cast<f64>(self.scene.last_step_delta)
-                                            : App::get_timestep().get_seconds();
-  lighting.time += step;
+  lighting.time += get_time_step(self.scene);
 }
 
 auto RendererInstance::update_fog(this RendererInstance& self) -> void {
@@ -925,6 +1060,184 @@ auto RendererInstance::update_shadows(
   self.shadow_maps.is_stale |= cvar.cvar_vsm_force_invalidate.as_bool();
 }
 
+auto RendererInstance::update_sprites(this RendererInstance& self) -> void {
+  ZoneScoped;
+
+  auto& sprites = self.sprites;
+  sprites.sprites.clear();
+  if (!self.camera || !self.is_uploaded || App::mod<Renderer>().materials_buffer.is_null()) {
+    return;
+  }
+
+  self.scene.world.each(
+    [&self, &sprites](flecs::entity entity, const TransformComponent&, const SpriteComponent& sprite) -> void {
+      const auto transform_id = self.scene.get_entity_transform_id(entity);
+      const auto* transform = transform_id ? self.scene.get_entity_transform(*transform_id) : nullptr;
+      if (transform == nullptr || !sprite.material.is_loaded()) {
+        return;
+      }
+
+      auto flags = GPU::RENDER_FLAGS_2D_NONE;
+      flags |= sprite.sort_y ? GPU::RENDER_FLAGS_2D_SORT_Y : 0;
+      flags |= sprite.flip_x ? GPU::RENDER_FLAGS_2D_FLIP_X : 0;
+
+      // as half floats, so sprites that were meant to be at the same distance stay that and get sorted by height
+      const auto position = glm::vec3(transform->world[3]);
+      const auto distance = std::max(glm::dot(position - glm::vec3(self.camera->position), self.camera->forward), 0.0f);
+      const auto material_index = SlotMap_decode_id(static_cast<MaterialID>(sprite.material.payload_id())).index;
+      const auto* animation = entity.try_get<SpriteAnimationComponent>();
+      const auto frame_uv_size = animation != nullptr ? animation->frame_uv_size : glm::vec2(1.0f);
+      const auto frame_uv_offset = animation != nullptr ? animation->frame_uv_offset : glm::vec2(0.0f);
+      sprites.sprites.push_back({
+        .material_id16_ypos16 = math::pack_u16(static_cast<u16>(material_index), glm::packHalf1x16(position.y)),
+        .flags16_distance16 = math::pack_u16(static_cast<u16>(flags), glm::packHalf1x16(distance)),
+        .transform_id = SlotMap_decode_id(*transform_id).index,
+        .frame_uv_size16x2 = glm::packHalf2x16(frame_uv_size),
+        .frame_uv_offset16x2 = glm::packHalf2x16(frame_uv_offset),
+      });
+    }
+  );
+
+  sprites.upload(App::get_rendercontext());
+}
+
+auto RendererInstance::update_particles(this RendererInstance& self, const RendererCVar& cvar) -> void {
+  ZoneScoped;
+
+  auto& particles = self.particles;
+  particles.emitters.clear();
+  particles.instructions.clear();
+  particles.constants.clear();
+  particles.meshes.clear();
+  particles.spawn_count = 0;
+  particles.is_sorted = false;
+  if (
+    !self.camera || self.debug_view != GPU::DebugView::None || !cvar.cvar_particles_enable.as_bool() ||
+    App::mod<Renderer>().materials_buffer.is_null()
+  ) {
+    return;
+  }
+
+  auto& asset_man = App::mod<AssetManager>();
+  const auto time_step = static_cast<f32>(get_time_step(self.scene));
+  const auto curve_sampler = SlotMap_decode_id(App::get_rendercontext().sampler(LinearSamplerClamped)).index;
+
+  // where the programs of a system start, which all of its emitters run
+  struct ProgramOffsets {
+    ParticleSystemID system_id = ParticleSystemID::Invalid;
+    u32 instructions = 0;
+    u32 constants = 0;
+  };
+  auto uploaded_programs = ankerl::svector<ProgramOffsets, 8>{};
+  auto pool_offset = 0_u32;
+  self.scene.world.each(
+    [&](flecs::entity entity, const TransformComponent&, const ParticleSystemComponent& component) -> void {
+      auto* state = self.scene.particle_emitter_state(entity);
+      if (state == nullptr || !state->asset) {
+        return;
+      }
+
+      const auto system = asset_man.get_particle_system(state->asset_id);
+      if (!system || !system->compile_error.empty()) {
+        return;
+      }
+
+      auto offsets = std::ranges::find(uploaded_programs, state->asset_id, &ProgramOffsets::system_id);
+      if (offsets == uploaded_programs.end()) {
+        uploaded_programs.push_back({
+          .system_id = state->asset_id,
+          .instructions = static_cast<u32>(particles.instructions.size()),
+          .constants = static_cast<u32>(particles.constants.size()),
+        });
+        offsets = uploaded_programs.end() - 1;
+
+        const auto& programs = system->programs;
+        particles.instructions
+          .insert(particles.instructions.end(), programs.instructions.begin(), programs.instructions.end());
+        particles.constants.insert(particles.constants.end(), programs.constants.begin(), programs.constants.end());
+      }
+
+      const auto& settings = system->emitter;
+      const auto& render = system->render;
+      const auto capacity = std::max(settings.capacity, 1_u32);
+      particles.is_stale |= !state->pool_valid || state->pool_offset != pool_offset || state->capacity != capacity;
+      state->pool_offset = pool_offset;
+      state->capacity = capacity;
+      state->pool_valid = true;
+
+      const auto emitter_index = static_cast<u32>(particles.emitters.size());
+      const auto has_curves = system->curve_atlas != nullptr && *system->curve_atlas;
+      const auto step = time_step * std::max(component.simulation_speed, 0.0f);
+      const auto world = self.scene.get_resolved_world_transform(entity);
+      const auto rotation = to_rotation(world);
+      auto emitter = GPU::ParticleEmitter{
+        .transform = world,
+        .rotation = {rotation.x, rotation.y, rotation.z, rotation.w},
+        .pool_offset = pool_offset,
+        .capacity = capacity,
+        .spawn_offset = particles.spawn_count,
+        .spawn_program_offset = offsets->instructions + system->programs.spawn_offset,
+        .spawn_program_count = system->programs.spawn_count,
+        .update_program_offset = offsets->instructions + system->programs.update_offset,
+        .update_program_count = system->programs.update_count,
+        .constants_offset = offsets->constants,
+        .curve_atlas_index = has_curves ? system->curve_atlas->view_index() : ~0_u32,
+        .curve_sampler_index = curve_sampler,
+        .curve_row_count = system->curve_row_count(),
+        .atlas_row_count = system->atlas_row_count(),
+        .material_index = find_material_index(asset_man, render.material),
+        .flipbook_x = std::max(render.flipbook.x, 1_u32),
+        .flipbook_y = std::max(render.flipbook.y, 1_u32),
+        .flags = to_emitter_flags(*system),
+        .shape = settings.shape,
+        // different for every emitter of the same system
+        .seed = settings.seed ^ component.seed ^ (emitter_index * 2654435761_u32),
+        .delta_time = step,
+        .restitution = render.restitution,
+        .soft_particle_distance = render.soft_particle_distance,
+        .velocity_stretch = render.velocity_stretch,
+        .lifetime = settings.lifetime,
+        .shape_params = {settings.shape_size, settings.shape_angle},
+        .velocity_offset = glm::vec4(component.velocity_offset, 0.0f),
+      };
+      for (auto i = 0_u32; i < GPU::PARTICLE_USER_PARAM_COUNT; i++) {
+        const auto default_value = i < system->parameters.size() ? system->parameters[i].default_value
+                                                                 : glm::vec4(0.0f);
+        emitter.user_params[i] = component.override_parameters ? component.parameter(i) : default_value;
+      }
+
+      emitter.spawn_count = std::min(run_emitter(*state, *system, component, emitter.user_params, step), capacity);
+      emitter.time = state->time;
+      if (static_cast<bool>(emitter.flags & GPU::ParticleEmitterFlags::MeshRenderer)) {
+        const auto model = asset_man.get_model(render.mesh);
+        if (const auto mesh = model ? to_particle_mesh(*model, emitter_index) : nullopt) {
+          particles.meshes.push_back(*mesh);
+        }
+      }
+
+      particles.emitters.push_back(emitter);
+      particles.spawn_count += emitter.spawn_count;
+      particles.is_sorted |= render.sort;
+      pool_offset += capacity;
+    }
+  );
+  if (particles.emitters.empty()) {
+    return;
+  }
+
+  particles.is_stale |= particles.capacity != pool_offset;
+  particles.capacity = pool_offset;
+  particles.is_sorted &= cvar.cvar_particle_sort.as_bool();
+  if (!particles.create()) {
+    if (!self.has_warned_particle_memory) {
+      OX_LOG_ERROR("Failed to allocate memory for {} particles, none are drawn.", particles.capacity);
+      self.has_warned_particle_memory = true;
+    }
+
+    particles.emitters.clear();
+  }
+}
+
 auto RendererInstance::update_debug_shapes(this RendererInstance& self, const RendererCVar& cvar) -> void {
   ZoneScoped;
 
@@ -978,6 +1291,8 @@ auto RendererInstance::update(
   self.update_occlusion_culling(cvar);
   self.update_contact_shadows(cvar);
   self.update_shadows(info, cvar);
+  self.update_sprites();
+  self.update_particles(cvar);
   self.update_debug_shapes(cvar);
 }
 
@@ -1241,6 +1556,27 @@ auto RendererInstance::draw_scene(
     if (blend) {
       resolve_blended_surfaces(module, render_context, blended.front, color);
     }
+  }
+
+  if (!self.sprites.sprites.empty()) {
+    const auto transforms = module.import_buffer(self.transforms_buffer, gir::Access::MemoryRead);
+    const auto materials = module.import_buffer(App::mod<Renderer>().materials_buffer, gir::Access::MemoryRead);
+    draw_sprites(module, render_context, self.sprites, camera_buffer, transforms, materials, visbuffer.depth, color);
+  }
+  if (!self.particles.emitters.empty()) {
+    const auto materials = module.import_buffer(App::mod<Renderer>().materials_buffer, gir::Access::MemoryRead);
+    const auto values = simulate_particles(module, render_context, self.particles, camera_buffer, visbuffer.depth);
+    draw_particles(
+      module,
+      render_context,
+      self.particles,
+      values,
+      lighting,
+      camera_buffer,
+      materials,
+      visbuffer.depth,
+      color
+    );
   }
 
   auto exposure = gir::ValueId::Invalid;

@@ -14,6 +14,7 @@
 #include "Asset/AssetManager.hpp"
 #include "Asset/Material.hpp"
 #include "Asset/MeshBuilder.hpp"
+#include "Asset/ParticleSystem.hpp"
 #include "Audio/AudioEngine.hpp"
 #include "Core/Input.hpp"
 #include "Core/VFS.hpp"
@@ -101,16 +102,39 @@ protected:
     GPUTest::TearDown();
   }
 
+  static auto create_material(const Material& surface) -> AssetHandle<Material> {
+    auto& asset_man = App::mod<AssetManager>();
+    const auto material = asset_man.create_asset(AssetType::Material);
+    EXPECT_TRUE(asset_man.load_asset(material, surface));
+
+    // takes over the reference the load took
+    auto handle = AssetHandle<Material>();
+    handle.take_over(material);
+
+    return handle;
+  }
+
   // a square that faces the camera, `half_size` from its middle to an edge
   auto add_square(std::string_view name, glm::vec3 position, f32 half_size, glm::vec3 color) -> flecs::entity {
     return add_square(name, position, half_size, Material{.albedo_color = glm::vec4(color, 1.0f)});
   }
 
   auto add_square(std::string_view name, glm::vec3 position, f32 half_size, const Material& surface) -> flecs::entity {
-    auto& asset_man = App::mod<AssetManager>();
-    const auto material = asset_man.create_asset(AssetType::Material);
-    EXPECT_TRUE(asset_man.load_asset(material, surface));
+    auto material = create_material(surface);
+    auto model = create_square_model(half_size, material.uuid());
 
+    auto entity = scene->create_entity(std::string(name));
+    entity.set<TransformComponent>({.position = position});
+    entity.set<MeshComponent>({
+      .model_uuid = std::move(model),
+      .mesh_index = 0,
+      .material_uuid = std::move(material),
+    });
+
+    return entity;
+  }
+
+  static auto create_square_model(f32 half_size, const UUID& material) -> AssetHandle<Model> {
     const auto positions = std::array{
       glm::vec3(-half_size, -half_size, 0.0f),
       glm::vec3(half_size, -half_size, 0.0f),
@@ -142,24 +166,14 @@ protected:
     EXPECT_TRUE(data.has_value());
 
     // `create_model` needs a window of the app's own
+    auto& asset_man = App::mod<AssetManager>();
     const auto model = asset_man.create_asset(AssetType::Model);
     EXPECT_TRUE(asset_man.load_asset(model, std::move(*data)));
 
-    // both take over the reference their load took
-    auto model_handle = AssetHandle<Model>();
-    model_handle.take_over(model);
-    auto material_handle = AssetHandle<Material>();
-    material_handle.take_over(material);
+    auto handle = AssetHandle<Model>();
+    handle.take_over(model);
 
-    auto entity = scene->create_entity(std::string(name));
-    entity.set<TransformComponent>({.position = position});
-    entity.set<MeshComponent>({
-      .model_uuid = std::move(model_handle),
-      .mesh_index = 0,
-      .material_uuid = std::move(material_handle),
-    });
-
-    return entity;
+    return handle;
   }
 
   static auto create_target(gir::Module& module) -> gir::ValueId {
@@ -180,6 +194,14 @@ protected:
 
   // the clock of the app stands still in a test
   auto draw_frame(const Timestep& step = App::get_timestep()) -> Frame {
+    submit_frame(step, true);
+    App::get_rendercontext().wait_idle();
+
+    return read_frame();
+  }
+
+  // without waiting for it, so a frame that isn't read back can overlap the ones around it
+  auto submit_frame(const Timestep& step, bool is_read_back) -> void {
     auto& context = App::get_rendercontext();
     App::mod<AssetManager>().commit();
     scene->runtime_update(step);
@@ -190,22 +212,21 @@ protected:
     const auto size = glm::ivec2(SIZE);
     scene->render(*module, target, {}, size, size, true);
 
-    const auto copy = module->import_buffer(readback, gir::Access::None);
-    module->copy_image_to_buffer(target, copy);
-    context.leave_at(copy, gir::Access::HostRead);
+    if (is_read_back) {
+      const auto copy = module->import_buffer(readback, gir::Access::None);
+      module->copy_image_to_buffer(target, copy);
+      context.leave_at(copy, gir::Access::HostRead);
+    }
     const auto swapchain_image = context.acquire_next_image(*module);
     module->clear(swapchain_image, gir::ClearValue::color(0.0f, 0.0f, 0.0f, 1.0f));
     context.end_frame(std::move(*module), swapchain_image);
-    context.wait_idle();
-
-    return read_frame();
   }
 
   // how thumbnails are made, next to the frame instead of in it
-  auto draw_upload() -> Frame {
+  auto draw_upload(const Timestep& step = App::get_timestep()) -> Frame {
     auto& context = App::get_rendercontext();
     App::mod<AssetManager>().commit();
-    scene->runtime_update(App::get_timestep());
+    scene->runtime_update(step);
     scene->prepare_render();
 
     auto module = context.begin_upload();
@@ -664,6 +685,39 @@ protected:
   // lets everything through but the 4% it reflects, tinted by `color`
   static auto clear_glass(glm::vec3 color) -> Material {
     return {.albedo_color = glm::vec4(color, 1.0f), .roughness_factor = 0.0f, .transmission_factor = 1.0f};
+  }
+
+  constexpr static auto ODD_SIZES = std::array{
+    glm::ivec2(1, 1),
+    glm::ivec2(3, 2),
+    glm::ivec2(17, 15),
+    glm::ivec2(333, 7),
+  };
+
+  // the pixel in the middle of a target of any size
+  auto draw_middle(glm::ivec2 size, const Timestep& step = App::get_timestep()) -> Pixel {
+    auto& context = App::get_rendercontext();
+    App::mod<AssetManager>().commit();
+    scene->runtime_update(step);
+    scene->prepare_render();
+    auto module = context.begin_upload();
+    EXPECT_TRUE(module);
+    const auto target = module->transient_image({
+      .extent = {static_cast<u32>(size.x), static_cast<u32>(size.y), 1},
+      .format = gir::Format::RGBA8Srgb,
+      .usage = gir::ImageUsage::ColorAttachment | gir::ImageUsage::TransferSrc | gir::ImageUsage::TransferDst,
+      .name = "scene target",
+    });
+    scene->get_renderer_instance()->render(*module, target, {}, size);
+    const auto copy = module->import_buffer(readback, gir::Access::None);
+    module->copy_image_to_buffer(target, copy).export_to(copy, gir::Access::HostRead);
+    EXPECT_TRUE(context.end_upload(std::move(*module)));
+
+    const auto middle = static_cast<usize>(size.y / 2 * size.x + size.x / 2);
+    auto pixel = Pixel{};
+    EXPECT_TRUE(readback.read(middle * sizeof(Pixel), pixel));
+
+    return pixel;
   }
 
   // a wall 10 units across the screen, and a small square in front of it that is only lit from the right
@@ -1182,30 +1236,10 @@ TEST_F(SceneLightingGPU, DrawsIntoTargetsOfAnySize) {
   rough_glass.roughness_factor = 1.0f;
   add_square("glass", {0.0f, 0.0f, -3.0f}, 3.0f, rough_glass);
   add_fog({.volumetric = true});
-  auto& context = App::get_rendercontext();
-  App::mod<AssetManager>().commit();
-  for (const auto size : {glm::ivec2(1, 1), glm::ivec2(3, 2), glm::ivec2(17, 15), glm::ivec2(333, 7)}) {
+  // the wall in the middle, all of it open
+  for (const auto size : ODD_SIZES) {
     SCOPED_TRACE(fmt::format("{}x{}", size.x, size.y));
-    scene->runtime_update(App::get_timestep());
-    scene->prepare_render();
-    auto module = context.begin_upload();
-    ASSERT_TRUE(module);
-    const auto target = module->transient_image({
-      .extent = {static_cast<u32>(size.x), static_cast<u32>(size.y), 1},
-      .format = gir::Format::RGBA8Srgb,
-      .usage = gir::ImageUsage::ColorAttachment | gir::ImageUsage::TransferSrc | gir::ImageUsage::TransferDst,
-      .name = "scene target",
-    });
-    scene->get_renderer_instance()->render(*module, target, {}, size);
-    const auto copy = module->import_buffer(readback, gir::Access::None);
-    module->copy_image_to_buffer(target, copy).export_to(copy, gir::Access::HostRead);
-    ASSERT_TRUE(context.end_upload(std::move(*module)));
-
-    // the wall in the middle, all of it open
-    const auto middle = static_cast<usize>(size.y / 2 * size.x + size.x / 2);
-    auto pixel = Pixel{};
-    EXPECT_TRUE(readback.read(middle * sizeof(Pixel), pixel));
-    EXPECT_GT(pixel[0], 100);
+    EXPECT_GT(draw_middle(size)[0], 100);
   }
 }
 
@@ -2214,5 +2248,490 @@ TEST_F(SceneLightingGPU, TheShadowViewsShowThePagesOfWhatIsLit) {
   frame = draw_frame();
   EXPECT_FALSE(is_near(frame.at(20, 20), BLACK));
   EXPECT_EQ(frame.at(2, 2), BLACK);
+}
+
+class SceneSpritesGPU : public SceneLightingGPU {
+protected:
+  void SetUp() override {
+    SceneLightingGPU::SetUp();
+    if (IsSkipped() || HasFatalFailure()) {
+      return;
+    }
+
+    add_sky({}, {});
+  }
+
+  auto add_sprite(std::string_view name, glm::vec3 position, f32 size, const Material& surface) -> flecs::entity {
+    auto entity = scene->create_entity(std::string(name));
+    entity.set<TransformComponent>({.position = position, .scale = glm::vec3(size)});
+    entity.set<SpriteComponent>({.material = create_material(surface)});
+
+    return entity;
+  }
+};
+
+TEST_F(SceneSpritesGPU, TheNearestSpriteIsInFront) {
+  add_sprite("near", {0.0f, 0.0f, -4.0f}, 2.0f, {.albedo_color = {0.0f, 1.0f, 0.0f, 1.0f}});
+  add_sprite("far", {0.0f, 0.0f, -8.0f}, 12.0f, {.albedo_color = OPAQUE_RED});
+  auto frame = draw_frame();
+  EXPECT_TRUE(is_near(frame.at(32, 32), GREEN));
+  EXPECT_TRUE(is_near(frame.at(16, 32), RED));
+  EXPECT_TRUE(is_near(frame.at(48, 32), RED));
+  EXPECT_TRUE(is_near(frame.at(2, 2), BLACK));
+
+  // it blends with both, and the mesh is between them
+  add_sprite("pane", {0.0f, 0.0f, -2.0f}, 2.0f, {.albedo_color = {0.0f, 0.0f, 1.0f, 0.5f}});
+  add_square("mesh", {-3.0f, 0.0f, -6.0f}, 3.0f, glowing({1.0f, 1.0f, 1.0f}, 1.0f));
+  frame = draw_frame();
+  EXPECT_NEAR(to_linear(frame.at(32, 32)[1]), 0.5f, 0.02f);
+  EXPECT_NEAR(to_linear(frame.at(32, 32)[2]), 0.5f, 0.02f);
+  EXPECT_TRUE(is_near(frame.at(12, 32), Pixel{255, 255, 255, 255}));
+  EXPECT_NEAR(to_linear(frame.at(20, 32)[0]), 0.5f, 0.02f);
+  EXPECT_NEAR(to_linear(frame.at(20, 32)[1]), 0.5f, 0.02f);
+  EXPECT_NEAR(to_linear(frame.at(44, 32)[0]), 0.5f, 0.02f);
+  EXPECT_NEAR(to_linear(frame.at(44, 32)[1]), 0.0f, 0.02f);
+}
+
+// what stands lower on the screen stands closer in a 2D game that is seen from above
+TEST_F(SceneSpritesGPU, TheLowestSpriteIsInFrontAtTheSameDistance) {
+  auto low = add_sprite("low", {0.0f, -0.25f, -4.0f}, 2.0f, {.albedo_color = {0.0f, 1.0f, 0.0f, 1.0f}});
+  add_sprite("high", {0.0f, 0.25f, -4.0f}, 2.0f, {.albedo_color = OPAQUE_RED});
+  EXPECT_TRUE(is_near(draw_frame().at(32, 32), GREEN));
+
+  // goes by where it is and not by where its parent has it
+  auto parent = scene->create_entity("parent");
+  parent.set<TransformComponent>({.position = {0.0f, -5.0f, 0.0f}});
+  auto lowest = add_sprite("lowest", {0.0f, 4.5f, -4.0f}, 2.0f, {.albedo_color = OPAQUE_BLUE});
+  lowest.child_of(parent);
+  EXPECT_TRUE(is_near(draw_frame().at(32, 32), BLUE));
+
+  lowest.destruct();
+  low.set<TransformComponent>({.position = {0.0f, 0.5f, -4.0f}, .scale = glm::vec3(2.0f)});
+  EXPECT_TRUE(is_near(draw_frame().at(32, 32), RED));
+}
+
+TEST_F(SceneSpritesGPU, ASpriteShowsAPartOfItsTexture) {
+  constexpr auto CLEAR = Pixel{255, 255, 255, 0};
+  constexpr auto COLUMNS = std::array{RED, GREEN, BLUE, CLEAR};
+  const auto texture = create_texture(VK_FORMAT_R8G8B8A8_SRGB, 4, 1, [&COLUMNS](u32 x, u32) -> Pixel {
+    return COLUMNS[x];
+  });
+  const auto surface = Material{
+    .sampling_mode = SamplingMode::NearestClamped,
+    .albedo_texture = texture.uuid(),
+  };
+  // two units, which are 16 pixels, for every column
+  auto sprite = add_sprite("sprite", {0.0f, 0.0f, -4.0f}, 8.0f, surface);
+  const auto expect_columns = [this](std::array<Pixel, 4> columns) -> void {
+    const auto frame = draw_frame();
+    for (auto i = 0_u32; i < columns.size(); i++) {
+      EXPECT_TRUE(is_near(frame.at(i * 16 + 8, 32), columns[i])) << "column " << i;
+    }
+  };
+  expect_columns({RED, GREEN, BLUE, BLACK});
+
+  auto component = SpriteComponent{.flip_x = true};
+  component.material = sprite.get<SpriteComponent>().material;
+  sprite.set<SpriteComponent>(component);
+  expect_columns({BLACK, BLUE, GREEN, RED});
+
+  // a frame a second
+  sprite.set<SpriteAnimationComponent>({.num_frames = 4, .fps = 1, .columns = 4, .frame_size = {1.0f, 1.0f}});
+  expect_columns({RED, RED, RED, RED});
+  for (auto i = 0; i < 6; i++) {
+    draw_frame(Timestep(250.0));
+  }
+  expect_columns({GREEN, GREEN, GREEN, GREEN});
+}
+
+class SceneParticlesGPU : public SceneSpritesGPU {
+protected:
+  // sets something of every particle to the same value
+  static auto add_output(ParticleGraph& graph, ParticleNodeType type, glm::vec4 value) -> void {
+    graph.add_node(type, {});
+    graph.nodes.back().params.assign({value});
+  }
+
+  // one that only emits what it is told to, as particles that are 1 unit wide and stay where they are
+  static auto create_system(glm::vec4 color, f32 lifetime = 1000.0f) -> ParticleSystem {
+    auto system = ParticleSystem{};
+    system.emitter.capacity = 16;
+    system.emitter.spawn_rate = 0.0f;
+    system.emitter.lifetime = glm::vec2(lifetime);
+    system.emitter.shape = ParticleEmissionShape::Point;
+    add_output(system.spawn_graph, ParticleNodeType::SetVelocity, {});
+    add_output(system.spawn_graph, ParticleNodeType::SetColor, color);
+
+    return system;
+  }
+
+  // adds a tenth of the light there is to every pixel, so that how bright one is tells how many there are
+  static auto create_countable_system(f32 lifetime = 1000.0f) -> ParticleSystem {
+    auto system = create_system({1.0f, 0.0f, 0.0f, 0.1f}, lifetime);
+    system.render.blend = ParticleBlendMode::Additive;
+
+    return system;
+  }
+
+  auto count_particles(const Frame& frame) -> f32 { return to_linear(frame.at(32, 32)[0]) * 10.0f; }
+
+  static auto load_system(const ParticleSystem& system) -> AssetHandle<ParticleSystem> {
+    const auto path = std::filesystem::temp_directory_path() /
+                      fmt::format("{}.oxparticle", UUID::generate_random().str());
+    EXPECT_TRUE(system.write(path));
+
+    auto& asset_man = App::mod<AssetManager>();
+    const auto uuid = asset_man.create_asset(AssetType::ParticleSystem, path);
+    EXPECT_TRUE(asset_man.load_asset(uuid));
+    std::filesystem::remove(path);
+
+    auto handle = AssetHandle<ParticleSystem>();
+    handle.take_over(uuid);
+
+    return handle;
+  }
+
+  auto add_emitter(glm::vec3 position, const ParticleSystem& system) -> flecs::entity {
+    auto entity = scene->create_entity("emitter", true);
+    entity.set<TransformComponent>({.position = position});
+    entity.set<ParticleSystemComponent>({.particle_system = load_system(system)});
+
+    return entity;
+  }
+};
+
+TEST_F(SceneParticlesGPU, ParticlesMoveUntilTheyDie) {
+  auto system = create_system(OPAQUE_RED, 2.0f);
+  add_output(system.spawn_graph, ParticleNodeType::SetVelocity, {2.0f, 0.0f, 0.0f, 0.0f});
+  auto emitter = add_emitter({0.0f, 0.0f, -4.0f}, system);
+  EXPECT_TRUE(is_near(draw_frame(Timestep(500.0)).at(32, 32), BLACK));
+
+  // 8 pixels are a unit there
+  scene->emit_particle_burst(emitter, 1);
+  auto frame = draw_frame(Timestep(500.0));
+  EXPECT_TRUE(is_near(frame.at(40, 32), RED));
+  EXPECT_TRUE(is_near(frame.at(33, 32), BLACK));
+  EXPECT_TRUE(is_near(frame.at(47, 32), BLACK));
+
+  // they stand still with the clock, and a burst waits for it too
+  scene->emit_particle_burst(emitter, 1);
+  frame = draw_frame();
+  EXPECT_TRUE(is_near(frame.at(33, 32), BLACK));
+  EXPECT_TRUE(is_near(frame.at(40, 32), RED));
+  EXPECT_TRUE(is_near(frame.at(47, 32), BLACK));
+
+  frame = draw_frame(Timestep(500.0));
+  EXPECT_TRUE(is_near(frame.at(48, 32), RED));
+  EXPECT_TRUE(is_near(frame.at(40, 32), RED));
+  EXPECT_TRUE(is_near(frame.at(33, 32), BLACK));
+
+  // the first one is over and the second one is about to be
+  frame = draw_frame(Timestep(1250.0));
+  EXPECT_TRUE(is_near(frame.at(60, 32), RED));
+  EXPECT_TRUE(is_near(frame.at(52, 32), BLACK));
+  frame = draw_frame(Timestep(500.0));
+  for (auto x = 0_u32; x < SIZE; x++) {
+    EXPECT_TRUE(is_near(frame.at(x, 32), BLACK)) << "column " << x;
+  }
+}
+
+TEST_F(SceneParticlesGPU, AnEmitterFillsUpAndStartsOver) {
+  auto system = create_countable_system(1.0f);
+  system.emitter.capacity = 4;
+  auto emitter = add_emitter({0.0f, 0.0f, -4.0f}, system);
+  for (auto i = 0; i < 10; i++) {
+    SCOPED_TRACE(i);
+    scene->emit_particle_burst(emitter, 3);
+    EXPECT_NEAR(count_particles(draw_frame(Timestep(400.0))), 3.0f, 0.2f);
+    scene->emit_particle_burst(emitter, 3);
+    EXPECT_NEAR(count_particles(draw_frame(Timestep(400.0))), 4.0f, 0.2f);
+    // the three of the first burst end, then the one there was still room for
+    EXPECT_NEAR(count_particles(draw_frame(Timestep(400.0))), 1.0f, 0.2f);
+    EXPECT_NEAR(count_particles(draw_frame(Timestep(400.0))), 0.0f, 0.2f);
+  }
+}
+
+TEST_F(SceneParticlesGPU, AnEmitterSpawnsAtItsRate) {
+  auto system = create_countable_system();
+  system.emitter.spawn_rate = 10.0f;
+  auto emitter = add_emitter({0.0f, 0.0f, -4.0f}, system);
+  EXPECT_NEAR(count_particles(draw_frame(Timestep(250.0))), 2.0f, 0.2f);
+  // the half ones of both frames are a whole one
+  EXPECT_NEAR(count_particles(draw_frame(Timestep(250.0))), 5.0f, 0.2f);
+
+  scene->stop_particles(emitter);
+  EXPECT_NEAR(count_particles(draw_frame(Timestep(250.0))), 5.0f, 0.2f);
+}
+
+TEST_F(SceneParticlesGPU, ParticlesKeepToTheirEmitter) {
+  auto system = create_system({1.0f, 1.0f, 1.0f, 1.0f});
+  system.parameters.push_back({.name = "color", .default_value = OPAQUE_RED});
+  auto& graph = system.spawn_graph;
+  const auto parameter = graph.add_node(ParticleNodeType::ReadParameter, {});
+  graph.add_link(parameter, graph.add_node(ParticleNodeType::SetColor, {}), 0);
+  const auto handle = load_system(system);
+  const auto add = [this, &handle](f32 x) -> flecs::entity {
+    auto entity = scene->create_entity("emitter", true);
+    entity.set<TransformComponent>({.position = {x, 0.0f, -4.0f}});
+    auto component = ParticleSystemComponent{};
+    component.particle_system = handle;
+    entity.set<ParticleSystemComponent>(component);
+
+    return entity;
+  };
+
+  auto left = add(-2.0f);
+  auto right = add(2.0f);
+  EXPECT_TRUE(scene->set_particle_parameter(right, "color", OPAQUE_BLUE));
+  const auto expect_colors = [this](Pixel left_color, Pixel middle_color, Pixel right_color) -> void {
+    const auto frame = draw_frame(Timestep(10.0));
+    EXPECT_TRUE(is_near(frame.at(16, 32), left_color));
+    EXPECT_TRUE(is_near(frame.at(32, 32), middle_color));
+    EXPECT_TRUE(is_near(frame.at(48, 32), right_color));
+  };
+  scene->emit_particle_burst(left, 1);
+  scene->emit_particle_burst(right, 1);
+  expect_colors(RED, BLACK, BLUE);
+
+  // the others start over when one comes or goes
+  auto middle = add(0.0f);
+  EXPECT_TRUE(scene->set_particle_parameter(middle, "color", glm::vec4(0.0f, 1.0f, 0.0f, 1.0f)));
+  for (auto entity : {left, middle, right}) {
+    scene->emit_particle_burst(entity, 1);
+  }
+  expect_colors(RED, GREEN, BLUE);
+  left.destruct();
+  scene->emit_particle_burst(right, 1);
+  expect_colors(BLACK, BLACK, BLUE);
+}
+
+// more of them than a group of the sort has, all in one spot of the screen
+TEST_F(SceneParticlesGPU, TheNearestParticleIsInFront) {
+  auto system = create_system({1.0f, 1.0f, 1.0f, 1.0f});
+  system.emitter.capacity = 1000;
+  system.emitter.shape = ParticleEmissionShape::Box;
+  system.emitter.shape_size = {0.0f, 0.0f, 2.0f};
+  // bluer from 0 at -8 to 1 at -4
+  auto& graph = system.spawn_graph;
+  const auto position = graph.add_node(ParticleNodeType::ReadPosition, {});
+  const auto color = graph.add_node(ParticleNodeType::MultiplyAdd, {});
+  graph.nodes.back().params = {glm::vec4(), glm::vec4(0.0f, 0.0f, 0.25f, 0.0f), glm::vec4(0.0f, 0.0f, 2.0f, 1.0f)};
+  graph.add_link(position, color, 0);
+  graph.add_link(color, graph.add_node(ParticleNodeType::SetColor, {}), 0);
+  auto emitter = add_emitter({0.0f, 0.0f, -6.0f}, system);
+
+  scene->emit_particle_burst(emitter, 700);
+  EXPECT_GT(to_linear(draw_frame(Timestep(1.0)).at(32, 32)[2]), 0.95f);
+  scene->emit_particle_burst(emitter, 100);
+  EXPECT_GT(to_linear(draw_frame(Timestep(1.0)).at(32, 32)[2]), 0.95f);
+
+  // from the other side
+  camera.set<TransformComponent>({
+    .position = {0.0f, 0.0f, -12.0f},
+    .rotation = glm::angleAxis(glm::pi<f32>(), glm::vec3(0.0f, 1.0f, 0.0f)),
+  });
+  EXPECT_LT(to_linear(draw_frame(Timestep(1.0)).at(32, 32)[2]), 0.05f);
+
+  // all of them are drawn without the sort too
+  scene->renderer_cvar.cvar_particle_sort.set(0);
+  const auto unsorted = draw_frame(Timestep(1.0));
+  EXPECT_FALSE(is_near(unsorted.at(32, 32), BLACK, 0));
+}
+
+TEST_F(SceneParticlesGPU, EveryParticleIsDrawn) {
+  auto system = create_countable_system();
+  system.emitter.capacity = 600;
+  system.spawn_graph.nodes.back().params.assign({glm::vec4(1.0f / 255.0f, 0.0f, 0.0f, 1.0f)});
+  for (const auto is_sorted : {false, true}) {
+    SCOPED_TRACE(is_sorted);
+    system.render.sort = is_sorted;
+    auto emitter = add_emitter({0.0f, 0.0f, -4.0f}, system);
+    // half floats round a little of every one away
+    scene->emit_particle_burst(emitter, 90);
+    EXPECT_NEAR(to_linear(draw_frame(Timestep(1.0)).at(32, 32)[0]), 90.0f / 255.0f, 0.01f);
+    scene->emit_particle_burst(emitter, 90);
+    EXPECT_NEAR(to_linear(draw_frame(Timestep(1.0)).at(32, 32)[0]), 180.0f / 255.0f, 0.02f);
+    emitter.destruct();
+  }
+}
+
+TEST_F(SceneParticlesGPU, ParticlesChangeAsTheyAge) {
+  auto system = create_system(OPAQUE_RED, 1.0f);
+  // not the first row, to see that it is told apart from the curves
+  system.curves.push_back({});
+  system.gradients.push_back({.keys = {{0.0f, OPAQUE_RED}, {1.0f, OPAQUE_BLUE}}});
+  auto& graph = system.update_graph;
+  const auto age = graph.add_node(ParticleNodeType::ReadAge, {});
+  const auto color = graph.add_node(ParticleNodeType::Gradient, {});
+  graph.add_link(age, color, 0);
+  graph.add_link(color, graph.add_node(ParticleNodeType::SetColor, {}), 0);
+  auto emitter = add_emitter({0.0f, 0.0f, -4.0f}, system);
+  scene->emit_particle_burst(emitter, 1);
+  for (const auto age_after : {0.25f, 0.5f, 0.75f}) {
+    const auto pixel = draw_frame(Timestep(250.0)).at(32, 32);
+    EXPECT_NEAR(to_linear(pixel[0]), 1.0f - age_after, 0.03f);
+    EXPECT_NEAR(to_linear(pixel[2]), age_after, 0.03f);
+  }
+}
+
+TEST_F(SceneParticlesGPU, UpdateGraphsStopWithTheClock) {
+  auto system = create_system(OPAQUE_RED);
+  add_output(system.update_graph, ParticleNodeType::AddPosition, {1.0f, 0.0f, 0.0f, 0.0f});
+  auto emitter = add_emitter({0.0f, 0.0f, -4.0f}, system);
+  scene->emit_particle_burst(emitter, 1);
+  EXPECT_TRUE(is_near(draw_frame(Timestep(1.0)).at(40, 32), RED));
+  for (auto i = 0; i < 3; i++) {
+    EXPECT_TRUE(is_near(draw_frame().at(40, 32), RED));
+  }
+
+  // one more step moves it by 8 more pixels
+  const auto frame = draw_frame(Timestep(1.0));
+  EXPECT_TRUE(is_near(frame.at(48, 32), RED));
+  EXPECT_TRUE(is_near(frame.at(40, 32), BLACK));
+}
+
+TEST_F(SceneParticlesGPU, WhatIsInFrontHidesParticles) {
+  add_square("wall", {-2.0f, 0.0f, -5.0f}, 2.0f, glowing({0.0f, 1.0f, 0.0f}, 1.0f));
+  auto system = create_system(OPAQUE_RED);
+  add_output(system.spawn_graph, ParticleNodeType::SetSize, glm::vec4(3.0f));
+  auto far = add_emitter({0.0f, 0.0f, -6.0f}, system);
+  scene->emit_particle_burst(far, 1);
+  auto frame = draw_frame(Timestep(1.0));
+  EXPECT_TRUE(is_near(frame.at(28, 32), GREEN));
+  EXPECT_TRUE(is_near(frame.at(36, 32), RED));
+
+  // half of the distance from the wall to where it is all there
+  system.render.soft_particle_distance = 1.0f;
+  auto near = add_emitter({0.0f, 0.0f, -4.5f}, system);
+  scene->emit_particle_burst(near, 1);
+  frame = draw_frame(Timestep(1.0));
+  EXPECT_NEAR(to_linear(frame.at(30, 32)[0]), 0.5f, 0.03f);
+  EXPECT_NEAR(to_linear(frame.at(30, 32)[1]), 0.5f, 0.03f);
+  EXPECT_TRUE(is_near(frame.at(36, 32), RED));
+}
+
+TEST_F(SceneParticlesGPU, ParticlesBounceOffWhatTheCameraSees) {
+  add_square("wall", {0.0f, 0.0f, -5.0f}, 5.0f, glowing({0.0f, 1.0f, 0.0f}, 1.0f));
+  auto system = create_system(OPAQUE_RED);
+  add_output(system.spawn_graph, ParticleNodeType::SetVelocity, {0.0f, 0.0f, -1.0f, 0.0f});
+  for (const auto has_collision : {false, true}) {
+    SCOPED_TRACE(has_collision);
+    system.render.depth_collision = has_collision;
+    auto emitter = add_emitter({0.0f, 0.0f, -4.5f}, system);
+    scene->emit_particle_burst(emitter, 1);
+    EXPECT_TRUE(is_near(draw_frame(Timestep(100.0)).at(32, 32), RED));
+    auto frame = Frame();
+    for (auto i = 0; i < 9; i++) {
+      frame = draw_frame(Timestep(100.0));
+    }
+    EXPECT_TRUE(is_near(frame.at(32, 32), has_collision ? RED : GREEN));
+    emitter.destruct();
+  }
+}
+
+TEST_F(SceneParticlesGPU, ParticlesAreFogged) {
+  add_square("wall", {0.0f, 0.0f, -10.0f}, 10.0f, glowing({}, 1.0f));
+  auto fog = add_fog(EVEN_FOG);
+  add_sky({}, glm::vec3(1.0f));
+  auto system = create_system(OPAQUE_RED);
+  const auto blended = add_emitter({-1.0f, 0.0f, -5.0f}, system);
+  system.render.blend = ParticleBlendMode::Additive;
+  const auto additive = add_emitter({1.0f, 0.0f, -5.0f}, system);
+  scene->emit_particle_burst(blended, 1);
+  scene->emit_particle_burst(additive, 1);
+  for (const auto is_volumetric : {false, true}) {
+    SCOPED_TRACE(is_volumetric);
+    auto component = EVEN_FOG;
+    component.volumetric = is_volumetric;
+    fog.set<HeightFogComponent>(component);
+    const auto frame = draw_frame(Timestep(1.0));
+    const auto left = frame.at(25, 32);
+    EXPECT_NEAR(to_linear(left[0]), 0.5f, 0.03f);
+    EXPECT_NEAR(to_linear(left[2]), 0.5f, 0.03f);
+    // half of its light gets here, and all of the fog in front of the wall
+    const auto right = frame.at(39, 32);
+    EXPECT_NEAR(to_linear(right[0]), 0.5f, 0.03f);
+    EXPECT_NEAR(to_linear(right[2]), 0.75f, 0.03f);
+  }
+}
+
+TEST_F(SceneParticlesGPU, ParticlesCanBeMeshes) {
+  const auto model = create_square_model(0.5f, create_material({}).uuid());
+  const auto material = create_material({.albedo_color = {0.0f, 1.0f, 0.0f, 1.0f}});
+  auto system = create_system({1.0f, 1.0f, 1.0f, 1.0f});
+  system.render.render_mode = ParticleRenderMode::Mesh;
+  system.render.mesh = model.uuid();
+  system.render.material = material.uuid();
+  add_output(system.spawn_graph, ParticleNodeType::SetSize, glm::vec4(2.0f));
+  const auto left = add_emitter({-2.0f, 0.0f, -4.0f}, system);
+  const auto right = add_emitter({2.0f, 0.0f, -4.0f}, system);
+  const auto billboard = add_emitter({0.0f, 0.0f, -4.0f}, create_system(OPAQUE_RED));
+  for (const auto entity : {left, right, billboard}) {
+    scene->emit_particle_burst(entity, 1);
+  }
+
+  // what faces to the side is a little darker than what faces up
+  const auto frame = draw_frame(Timestep(1.0));
+  for (const auto x : {10_u32, 16_u32, 22_u32, 42_u32, 48_u32, 54_u32}) {
+    EXPECT_NEAR(to_linear(frame.at(x, 32)[1]), 0.8f, 0.02f) << "column " << x;
+    EXPECT_LE(frame.at(x, 32)[0], 3) << "column " << x;
+  }
+  EXPECT_TRUE(is_near(frame.at(32, 32), RED));
+  EXPECT_TRUE(is_near(frame.at(26, 32), BLACK));
+  EXPECT_TRUE(is_near(frame.at(38, 32), BLACK));
+}
+
+// a module of its own goes on from the frame before it, and the frame after goes on from that
+TEST_F(SceneParticlesGPU, DrawsInUploadModulesOfAnySize) {
+  add_sprite("sprite", {0.0f, 0.0f, -8.0f}, 40.0f, {.albedo_color = {0.0f, 0.5f, 0.0f, 1.0f}});
+  auto system = create_countable_system();
+  system.render.sort = true;
+  system.render.depth_collision = true;
+  system.render.soft_particle_distance = 0.1f;
+  add_output(system.spawn_graph, ParticleNodeType::SetSize, glm::vec4(40.0f));
+  auto emitter = add_emitter({0.0f, 0.0f, -4.0f}, system);
+  auto count = 0.0f;
+  for (const auto size : ODD_SIZES) {
+    SCOPED_TRACE(fmt::format("{}x{}", size.x, size.y));
+    scene->emit_particle_burst(emitter, 1);
+    const auto pixel = draw_middle(size, Timestep(10.0));
+    count += 1.0f;
+    EXPECT_NEAR(to_linear(pixel[0]) * 10.0f, count, 0.3f);
+    EXPECT_NEAR(to_linear(pixel[1]), 0.5f, 0.02f);
+
+    scene->emit_particle_burst(emitter, 1);
+    count += 1.0f;
+    EXPECT_NEAR(count_particles(draw_frame(Timestep(10.0))), count, 0.3f);
+  }
+}
+
+// every one of them goes on from what the one before it is still writing
+TEST_F(SceneParticlesGPU, FramesGoOnWithoutWaitingForEachOther) {
+  add_sprite("sprite", {0.0f, 0.0f, -8.0f}, 40.0f, {.albedo_color = {0.0f, 0.5f, 0.0f, 1.0f}});
+  auto system = create_countable_system(0.35f);
+  system.emitter.spawn_rate = 10.0f;
+  add_emitter({0.0f, 0.0f, -4.0f}, system);
+  for (auto i = 0; i < 20; i++) {
+    submit_frame(Timestep(100.0), false);
+  }
+
+  // one is born every frame and lives for three of them
+  EXPECT_NEAR(count_particles(draw_frame(Timestep(100.0))), 3.0f, 0.3f);
+}
+
+TEST_F(SceneParticlesGPU, ParticlesStandStillWhileTheyArentDrawn) {
+  auto system = create_countable_system();
+  system.emitter.spawn_rate = 10.0f;
+  add_emitter({0.0f, 0.0f, -4.0f}, system);
+  EXPECT_NEAR(count_particles(draw_frame(Timestep(100.0))), 1.0f, 0.2f);
+
+  auto& cvar = scene->renderer_cvar;
+  cvar.cvar_particles_enable.set(0);
+  EXPECT_NEAR(count_particles(draw_frame(Timestep(100.0))), 0.0f, 0.2f);
+  cvar.cvar_particles_enable.set(1);
+  cvar.cvar_debug_view.set(std::to_underlying(GPU::DebugView::Albedo));
+  EXPECT_EQ(draw_frame(Timestep(100.0)).at(32, 32), BLACK);
+  cvar.cvar_debug_view.set(std::to_underlying(GPU::DebugView::None));
+  EXPECT_NEAR(count_particles(draw_frame(Timestep(100.0))), 2.0f, 0.2f);
 }
 } // namespace ox

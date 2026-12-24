@@ -12,8 +12,10 @@
 #include "Render/Passes/DebugShapes.hpp"
 #include "Render/Passes/Fog.hpp"
 #include "Render/Passes/Lighting.hpp"
+#include "Render/Passes/Particles.hpp"
 #include "Render/Passes/PostProcess.hpp"
 #include "Render/Passes/Shadows.hpp"
+#include "Render/Passes/Sprites.hpp"
 #include "Scene/SceneGPU.hpp"
 
 // repeating the alias avoids dragging flecs.h into every consumer of this header
@@ -126,6 +128,11 @@ private:
   // empty while nothing is occluded
   option<GPU::VBGTAOSettings> ambient_occlusion = nullopt;
 
+  Sprites sprites = {};
+  // without emitters in a frame that doesn't draw them, and then they stand still
+  Particles particles = {};
+  bool has_warned_particle_memory = false;
+
   PostProcess post_process = {};
   // made once a scene has color grading
   ColorGradingLut color_grading_lut = {};
@@ -147,6 +154,8 @@ private:
   auto update_contact_shadows(this RendererInstance& self, const RendererCVar& cvar) -> void;
   auto update_shadows(this RendererInstance& self, const RendererInstanceUpdateInfo& info, const RendererCVar& cvar)
     -> void;
+  auto update_sprites(this RendererInstance& self) -> void;
+  auto update_particles(this RendererInstance& self, const RendererCVar& cvar) -> void;
   auto update_debug_shapes(this RendererInstance& self, const RendererCVar& cvar) -> void;
   // the scene itself or the debug view of it, without anything over it. Leaves the depth of what is opaque in
   // `visbuffer`

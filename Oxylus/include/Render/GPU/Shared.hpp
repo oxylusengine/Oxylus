@@ -1013,7 +1013,6 @@ OX_CONST u32 RENDER_FLAGS_2D_NONE = 0;
 OX_CONST u32 RENDER_FLAGS_2D_SORT_Y = 1u << 0u;
 OX_CONST u32 RENDER_FLAGS_2D_FLIP_X = 1u << 1u;
 
-// also the sprite vertex input, one attribute per field
 struct SpriteGPUData {
   u32 material_id16_ypos16 = 0;
   u32 flags16_distance16 = 0;
