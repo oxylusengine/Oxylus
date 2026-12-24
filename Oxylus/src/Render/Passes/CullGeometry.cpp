@@ -154,6 +154,7 @@ auto cull_triangles(
     .begin_compute(
       {{meshlets.cull_triangles_command, gir::Access::IndirectRead},
        {scene.meshes, gir::Access::ComputeRead},
+       {scene.skinned_vertices, gir::Access::ComputeRead},
        {scene.mesh_instances, gir::Access::ComputeRead},
        {meshes.meshlet_instances, gir::Access::ComputeRead},
        {meshes.counts, gir::Access::ComputeRead},

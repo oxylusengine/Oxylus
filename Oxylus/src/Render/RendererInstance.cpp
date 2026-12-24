@@ -5,6 +5,7 @@
 #include <array>
 #include <cmath>
 #include <gir/gir.hpp>
+#include <glm/ext/vector_uint4_sized.hpp>
 #include <glm/gtc/packing.hpp>
 #include <glm/gtc/quaternion.hpp>
 #include <utility>
@@ -377,6 +378,7 @@ static auto draw_visbuffer(
        {visible.meshlet_instances, gir::Access::VertexRead},
        {scene.camera, gir::Access::VertexUniformRead | gir::Access::FragmentUniformRead},
        {scene.meshes, gir::Access::VertexRead},
+       {scene.skinned_vertices, gir::Access::VertexRead},
        {scene.mesh_instances, gir::Access::VertexRead},
        {scene.transforms, gir::Access::VertexRead},
        {scene.materials, gir::Access::FragmentRead}}
@@ -444,6 +446,7 @@ static auto decode_visbuffer(
        {visbuffer.meshlet_instances, gir::Access::FragmentRead},
        {scene.camera, gir::Access::FragmentUniformRead},
        {scene.meshes, gir::Access::FragmentRead},
+       {scene.skinned_vertices, gir::Access::FragmentRead},
        {scene.mesh_instances, gir::Access::FragmentRead},
        {scene.transforms, gir::Access::FragmentRead},
        {scene.previous_transforms, gir::Access::FragmentRead},
@@ -534,6 +537,7 @@ RendererInstance::~RendererInstance() {
   render_context.free(debug_shapes.buffer);
   particles.destroy();
   shadow_maps.destroy();
+  skinning.destroy();
 }
 
 auto RendererInstance::update_camera(this RendererInstance& self, const RendererCVar& cvar) -> void {
@@ -926,6 +930,70 @@ auto RendererInstance::update_lens_effects(this RendererInstance& self) -> void 
   });
 }
 
+auto RendererInstance::update_skinning(this RendererInstance& self, const RendererInstanceUpdateInfo& info) -> void {
+  ZoneScoped;
+
+  auto& skinning = self.skinning;
+  auto& render_context = App::get_rendercontext();
+  // jobs that are still here were never drawn, and what a dropped frame did never happened
+  const auto is_dropped = skinning.skinned_frame != 0 && render_context.last_dropped_frame >= skinning.skinned_frame;
+  skinning.is_stale |= !skinning.jobs.empty() || is_dropped;
+  skinning.jobs.clear();
+  skinning.vertex_count = info.skinned_vertex_total;
+  if (skinning.vertex_count == 0) {
+    return;
+  }
+
+  if (!skinning.create()) {
+    if (!self.has_warned_skinning_memory) {
+      OX_LOG_ERROR("Failed to allocate {} skinned vertices, their meshes don't move.", skinning.vertex_count);
+      self.has_warned_skinning_memory = true;
+    }
+
+    skinning.vertex_count = 0;
+    return;
+  }
+
+  // the ones without a skeleton stay the way they were made until it has loaded
+  const auto is_posed = [&skinning](const SkinnedMeshInstance& skinned) -> bool {
+    return skinned.bone_count != 0 && (skinning.is_stale || skinned.needs_skinning);
+  };
+  if (std::ranges::none_of(info.skinned_mesh_instances, is_posed)) {
+    return;
+  }
+
+  // all of the bones, as most of what is animated moves every frame
+  const auto bones = std::span<const GPU::SkinningTransform>(info.skinning_transforms);
+  if (!upload_array(render_context, skinning.bones, bones, {}, true, "bones")) {
+    skinning.is_stale = true;
+    return;
+  }
+
+  const auto positions = render_context.device_address(skinning.vertices);
+  const auto normals = positions + skinning.normals_offset();
+  auto group_count = 0_u32;
+  for (const auto& skinned : info.skinned_mesh_instances) {
+    if (!is_posed(skinned)) {
+      continue;
+    }
+
+    auto& mesh_instance = info.gpu_mesh_instances[skinned.gpu_instance_index];
+    mesh_instance.skinned_vertex_positions = positions + skinned.vertex_offset * sizeof(glm::u16vec4);
+    mesh_instance.skinned_vertex_normals = normals + skinned.vertex_offset * sizeof(u32);
+    skinning.jobs.push_back({
+      .mesh_instance_index = skinned.gpu_instance_index,
+      .vertex_offset = skinned.vertex_offset,
+      .bone_offset = skinned.bone_offset,
+      .vertex_count = skinned.vertex_count,
+      .bone_count = skinned.bone_count,
+      .first_group = group_count,
+    });
+    group_count += (skinned.vertex_count + GPU::SKIN_GROUP_SIZE - 1) / GPU::SKIN_GROUP_SIZE;
+  }
+
+  skinning.is_stale = false;
+}
+
 auto RendererInstance::upload_scene(this RendererInstance& self, const RendererInstanceUpdateInfo& info) -> bool {
   ZoneScoped;
   memory::ScopedStack stack;
@@ -937,8 +1005,11 @@ auto RendererInstance::upload_scene(this RendererInstance& self, const RendererI
   std::ranges::transform(info.dirty_transform_ids, dirty_transforms.begin(), [](GPU::TransformID id) -> u32 {
     return SlotMap_decode_id(id).index;
   });
-  const auto dirty_instances = stack.alloc<u32>(info.changed_mesh_instance_indices.size());
-  std::ranges::copy(info.changed_mesh_instance_indices, dirty_instances.begin());
+  // a new pose changes the bounds of its instances too
+  const auto& skin_jobs = self.skinning.jobs;
+  const auto dirty_instances = stack.alloc<u32>(info.changed_mesh_instance_indices.size() + skin_jobs.size());
+  const auto changed_end = std::ranges::copy(info.changed_mesh_instance_indices, dirty_instances.begin()).out;
+  std::ranges::transform(skin_jobs, changed_end, &GPU::SkinJob::mesh_instance_index);
 
   return upload_array<GPU::Transforms>(
            render_context,
@@ -1277,6 +1348,7 @@ auto RendererInstance::update(
   self.max_meshlet_instance_count = info.max_meshlet_instance_count;
   // what loaded after the renderer's own update, like the model of a thumbnail, isn't in the buffer yet
   App::mod<Renderer>().sync_materials();
+  self.update_skinning(info);
   self.is_uploaded = self.upload_scene(info);
   self.has_geometry = self.is_uploaded && info.mesh_instance_count != 0 && info.max_meshlet_instance_count != 0 &&
                       !App::mod<Renderer>().materials_buffer.is_null();
@@ -1373,6 +1445,9 @@ auto RendererInstance::draw_scene(
       .has_blend_materials = self.has_blend_materials,
       .has_refractor_materials = self.has_refractor_materials,
     };
+    scene.skinned_vertices = self.skinning.vertex_count != 0
+                               ? skin_vertices(module, render_context, self.skinning, scene)
+                               : scene.meshes;
     auto cull_camera = self.cull_camera;
     cull_camera.resolution = camera.resolution;
     cull_camera.mesh_instance_count = scene.mesh_instance_count;

@@ -83,12 +83,13 @@ Every include in `Oxylus/include/` is paid by every user of the library. Forward
 - ResourceCompiler has its own copy of the engine's statics. Report through `Session` diagnostics there, never
   `OX_LOG_*` or `App`.
 
-**Rendering** (being rewritten on [gir](https://github.com/exdal/gir), scenes draw lit meshes with shadows, glass,
-water, fog, sprites and particles so far, old passes are in git history)
+**Rendering** (being rewritten on [gir](https://github.com/exdal/gir), scenes draw static and skinned meshes with
+shadows, glass, water, fog, sprites and particles so far, old passes are in git history)
 - A frame is one `gir::Module` recorded from scratch. Its value IDs die with it, never store one.
 - Write a pass as one chain from `begin_rendering` or `begin_compute` to `.end_rendering()` or `.end_compute()`. gir
   drops a pass that is never ended.
-- A pass declares the `gir::Access` of everything it touches, buffers read through device addresses included.
+- A pass declares the `gir::Access` of everything it touches, buffers read through device addresses included. One that
+  reads vertices declares `SceneValues::skinned_vertices` next to `meshes`.
 - Hand persistent resources back with `RenderContext::leave_at`, and free them with `RenderContext::free`. One that only
   compute writes is imported at the access it was last used at instead, which upload modules can do too.
 - Bind only what the shader declares. gir drops the whole frame over an extra binding, without a message.

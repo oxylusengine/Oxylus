@@ -77,7 +77,7 @@ auto accumulate_blended_surfaces(
   const auto no_probes = scene.materials;
   const auto no_atlas = sky.transmittance;
 
-  auto accesses = ankerl::svector<gir::ResourceAccess, 27>{
+  auto accesses = ankerl::svector<gir::ResourceAccess, 28>{
     {layers.back.accumulation, gir::Access::ColorRW},
     {layers.back.revealage, gir::Access::ColorRW},
     {depth, gir::Access::DepthStencilRead | gir::Access::FragmentSampled},
@@ -86,6 +86,7 @@ auto accumulate_blended_surfaces(
     {visible.meshlet_instances, gir::Access::VertexRead},
     {scene.camera, gir::Access::VertexUniformRead | gir::Access::FragmentUniformRead},
     {scene.meshes, gir::Access::VertexRead},
+    {scene.skinned_vertices, gir::Access::VertexRead},
     {scene.mesh_instances, gir::Access::VertexRead},
     {scene.transforms, gir::Access::VertexRead},
     {scene.materials, gir::Access::FragmentRead},
@@ -257,6 +258,7 @@ auto draw_refractors(
        {no_reflections, gir::Access::FragmentSampled},
        {scene.camera, gir::Access::FragmentUniformRead},
        {scene.meshes, gir::Access::FragmentRead},
+       {scene.skinned_vertices, gir::Access::FragmentRead},
        {scene.mesh_instances, gir::Access::FragmentRead},
        {scene.transforms, gir::Access::FragmentRead},
        {scene.materials, gir::Access::FragmentRead},

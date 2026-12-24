@@ -295,6 +295,14 @@ static auto find_skin_skeleton(flecs::entity node) -> UUID {
   return result;
 }
 
+// around both boxes
+static auto merge_bounds(const GPU::MeshBounds& left, const GPU::MeshBounds& right) -> GPU::MeshBounds {
+  auto merged = AABB::from_bounds(left.aabb_center, left.aabb_extent);
+  merged.merge(AABB::from_bounds(right.aabb_center, right.aabb_extent));
+
+  return {.aabb_center = merged.get_center(), .aabb_extent = merged.get_size()};
+}
+
 // a skinned mesh draws with its animator's transform, so once it has none it goes back to its own
 static auto unlink_skinned_mesh(Scene& scene, flecs::entity entity) -> void {
   const auto instance_it = scene.entity_to_mesh_instance_map.find(entity);
@@ -314,6 +322,7 @@ static auto unlink_skinned_mesh(Scene& scene, flecs::entity entity) -> void {
   ) {
     mesh_instance->transform_id = transform_it->second;
   }
+  scene.dirty_mesh_instances.push_back(instance_it->second);
   scene.meshes_dirty = true;
 }
 
@@ -402,6 +411,22 @@ static auto queue_removed_mesh_bounds(Scene& scene, const AABB& baked_aabb, cons
   queue_removed_mesh_bounds(scene, baked_aabb.get_transformed(transform.world));
   if (transform.previous_world != transform.world) {
     queue_removed_mesh_bounds(scene, baked_aabb.get_transformed(transform.previous_world));
+  }
+}
+
+// the same for everything a skeleton bends, whose shadows went where its last pose put them
+static auto queue_removed_pose_bounds(Scene& scene, flecs::entity animator) -> void {
+  const auto instance_it = scene.entity_to_animation_instance_map.find(animator);
+  const auto transform_id = scene.get_entity_transform_id(animator);
+  if (instance_it == scene.entity_to_animation_instance_map.end() || !transform_id) {
+    return;
+  }
+
+  const auto* instance = scene.animation_instances.slot(instance_it->second);
+  const auto* transform = scene.get_entity_transform(*transform_id);
+  if (instance != nullptr && transform != nullptr && instance->drawn_bounds) {
+    const auto& bounds = *instance->drawn_bounds;
+    queue_removed_mesh_bounds(scene, AABB::from_bounds(bounds.aabb_center, bounds.aabb_extent), *transform);
   }
 }
 
@@ -1215,6 +1240,10 @@ auto Scene::init(this Scene& self, const std::string& name) -> void {
       const auto entity = it.entity(i);
       if (!self.detach_mesh(entity) || !mc.cast_shadows || self.tearing_down) {
         return;
+      }
+
+      if (const auto animator = find_animator_entity(entity)) {
+        queue_removed_pose_bounds(self, animator);
       }
 
       const GPU::Transforms* transform = nullptr;
@@ -2100,7 +2129,6 @@ auto Scene::prepare_render(this Scene& self) -> void {
     // refresh the culling bounds of every skinned instance and force the shadow cache to notice
     // them, because a character animating in place never moves its entity transform so nothing
     // else would invalidate its cached pages
-    auto any_skinned_advanced = false;
     {
       auto cached_model_id = ModelID::Invalid;
       auto cached_model = AssetView<Model>();
@@ -2113,7 +2141,12 @@ auto Scene::prepare_render(this Scene& self) -> void {
           continue;
         }
 
-        gpu_mesh_instances[skinned.gpu_instance_index].skinned_bounds = animation_instance->bounds;
+        // cached shadows are cleared by these bounds, so they have to reach around the last pose as well
+        auto& gpu_mesh_instance = gpu_mesh_instances[skinned.gpu_instance_index];
+        gpu_mesh_instance.skinned_bounds = merge_bounds(
+          animation_instance->drawn_bounds.value_or(gpu_meshes[gpu_mesh_instance.mesh_index].bounds),
+          animation_instance->bounds
+        );
         skinned.bone_offset = animation_instance->bone_offset;
         skinned.bone_count = animation_instance->bone_count;
         skinned.pose_advanced = animation_instance->advanced;
@@ -2141,7 +2174,6 @@ auto Scene::prepare_render(this Scene& self) -> void {
         skinned.is_skinned_from_ready_mesh = is_mesh_ready;
 
         if (animation_instance->advanced) {
-          any_skinned_advanced = true;
           if (gpu_mesh_instances[skinned.gpu_instance_index].flags & GPU::MeshInstanceFlag::CastShadows) {
             dirty_mesh_instance_gpu_indices[dirty_mesh_instance_count++] = skinned.gpu_instance_index;
           }
@@ -2152,7 +2184,10 @@ auto Scene::prepare_render(this Scene& self) -> void {
       // still reaches the GPU. One animator can drive several meshes, hence after the whole loop
       for (const auto& skinned : self.skinned_mesh_instances) {
         if (auto* animation_instance = self.animation_instances.slot(skinned.animation_instance_id)) {
-          animation_instance->advanced = false;
+          if (animation_instance->advanced) {
+            animation_instance->advanced = false;
+            animation_instance->drawn_bounds = animation_instance->bounds;
+          }
         }
       }
     }
@@ -2172,7 +2207,6 @@ auto Scene::prepare_render(this Scene& self) -> void {
       .mesh_instance_count = self.gpu_mesh_instance_count,
       .max_meshlet_instance_count = self.max_meshlet_instance_count,
       .meshes_dirty = meshes_were_dirty,
-      .skinned_mesh_instances_dirty = any_skinned_advanced,
       .dirty_transform_ids = transform_upload_ids,
       .gpu_transforms = self.transforms.slots_unsafe(),
       .gpu_meshes = gpu_meshes,
@@ -3111,6 +3145,8 @@ auto Scene::detach_animator(this Scene& self, flecs::entity entity) -> bool {
     return false;
   }
 
+  queue_removed_pose_bounds(self, entity);
+
   // a destroyed slot keeps its element until the slot is reused, handles and all, so they go back now
   if (auto* instance = self.animation_instances.slot(instance_it->second)) {
     *instance = AnimationInstance{};
@@ -3447,6 +3483,9 @@ auto Scene::attach_mesh(
       if (old_model && old_transform) {
         const auto old_aabb = get_mesh_aabb(*old_model.value, old_instance->mesh_node_index);
         queue_removed_mesh_bounds(self, old_aabb, *old_transform);
+      }
+      if (old_instance->animator_entity != 0) {
+        queue_removed_pose_bounds(self, self.world.entity(old_instance->animator_entity));
       }
     }
 

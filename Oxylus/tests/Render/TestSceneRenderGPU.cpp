@@ -10,6 +10,9 @@
 #include <vector>
 
 #include "../GPUTest.hpp"
+#include "Animation/AnimationClip.hpp"
+#include "Animation/BoneTransform.hpp"
+#include "Animation/Skeleton.hpp"
 #include "Asset/AssetFile.hpp"
 #include "Asset/AssetManager.hpp"
 #include "Asset/Material.hpp"
@@ -2733,5 +2736,352 @@ TEST_F(SceneParticlesGPU, ParticlesStandStillWhileTheyArentDrawn) {
   EXPECT_EQ(draw_frame(Timestep(100.0)).at(32, 32), BLACK);
   cvar.cvar_debug_view.set(std::to_underlying(GPU::DebugView::None));
   EXPECT_NEAR(count_particles(draw_frame(Timestep(100.0))), 2.0f, 0.2f);
+}
+
+// draws a mesh of two squares, half a unit from their middle to an edge. The left one is held by the root of its
+// skeleton, the right one by the only other bone
+class SceneSkinningGPU : public SceneLightingGPU {
+protected:
+  constexpr static auto LEFT = glm::vec3(-2.0f, 0.0f, 0.0f);
+  constexpr static auto RIGHT = glm::vec3(2.0f, 0.0f, 0.0f);
+
+  AssetHandle<Skeleton> skeleton = {};
+
+  void SetUp() override {
+    SceneLightingGPU::SetUp();
+    if (IsSkipped() || HasFatalFailure()) {
+      return;
+    }
+
+    auto bones = Skeleton{};
+    bones.bone_names = {"left", "right"};
+    bones.parent_indices = {-1, 0};
+    bones.parent_space_reference_pose = {at(LEFT), at(RIGHT - LEFT)};
+    bones.inverse_bind_pose = {at(-LEFT), at(-RIGHT)};
+    ASSERT_TRUE(bones.finalize());
+
+    auto& asset_man = App::mod<AssetManager>();
+    const auto uuid = asset_man.create_asset(AssetType::Skeleton);
+    ASSERT_TRUE(asset_man.publish_skeleton(uuid, std::move(bones)));
+    skeleton = AssetHandle<Skeleton>::from_loaded(uuid);
+    ASSERT_TRUE(skeleton.is_loaded());
+  }
+
+  void TearDown() override {
+    skeleton = {};
+    SceneLightingGPU::TearDown();
+  }
+
+  static auto at(glm::vec3 position) -> BoneTransform {
+    return BoneTransform::from_trs(position, glm::quat::wxyz(1.0f, 0.0f, 0.0f, 0.0f), 1.0f);
+  }
+
+  // takes the right square from `start` to `end` in a second, both as seen from the middle of the mesh
+  auto create_clip(const BoneTransform& start, const BoneTransform& end) -> AssetHandle<AnimationClip> {
+    const auto poses = std::array{at(LEFT), at(-LEFT) * start, at(LEFT), at(-LEFT) * end};
+    auto clip = AnimationClip{.skeleton_uuid = skeleton.uuid(), .frame_count = 2, .duration = 1.0f};
+    animation::compress_tracks(clip, poses, 2, clip.frame_count);
+
+    auto& asset_man = App::mod<AssetManager>();
+    const auto uuid = asset_man.create_asset(AssetType::Animation);
+    EXPECT_TRUE(asset_man.publish_animation(uuid, std::move(clip)));
+
+    return AssetHandle<AnimationClip>::from_loaded(uuid);
+  }
+
+  static auto create_skinned_model(const UUID& material) -> AssetHandle<Model> {
+    auto positions = std::vector<glm::vec3>();
+    auto normals = std::vector<glm::vec3>();
+    auto texcoords = std::vector<glm::vec2>();
+    auto joints = std::vector<glm::u16vec4>();
+    auto weights = std::vector<glm::vec4>();
+    auto indices = std::vector<u32>();
+    for (const auto bone : {0_u32, 1_u32}) {
+      for (const auto index : {0_u32, 1_u32, 2_u32, 0_u32, 2_u32, 3_u32}) {
+        indices.push_back(static_cast<u32>(positions.size()) + index);
+      }
+      for (const auto corner : {glm::vec2(-1, -1), glm::vec2(1, -1), glm::vec2(1, 1), glm::vec2(-1, 1)}) {
+        positions.push_back((bone == 0 ? LEFT : RIGHT) + glm::vec3(corner * 0.5f, 0.0f));
+        normals.push_back({0.0f, 0.0f, 1.0f});
+        texcoords.push_back(corner * 0.5f + 0.5f);
+        joints.push_back({bone, 0, 0, 0});
+        weights.push_back({1.0f, 0.0f, 0.0f, 0.0f});
+      }
+    }
+
+    const auto joint_to_bone = std::array{0_u32, 1_u32};
+    const auto inverse_bind_pose = std::array{at(-LEFT), at(-RIGHT)};
+    auto mesh = build_mesh(
+      {
+        .positions = positions,
+        .normals = normals,
+        .texcoords = texcoords,
+        .joints = joints,
+        .weights = weights,
+        .indices = indices,
+      },
+      {.joint_to_bone = joint_to_bone, .inverse_bind_pose = inverse_bind_pose},
+      1
+    );
+    EXPECT_TRUE(mesh.has_value());
+
+    auto data = ModelData{};
+    data.name = "skinned";
+    data.mesh_groups.push_back({.name = "Root", .mesh_indices = {0}});
+    data.materials.push_back({.uuid = PackedUUID::pack(material)});
+    data.skeleton.max_bone_influence_radius = mesh->max_bone_influence_radius;
+    mesh->material_index = 0;
+    data.meshes.push_back(std::move(*mesh));
+
+    auto& asset_man = App::mod<AssetManager>();
+    const auto model = asset_man.create_asset(AssetType::Model);
+    EXPECT_TRUE(asset_man.load_asset(model, std::move(data)));
+
+    auto handle = AssetHandle<Model>();
+    handle.take_over(model);
+
+    return handle;
+  }
+
+  // plays its clip once and then holds the last pose
+  auto add_puppet(glm::vec3 position, const AssetHandle<AnimationClip>& clip, const Material& surface, f32 speed = 1.0f)
+    -> flecs::entity {
+    auto material = create_material(surface);
+    auto model = create_skinned_model(material.uuid());
+
+    auto puppet = scene->create_entity("puppet", true);
+    puppet.set<TransformComponent>({.position = position});
+    auto body = scene->create_entity("body", true).child_of(puppet);
+    body.set<TransformComponent>({});
+    body.set<SkinnedMeshComponent>({.skeleton_uuid = skeleton});
+    body.set<MeshComponent>({
+      .model_uuid = std::move(model),
+      .mesh_index = 0,
+      .material_uuid = std::move(material),
+    });
+    puppet.set<AnimatorComponent>({.clip_uuid = clip, .speed = speed, .loop = false});
+
+    return puppet;
+  }
+
+  static auto count_different(const Frame& left, const Frame& right) -> i64 {
+    auto different = 0_i64;
+    for (auto pixel = 0_sz; pixel < left.pixels.size(); pixel++) {
+      different += is_near(left.pixels[pixel], right.pixels[pixel]) ? 0 : 1;
+    }
+
+    return different;
+  }
+};
+
+TEST_F(SceneSkinningGPU, MeshesFollowTheirBones) {
+  scene->renderer_cvar.cvar_debug_view.set(std::to_underlying(GPU::DebugView::Albedo));
+  const auto clip = create_clip(at(RIGHT), at({2.0f, 2.0f, 0.0f}));
+  add_puppet({0.0f, 0.0f, -4.0f}, clip, {.albedo_color = OPAQUE_RED});
+
+  // 8 pixels are a unit there
+  auto frame = draw_frame();
+  EXPECT_EQ(frame.at(16, 32), RED);
+  EXPECT_EQ(frame.at(48, 32), RED);
+  EXPECT_EQ(frame.at(32, 32), BLACK);
+  for (const auto y : {24_u32, 16_u32, 16_u32}) {
+    frame = draw_frame(Timestep(500.0));
+    EXPECT_EQ(frame.at(16, 32), RED);
+    EXPECT_EQ(frame.at(48, y), RED);
+    EXPECT_EQ(frame.at(48, 32), BLACK);
+  }
+  EXPECT_EQ(draw_upload().at(48, 16), RED);
+}
+
+TEST_F(SceneSkinningGPU, APoseReachesIntoView) {
+  scene->renderer_cvar.cvar_debug_view.set(std::to_underlying(GPU::DebugView::Albedo));
+  add_puppet({-10.0f, 0.0f, -4.0f}, create_clip(at(RIGHT), at({10.0f, 0.0f, 0.0f})), {.albedo_color = OPAQUE_RED});
+  EXPECT_EQ(draw_frame().count(RED), 0);
+  EXPECT_EQ(draw_frame(Timestep(1000.0)).at(32, 32), RED);
+}
+
+// the same as if every square was an entity where its bone is
+TEST_F(SceneSkinningGPU, SkinnedMeshesAreDrawnLikeAnyOther) {
+  const auto rotation = glm::angleAxis(0.6f, glm::normalize(glm::vec3(0.3f, 1.0f, 0.2f)));
+  const auto surface = Material{.albedo_color = {0.5f, 0.5f, 0.5f, 1.0f}};
+  const auto position = glm::vec3(0.0f, 0.0f, -4.0f);
+  add_sky({}, {});
+  add_square("wall", {0.0f, 0.0f, -6.0f}, 8.0f, {0.5f, 0.5f, 0.5f});
+  add_sun({0.4f, 0.5f, 1.0f}, 2.0f);
+  add_light(
+    {.type = LightComponent::LightType::Point, .color = {1.0f, 0.0f, 0.0f}, .intensity = 100.0f, .radius = 20.0f},
+    {-0.5f, 0.0f, -1.0f}
+  );
+
+  const auto end = BoneTransform::from_trs({1.5f, 0.5f, 0.5f}, rotation, 1.3f);
+  auto puppet = add_puppet(position, create_clip(at(RIGHT), end), surface);
+  draw_frame(Timestep(1000.0));
+  auto& debug_view = scene->renderer_cvar.cvar_debug_view;
+  const auto draw_views = [&]() -> std::vector<Frame> {
+    auto frames = std::vector<Frame>();
+    for (const auto view : {GPU::DebugView::None, GPU::DebugView::Normal, GPU::DebugView::GeometricNormal}) {
+      debug_view.set(std::to_underlying(view));
+      frames.push_back(draw_frame());
+    }
+
+    return frames;
+  };
+  const auto skinned = draw_views();
+
+  puppet.destruct();
+  add_square("left", position + LEFT, 0.5f, surface);
+  add_square("right", position, 0.5f, surface)
+    .set<TransformComponent>({
+      .position = position + end.translation(),
+      .rotation = rotation,
+      .scale = glm::vec3(end.scale()),
+    });
+  const auto others = draw_views();
+  for (auto view = 0_sz; view < skinned.size(); view++) {
+    EXPECT_EQ(count_different(skinned[view], others[view]), 0) << "in view " << view;
+    // the right one isn't just the wall behind it
+    EXPECT_FALSE(is_near(skinned[view].at(46, 27), skinned[view].at(60, 60))) << "in view " << view;
+  }
+}
+
+TEST_F(SceneSkinningGPU, EveryAnimatorHasItsOwnPose) {
+  scene->renderer_cvar.cvar_debug_view.set(std::to_underlying(GPU::DebugView::Albedo));
+  const auto clip = create_clip(at(RIGHT), at({0.0f, 0.0f, 0.0f}));
+  const auto red = Material{.albedo_color = OPAQUE_RED};
+  auto slow = add_puppet({0.0f, 2.0f, -4.0f}, clip, red, 0.0f);
+  auto medium = add_puppet({0.0f, 0.0f, -4.0f}, clip, red, 0.5f);
+  add_puppet({0.0f, -2.0f, -4.0f}, clip, red);
+  auto frame = draw_frame(Timestep(1000.0));
+  EXPECT_EQ(frame.at(48, 16), RED);
+  EXPECT_EQ(frame.at(40, 32), RED);
+  EXPECT_EQ(frame.at(32, 48), RED);
+  EXPECT_EQ(frame.at(48, 48), BLACK);
+
+  // the ones that stay are moved to other places in every buffer, while they hold still
+  medium.set<AnimatorComponent>({.clip_uuid = clip, .speed = 0.5f, .loop = false, .playing = false});
+  slow.destruct();
+  frame = draw_frame(Timestep(100.0));
+  EXPECT_EQ(frame.at(48, 16), BLACK);
+  EXPECT_EQ(frame.at(40, 32), RED);
+  EXPECT_EQ(frame.at(32, 48), RED);
+
+  for (auto i = 0; i < 20; i++) {
+    add_puppet({0.0f, 2.0f, -4.0f}, clip, {.albedo_color = OPAQUE_BLUE}, 0.0f);
+    add_square("square", {0.0f, 3.5f, -4.0f}, 0.25f, {0.0f, 1.0f, 0.0f});
+    frame = draw_frame(Timestep(100.0));
+    ASSERT_EQ(frame.at(48, 16), BLUE) << i;
+    ASSERT_EQ(frame.at(40, 32), RED) << i;
+    ASSERT_EQ(frame.at(32, 48), RED) << i;
+    ASSERT_EQ(frame.at(32, 4), GREEN) << i;
+  }
+}
+
+TEST_F(SceneSkinningGPU, WhatIsNotOpaqueFollowsItsBonesToo) {
+  add_sky({}, {});
+  add_square("wall", {0.0f, 0.0f, -5.0f}, 6.0f, glowing({0.0f, 0.0f, 1.0f}, 1.0f));
+  const auto clip = create_clip(at(RIGHT), at({2.0f, 2.0f, 0.0f}));
+  for (const auto& surface : {glowing({1.0f, 0.0f, 0.0f}, 0.5f), clear_glass({0.0f, 0.0f, 0.0f})}) {
+    auto puppet = add_puppet({0.0f, 0.0f, -4.0f}, clip, surface);
+    auto frame = draw_frame();
+    EXPECT_FALSE(is_near(frame.at(48, 32), BLUE));
+    EXPECT_TRUE(is_near(frame.at(48, 16), BLUE));
+
+    frame = draw_frame(Timestep(1000.0));
+    EXPECT_TRUE(is_near(frame.at(48, 32), BLUE));
+    EXPECT_FALSE(is_near(frame.at(48, 16), BLUE));
+    EXPECT_FALSE(is_near(frame.at(16, 32), BLUE));
+    puppet.destruct();
+  }
+}
+
+// a pose may leave the box of the one before it, and so may the shadow
+TEST_F(SceneSkinningGPU, ShadowsFollowThePose) {
+  add_sky({}, {});
+  add_square("wall", {0.0f, 0.0f, -6.0f}, 8.0f, {0.5f, 0.5f, 0.5f});
+  add_sun({1.0f, 0.0f, 1.0f}, glm::pi<f32>());
+  add_light(
+    {.type = LightComponent::LightType::Point, .color = {1.0f, 0.0f, 0.0f}, .intensity = 100.0f, .radius = 20.0f},
+    {0.0f, 0.0f, -1.0f}
+  );
+
+  // neither end is where the square was made, and only the box around the first one reaches there
+  const auto clip = create_clip(at({4.0f, 4.0f, 0.0f}), at({-1.0f, 0.0f, 0.0f}));
+  const auto reversed_clip = create_clip(at({-1.0f, 0.0f, 0.0f}), at({4.0f, 4.0f, 0.0f}));
+  const auto surface = Material{.albedo_color = {0.5f, 0.5f, 0.5f, 1.0f}};
+  const auto run = [&](bool is_fresh) -> std::vector<Frame> {
+    scene->renderer_cvar.cvar_vsm_force_invalidate.set(is_fresh ? 1 : 0);
+    auto puppet = add_puppet({0.0f, 0.0f, -4.0f}, clip, surface);
+    auto frames = std::vector<Frame>();
+    frames.push_back(draw_frame());
+    for (const auto step : {250.0, 250.0, 0.0, 500.0}) {
+      frames.push_back(draw_frame(Timestep(step)));
+    }
+
+    // everything is rebuilt in the frame it moves in
+    puppet.set<AnimatorComponent>({.clip_uuid = clip, .speed = -1.0f, .loop = false});
+    add_square("square", {0.0f, 0.0f, 5.0f}, 0.25f, {0.0f, 1.0f, 0.0f});
+    auto other = add_puppet({0.0f, 0.0f, 5.0f}, clip, surface);
+    frames.push_back(draw_frame(Timestep(1000.0)));
+    puppet.set<AnimatorComponent>({.clip_uuid = clip, .loop = false});
+    other.destruct();
+    frames.push_back(draw_frame(Timestep(1000.0)));
+
+    // back to how it was made, and into a pose again
+    puppet.remove<AnimatorComponent>();
+    frames.push_back(draw_frame());
+    puppet.set<AnimatorComponent>({.clip_uuid = reversed_clip, .loop = false});
+    frames.push_back(draw_frame());
+    frames.push_back(draw_frame(Timestep(1000.0)));
+
+    // no shadow stays behind without it
+    puppet.destruct();
+    frames.push_back(draw_frame());
+
+    return frames;
+  };
+
+  const auto cached = run(false);
+  const auto fresh = run(true);
+  for (auto i = 0_sz; i < cached.size(); i++) {
+    EXPECT_EQ(count_different(cached[i], fresh[i]), 0) << "in frame " << i;
+  }
+}
+
+TEST_F(SceneSkinningGPU, APoseWaitsUntilItIsDrawn) {
+  scene->renderer_cvar.cvar_debug_view.set(std::to_underlying(GPU::DebugView::Albedo));
+  add_puppet({0.0f, 0.0f, -4.0f}, create_clip(at(RIGHT), at({2.0f, 2.0f, 0.0f})), {.albedo_color = OPAQUE_RED});
+  EXPECT_EQ(draw_frame().at(48, 32), RED);
+
+  // prepared without being drawn, and it doesn't move again
+  scene->runtime_update(Timestep(1000.0));
+  scene->prepare_render();
+  EXPECT_EQ(draw_frame().at(48, 16), RED);
+
+  // drawn without a camera to see it
+  auto lens = camera.get<CameraComponent>();
+  camera.remove<CameraComponent>();
+  auto puppet = scene->world.lookup("puppet");
+  const auto back = create_clip(at(RIGHT), at({0.0f, -2.0f, 0.0f}));
+  puppet.set<AnimatorComponent>({.clip_uuid = back, .blend_time = 0.0f, .loop = false});
+  draw_frame(Timestep(1000.0));
+  camera.set<CameraComponent>(lens);
+  EXPECT_EQ(draw_frame().at(32, 48), RED);
+}
+
+// every one of them moves the vertices the one before it may still be drawing
+TEST_F(SceneSkinningGPU, FramesGoOnWithoutWaitingForEachOther) {
+  add_sky({}, {0.2f, 0.2f, 0.2f});
+  add_square("wall", {0.0f, 0.0f, -6.0f}, 8.0f, {0.5f, 0.5f, 0.5f});
+  add_sun({0.4f, 0.5f, 1.0f}, 2.0f);
+  const auto clip = create_clip(at(RIGHT), at({0.0f, 2.0f, 0.0f}));
+  add_puppet({0.0f, 0.0f, -4.0f}, clip, glowing({1.0f, 0.0f, 0.0f}, 1.0f));
+  add_puppet({0.0f, -2.0f, -4.0f}, clip, glowing({1.0f, 0.0f, 0.0f}, 0.5f));
+  for (auto i = 0; i < 20; i++) {
+    submit_frame(Timestep(50.0), false);
+  }
+
+  const auto frame = draw_frame();
+  EXPECT_GT(frame.at(32, 16)[0], 250);
+  EXPECT_GT(frame.at(32, 32)[0], 180);
 }
 } // namespace ox

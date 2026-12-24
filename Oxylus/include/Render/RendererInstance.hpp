@@ -15,6 +15,7 @@
 #include "Render/Passes/Particles.hpp"
 #include "Render/Passes/PostProcess.hpp"
 #include "Render/Passes/Shadows.hpp"
+#include "Render/Passes/Skinning.hpp"
 #include "Render/Passes/Sprites.hpp"
 #include "Scene/SceneGPU.hpp"
 
@@ -33,10 +34,9 @@ struct RendererInstanceUpdateInfo {
   u32 mesh_instance_count = 0;
   u32 max_meshlet_instance_count = 0;
 
-  // the mesh and instance arrays are only rebuilt when the instance set changes, but skinned
-  // instances carry per-frame vertex pointers and bounds, so only their entries upload more often
+  // the mesh and instance arrays are only rebuilt when the instance set changes. The bounds of skinned instances
+  // change with their pose, which uploads their entries on their own
   bool meshes_dirty = false;
-  bool skinned_mesh_instances_dirty = false;
 
   std::span<GPU::TransformID> dirty_transform_ids = {};
   std::span<GPU::Transforms> gpu_transforms = {};
@@ -96,6 +96,9 @@ private:
   bool has_blend_materials = false;
   bool has_refractor_materials = false;
 
+  Skinning skinning = {};
+  bool has_warned_skinning_memory = false;
+
   // empty when the scene has no camera to look through
   option<GPU::Camera> camera = nullopt;
   flecs::entity_t camera_entity = 0;
@@ -149,6 +152,8 @@ private:
   auto update_ambient_occlusion(this RendererInstance& self, const RendererCVar& cvar) -> void;
   auto update_post_process(this RendererInstance& self, const RendererCVar& cvar) -> void;
   auto update_lens_effects(this RendererInstance& self) -> void;
+  // has to be ahead of `upload_scene`, as it points the skinned mesh instances of `info` at their vertices
+  auto update_skinning(this RendererInstance& self, const RendererInstanceUpdateInfo& info) -> void;
   auto upload_scene(this RendererInstance& self, const RendererInstanceUpdateInfo& info) -> bool;
   auto update_occlusion_culling(this RendererInstance& self, const RendererCVar& cvar) -> void;
   auto update_contact_shadows(this RendererInstance& self, const RendererCVar& cvar) -> void;

@@ -12,6 +12,9 @@ struct SceneValues {
   gir::ValueId meshes = gir::ValueId::Invalid;
   // a copy of its own for every view, because culling writes the LOD it picked into it
   gir::ValueId mesh_instances = gir::ValueId::Invalid;
+  // what the skinned ones of those point at instead of the vertices of their mesh. `meshes` again while there are
+  // none, so every pass that reads vertices can declare it
+  gir::ValueId skinned_vertices = gir::ValueId::Invalid;
   gir::ValueId transforms = gir::ValueId::Invalid;
   gir::ValueId previous_transforms = gir::ValueId::Invalid;
   gir::ValueId materials = gir::ValueId::Invalid;

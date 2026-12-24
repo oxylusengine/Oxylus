@@ -150,6 +150,8 @@ struct AnimationInstance {
   f32 influence_radius = 0.0f;
   // model-space and conservative: bone positions inflated by the widest bone influence
   GPU::MeshBounds bounds = {};
+  // of the pose its meshes were last drawn in, empty until they were in any but the one they were made in
+  option<GPU::MeshBounds> drawn_bounds = nullopt;
   // advanced since the last prepare_render, so anything skinned from it has to be re-uploaded and
   // re-skinned
   bool advanced = false;
