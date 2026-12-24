@@ -81,7 +81,7 @@ struct ShadowMaps {
   ) -> void;
 };
 
-// the shadow maps of this frame
+// the shadow maps of this frame, all there to be bound even when nothing casts a shadow
 struct ShadowValues {
   gir::ValueId sun_pages = gir::ValueId::Invalid;
   gir::ValueId pointspot_pages = gir::ValueId::Invalid;
@@ -95,9 +95,13 @@ struct ShadowValues {
   bool has_pointspot = false;
 };
 
+// what lights a scene without shadows
+auto create_empty_shadows(gir::Module& module) -> ShadowValues;
+
 // draws the pages that what is on screen needs and `maps` doesn't have yet. `mesh_instances` in `scene` has to be a
 // copy of its own, because casters are always drawn at their most detailed LOD. `maps` has to exist, and whatever
-// samples the result has to leave the images at `Texture::access`
+// samples the result has to leave the images at `Texture::access`. `blend_visbuffer` is the nearest surface that
+// blends, empty when nothing does. The ones behind it make do with the pages that are there
 auto draw_shadows(
   gir::Module& module,
   RenderContext& render_context,
@@ -105,8 +109,8 @@ auto draw_shadows(
   const SceneLighting& lighting,
   const LightValues& lights,
   const SceneValues& scene,
-  gir::ValueId meshlet_instances,
   const VisBuffer& visbuffer,
+  const option<VisBuffer>& blend_visbuffer,
   const GBuffer& gbuffer,
   glm::vec3 camera_position
 ) -> ShadowValues;

@@ -18,9 +18,11 @@ struct SceneValues {
   u32 mesh_instance_count = 0;
   // enough for every instance at its most detailed LOD
   u32 max_meshlet_instance_count = 0;
+  // whether a camera keeps what blends apart from what is opaque
+  bool has_blend_materials = false;
 };
 
-// what the camera sees
+// the nearest surface behind every pixel
 struct VisBuffer {
   // R32Uint, 24 bits of meshlet instance and 8 of triangle, ~0 where nothing was drawn
   gir::ValueId ids = gir::ValueId::Invalid;
@@ -28,6 +30,8 @@ struct VisBuffer {
   gir::ValueId depth = gir::ValueId::Invalid;
   // a single texel unless its view is the one shown
   gir::ValueId overdraw = gir::ValueId::Invalid;
+  // the list `ids` counts in
+  gir::ValueId meshlet_instances = gir::ValueId::Invalid;
 };
 
 // the meshlets of every mesh that survived
@@ -36,6 +40,9 @@ struct VisibleMeshes {
   // a GPU::MeshletInstanceVisibility
   gir::ValueId counts = gir::ValueId::Invalid;
   gir::ValueId cull_meshlets_command = gir::ValueId::Invalid;
+  // the same for the ones that blend, Invalid when those aren't kept apart
+  gir::ValueId blend_meshlet_instances = gir::ValueId::Invalid;
+  gir::ValueId cull_blend_meshlets_command = gir::ValueId::Invalid;
 };
 
 // the ones of those that survived on their own
@@ -53,8 +60,8 @@ struct VisibleGeometry {
   gir::ValueId draw_command = gir::ValueId::Invalid;
 };
 
-// the first of two draws, with what the second needs to go on from there
-struct EarlyGeometry {
+// what survived for a camera, with what the draws after it need to go on from there
+struct CameraGeometry {
   VisibleMeshes meshes = {};
   VisibleMeshlets meshlets = {};
   VisibleGeometry visible = {};
@@ -86,7 +93,7 @@ auto cull_triangles(
 // all three steps for a camera, which picks the LODs too
 auto cull_geometry(
   gir::Module& module, const RenderContext& render_context, const SceneValues& scene, const GPU::CullCamera& cull_camera
-) -> VisibleGeometry;
+) -> CameraGeometry;
 
 // a mip chain of the furthest depth, so one texel tells what is hidden behind everything it covers
 auto generate_hiz(gir::Module& module, RenderContext& render_context, gir::ValueId depth) -> gir::ValueId;
@@ -101,7 +108,7 @@ auto cull_early_geometry(
   const GPU::CullCamera& cull_camera,
   gir::ValueId visibility,
   gir::ValueId depth
-) -> EarlyGeometry;
+) -> CameraGeometry;
 
 // what wasn't in `early` and isn't hidden behind it, so nothing shows up a frame late. Updates `visibility` for the
 // next frame, and reuses the indices of `early`, which has to be drawn by now
@@ -112,6 +119,17 @@ auto cull_late_geometry(
   const GPU::CullCamera& cull_camera,
   gir::ValueId visibility,
   gir::ValueId hiz,
-  const EarlyGeometry& early
+  const CameraGeometry& early
+) -> VisibleGeometry;
+
+// what blends, which `opaque` kept apart. `hiz` is Invalid when nothing hides it. Reuses the indices of `opaque`,
+// which has to be drawn by now
+auto cull_blend_geometry(
+  gir::Module& module,
+  RenderContext& render_context,
+  const SceneValues& scene,
+  const GPU::CullCamera& cull_camera,
+  gir::ValueId hiz,
+  const CameraGeometry& opaque
 ) -> VisibleGeometry;
 } // namespace ox

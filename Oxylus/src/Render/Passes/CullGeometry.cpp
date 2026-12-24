@@ -17,6 +17,20 @@ constexpr static auto CAMERA_CULL_FLAGS = GPU::CullFlag::TestFrustum | GPU::Cull
 // what the shader has bindings for
 constexpr static auto MAX_HIZ_LEVELS = 13_u32;
 
+static auto create_meshlet_list(gir::Module& module, const SceneValues& scene, std::string_view name) -> gir::ValueId {
+  return module.transient_buffer({
+    .size = static_cast<u64>(scene.max_meshlet_instance_count) * sizeof(GPU::MeshletInstance),
+    .usage = gir::BufferUsage::Storage,
+    .location = gir::MemoryLocation::GpuOnly,
+    .name = name,
+  });
+}
+
+// runs nothing until the pass before it counted something
+static auto create_dispatch_command(gir::Module& module, std::string_view name) -> gir::ValueId {
+  return filled_buffer(module, COMMAND_USAGE, GPU::DispatchIndirectCommand{.x = 0, .y = 1, .z = 1}, name);
+}
+
 auto cull_meshes(
   gir::Module& module,
   const RenderContext& render_context,
@@ -26,24 +40,23 @@ auto cull_meshes(
 ) -> VisibleMeshes {
   ZoneScoped;
 
-  const auto visible = VisibleMeshes{
-    .meshlet_instances = module.transient_buffer({
-      .size = static_cast<u64>(scene.max_meshlet_instance_count) * sizeof(GPU::MeshletInstance),
-      .usage = gir::BufferUsage::Storage,
-      .location = gir::MemoryLocation::GpuOnly,
-      .name = "meshlet instances",
-    }),
+  auto visible = VisibleMeshes{
+    .meshlet_instances = create_meshlet_list(module, scene, "meshlet instances"),
     .counts = filled_buffer(module, gir::BufferUsage::Storage, GPU::MeshletInstanceVisibility{}, "meshlet counts"),
-    .cull_meshlets_command = filled_buffer(
-      module,
-      COMMAND_USAGE,
-      GPU::DispatchIndirectCommand{.x = 0, .y = 1, .z = 1},
-      "cull meshlets command"
-    ),
+    .cull_meshlets_command = create_dispatch_command(module, "cull meshlets command"),
   };
 
-  // bindings 7 to 9 are the lists for transparent meshlets. Nothing is routed to them, so transparent meshes land with
-  // the opaque ones, and the opaque list stands in
+  // what isn't routed lands with the opaque ones, whose list and command stand in then
+  auto blend_list = visible.meshlet_instances;
+  auto blend_command = visible.cull_meshlets_command;
+  if (flags & GPU::CullFlag::RouteBlend) {
+    blend_list = create_meshlet_list(module, scene, "blend meshlet instances");
+    blend_command = create_dispatch_command(module, "cull blend meshlets command");
+    visible.blend_meshlet_instances = blend_list;
+    visible.cull_blend_meshlets_command = blend_command;
+  }
+
+  // binding 9 is the command for refractors, which are never routed yet
   module //
     .begin_compute(
       {{scene.meshes, gir::Access::ComputeRead},
@@ -52,7 +65,9 @@ auto cull_meshes(
        {visible.meshlet_instances, gir::Access::ComputeWrite},
        {visible.counts, gir::Access::ComputeRW},
        {visible.cull_meshlets_command, gir::Access::ComputeRW},
-       {scene.materials, gir::Access::ComputeRead}}
+       {scene.materials, gir::Access::ComputeRead},
+       {blend_list, gir::Access::ComputeWrite},
+       {blend_command, gir::Access::ComputeRW}}
     )
     .with_name("cull meshes")
     .bind_compute_pipeline(render_context.pipeline("cull_meshes"))
@@ -63,9 +78,9 @@ auto cull_meshes(
     .bind_buffer(0, 4, visible.counts)
     .bind_buffer(0, 5, visible.cull_meshlets_command)
     .bind_buffer(0, 6, scene.materials)
-    .bind_buffer(0, 7, visible.meshlet_instances)
-    .bind_buffer(0, 8, visible.cull_meshlets_command)
-    .bind_buffer(0, 9, visible.cull_meshlets_command)
+    .bind_buffer(0, 7, blend_list)
+    .bind_buffer(0, 8, blend_command)
+    .bind_buffer(0, 9, blend_command)
     .specialize_constant(0, std::to_underlying(flags))
     .push_constants(cull_camera)
     .dispatch_invocations(scene.mesh_instance_count)
@@ -74,13 +89,9 @@ auto cull_meshes(
   return visible;
 }
 
-static auto create_cull_triangles_command(gir::Module& module) -> gir::ValueId {
-  return filled_buffer(
-    module,
-    COMMAND_USAGE,
-    GPU::DispatchIndirectCommand{.x = 0, .y = 1, .z = 1},
-    "cull triangles command"
-  );
+// a camera's flags for `cull_meshes`
+static auto with_routes(GPU::CullFlag flags, const SceneValues& scene) -> GPU::CullFlag {
+  return scene.has_blend_materials ? flags | GPU::CullFlag::RouteBlend : flags;
 }
 
 auto create_visible_meshlets(gir::Module& module, const SceneValues& scene) -> VisibleMeshlets {
@@ -93,7 +104,7 @@ auto create_visible_meshlets(gir::Module& module, const SceneValues& scene) -> V
       .location = gir::MemoryLocation::GpuOnly,
       .name = "visible meshlets",
     }),
-    .cull_triangles_command = create_cull_triangles_command(module),
+    .cull_triangles_command = create_dispatch_command(module, "cull triangles command"),
   };
 }
 
@@ -163,10 +174,10 @@ auto cull_triangles(
 
 auto cull_geometry(
   gir::Module& module, const RenderContext& render_context, const SceneValues& scene, const GPU::CullCamera& cull_camera
-) -> VisibleGeometry {
+) -> CameraGeometry {
   ZoneScoped;
 
-  const auto meshes = cull_meshes(module, render_context, scene, cull_camera, CAMERA_CULL_FLAGS);
+  const auto meshes = cull_meshes(module, render_context, scene, cull_camera, with_routes(CAMERA_CULL_FLAGS, scene));
   const auto meshlets = create_visible_meshlets(module, scene);
 
   module //
@@ -197,7 +208,11 @@ auto cull_geometry(
     .end_compute();
 
   const auto indices = create_visible_indices(module, scene);
-  return cull_triangles(module, render_context, scene, meshes, meshlets, indices, cull_camera, CAMERA_CULL_FLAGS);
+  return {
+    .meshes = meshes,
+    .meshlets = meshlets,
+    .visible = cull_triangles(module, render_context, scene, meshes, meshlets, indices, cull_camera, CAMERA_CULL_FLAGS),
+  };
 }
 
 auto generate_hiz(gir::Module& module, RenderContext& render_context, gir::ValueId depth) -> gir::ValueId {
@@ -302,12 +317,12 @@ auto cull_early_geometry(
   const GPU::CullCamera& cull_camera,
   gir::ValueId visibility,
   gir::ValueId depth
-) -> EarlyGeometry {
+) -> CameraGeometry {
   ZoneScoped;
 
   constexpr auto CULL_FLAGS = CAMERA_CULL_FLAGS | GPU::CullFlag::TestOcclusion;
 
-  const auto meshes = cull_meshes(module, render_context, scene, cull_camera, CULL_FLAGS);
+  const auto meshes = cull_meshes(module, render_context, scene, cull_camera, with_routes(CULL_FLAGS, scene));
   const auto meshlets = create_visible_meshlets(module, scene);
   cull_meshlets_by_occlusion(
     module,
@@ -337,7 +352,7 @@ auto cull_late_geometry(
   const GPU::CullCamera& cull_camera,
   gir::ValueId visibility,
   gir::ValueId hiz,
-  const EarlyGeometry& early
+  const CameraGeometry& early
 ) -> VisibleGeometry {
   ZoneScoped;
 
@@ -346,7 +361,7 @@ auto cull_late_geometry(
   // they go behind the early ones in the same list, but are counted on their own
   const auto meshlets = VisibleMeshlets{
     .indices = early.meshlets.indices,
-    .cull_triangles_command = create_cull_triangles_command(module),
+    .cull_triangles_command = create_dispatch_command(module, "cull late triangles command"),
   };
   cull_meshlets_by_occlusion(
     module,
@@ -368,6 +383,64 @@ auto cull_late_geometry(
     early.meshes,
     meshlets,
     early.visible.indices,
+    cull_camera,
+    CULL_FLAGS
+  );
+}
+
+auto cull_blend_geometry(
+  gir::Module& module,
+  RenderContext& render_context,
+  const SceneValues& scene,
+  const GPU::CullCamera& cull_camera,
+  gir::ValueId hiz,
+  const CameraGeometry& opaque
+) -> VisibleGeometry {
+  ZoneScoped;
+
+  constexpr auto CULL_FLAGS = GPU::CullFlag::TestFrustum | GPU::CullFlag::Transparent;
+
+  // the shader always tests against one, and nothing is behind the furthest depth
+  if (hiz == gir::ValueId::Invalid) {
+    hiz = module.transient_image({
+      .extent = {1, 1, 1},
+      .format = gir::Format::R32Float,
+      .usage = gir::ImageUsage::Sampled | gir::ImageUsage::TransferDst,
+      .name = "empty hiz",
+    });
+    module.clear(hiz, gir::ClearValue::color(0.0f, 0.0f, 0.0f, 0.0f));
+  }
+
+  const auto meshes = VisibleMeshes{
+    .meshlet_instances = opaque.meshes.blend_meshlet_instances,
+    .counts = opaque.meshes.counts,
+    .cull_meshlets_command = opaque.meshes.cull_blend_meshlets_command,
+  };
+  const auto meshlets = VisibleMeshlets{
+    .indices = opaque.meshlets.indices,
+    .cull_triangles_command = create_dispatch_command(module, "cull blend triangles command"),
+  };
+  // it has no visibility from the last frame, so the counts are only there to be bound
+  cull_meshlets_by_occlusion(
+    module,
+    render_context,
+    scene,
+    meshes,
+    meshlets,
+    cull_camera,
+    meshes.counts,
+    hiz,
+    CULL_FLAGS,
+    "cull blend meshlets"
+  );
+
+  return cull_triangles(
+    module,
+    render_context,
+    scene,
+    meshes,
+    meshlets,
+    opaque.visible.indices,
     cull_camera,
     CULL_FLAGS
   );

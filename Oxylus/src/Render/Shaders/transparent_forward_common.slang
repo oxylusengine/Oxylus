@@ -12,7 +12,6 @@ import fog;
 
 [[vk::constant_id(0)]] const u32 scene_flags = 0;
 [[vk::constant_id(1)]] const u32 has_directional_shadows = 0;
-[[vk::constant_id(3)]] const u32 has_refractor_split = 0;
 
 [[vk::binding(0, 0)]] Sampler linear_clamp_sampler;
 [[vk::binding(1, 0)]] Sampler nearest_clamp_sampler;
@@ -56,6 +55,12 @@ struct ForwardVertex {
 };
 
 struct ForwardOutput {
+    f32x4 accumulation : SV_Target0;
+    f32 revealage : SV_Target1;
+};
+
+// next to refractors, what is in front of them has a pair of its own
+struct SplitForwardOutput {
     f32x4 accumulation : SV_Target0;
     f32 revealage : SV_Target1;
     f32x4 accumulation_front : SV_Target2;
@@ -282,17 +287,22 @@ func shade_transparent(in ForwardVertex input, bool is_front_face, in ForwardPus
     ) / 3e3;
     color = clamp(com::sanitize(color), f32x3(0.0), f32x3(8000.0));
 
-    let weighted = f32x4(color * coverage, coverage) * weight;
-    let is_split = has_refractor_split != 0;
-    let is_behind_refractor = is_split && input.position.z < refractor_depth.Load(i32x3(i32x2(input.position.xy), 0));
-    // a zero leaves the other pair's blend untouched
-    let is_rear = !is_split || is_behind_refractor;
-
     ForwardOutput output;
-    output.accumulation = select(is_rear, weighted, f32x4(0.0));
-    output.revealage = select(is_rear, coverage, 0.0);
-    output.accumulation_front = select(is_rear, f32x4(0.0), weighted);
-    output.revealage_front = select(is_rear, 0.0, coverage);
+    output.accumulation = f32x4(color * coverage, coverage) * weight;
+    output.revealage = coverage;
+
+    return output;
+}
+
+func split_by_refractor(in ForwardOutput shaded, f32x4 position) -> SplitForwardOutput {
+    // a zero leaves the other pair's blend untouched
+    let is_rear = position.z < refractor_depth.Load(i32x3(i32x2(position.xy), 0));
+
+    SplitForwardOutput output;
+    output.accumulation = select(is_rear, shaded.accumulation, f32x4(0.0));
+    output.revealage = select(is_rear, shaded.revealage, 0.0);
+    output.accumulation_front = select(is_rear, f32x4(0.0), shaded.accumulation);
+    output.revealage_front = select(is_rear, 0.0, shaded.revealage);
 
     return output;
 }

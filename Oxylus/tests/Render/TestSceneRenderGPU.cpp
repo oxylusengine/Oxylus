@@ -98,9 +98,13 @@ protected:
 
   // a square that faces the camera, `half_size` from its middle to an edge
   auto add_square(std::string_view name, glm::vec3 position, f32 half_size, glm::vec3 color) -> flecs::entity {
+    return add_square(name, position, half_size, Material{.albedo_color = glm::vec4(color, 1.0f)});
+  }
+
+  auto add_square(std::string_view name, glm::vec3 position, f32 half_size, const Material& surface) -> flecs::entity {
     auto& asset_man = App::mod<AssetManager>();
     const auto material = asset_man.create_asset(AssetType::Material);
-    EXPECT_TRUE(asset_man.load_asset(material, Material{.albedo_color = glm::vec4(color, 1.0f)}));
+    EXPECT_TRUE(asset_man.load_asset(material, surface));
 
     const auto positions = std::array{
       glm::vec3(-half_size, -half_size, 0.0f),
@@ -498,6 +502,15 @@ protected:
     handle.take_over(uuid);
 
     return handle;
+  }
+
+  // the same color in any light
+  static auto glowing(glm::vec3 color, f32 alpha) -> Material {
+    return {
+      .albedo_color = glm::vec4(0.0f, 0.0f, 0.0f, alpha),
+      .emissive_color = color,
+      .alpha_mode = alpha < 1.0f ? AlphaMode::Blend : AlphaMode::Opaque,
+    };
   }
 
   // a wall 10 units across the screen, and a small square in front of it that is only lit from the right
@@ -949,6 +962,7 @@ TEST_F(SceneLightingGPU, DrawsIntoTargetsOfAnySize) {
   camera.set<ChromaticAberrationComponent>({}).set<VignetteComponent>({}).set<FilmGrainComponent>({.amount = 0.1f});
   add_sky({}, glm::vec3(1.0f));
   add_square("wall", {0.0f, 0.0f, -5.0f}, 5.0f, {0.5f, 0.5f, 0.5f});
+  add_square("pane", {0.0f, 0.0f, -4.0f}, 4.0f, glowing({1.0f, 1.0f, 1.0f}, 0.5f));
   auto& context = App::get_rendercontext();
   App::mod<AssetManager>().commit();
   for (const auto size : {glm::ivec2(1, 1), glm::ivec2(3, 2), glm::ivec2(17, 15), glm::ivec2(333, 7)}) {
@@ -974,6 +988,162 @@ TEST_F(SceneLightingGPU, DrawsIntoTargetsOfAnySize) {
     EXPECT_TRUE(readback.read(middle * sizeof(Pixel), pixel));
     EXPECT_GT(pixel[0], 100);
   }
+}
+
+TEST_F(SceneLightingGPU, WhatBlendsShowsWhatIsBehindIt) {
+  constexpr auto BLUE = Pixel{0, 0, 255, 255};
+
+  auto& cvar = scene->renderer_cvar;
+  add_sky({}, {});
+  auto wall = add_square("wall", {0.0f, 0.0f, -5.0f}, 5.0f, glowing({0.0f, 0.0f, 1.0f}, 1.0f));
+  auto pane = add_square("pane", {0.0f, 0.0f, -4.0f}, 2.0f, glowing({1.0f, 0.0f, 0.0f}, 0.5f));
+
+  // half of each, 188 in sRGB
+  constexpr auto HALF = Pixel{188, 0, 188, 255};
+  const auto frame = draw_frame();
+  EXPECT_TRUE(is_near(frame.at(32, 32), HALF));
+  EXPECT_TRUE(is_near(frame.at(8, 32), BLUE));
+  EXPECT_TRUE(is_near(draw_upload().at(32, 32), HALF));
+
+  // culled another way
+  cvar.cvar_culling_occlusion.set(0);
+  EXPECT_TRUE(is_near(draw_frame().at(32, 32), HALF));
+  cvar.cvar_culling_occlusion.set(1);
+
+  pane.set<TransformComponent>({.position = {0.0f, 0.0f, -6.0f}});
+  EXPECT_TRUE(is_near(draw_frame().at(32, 32), BLUE));
+
+  // nothing behind it but the background
+  wall.destruct();
+  EXPECT_TRUE(is_near(draw_frame().at(32, 32), {188, 0, 0, 255}));
+  cvar.cvar_transparent_background.set(1);
+  EXPECT_NEAR(draw_frame().at(32, 32)[3], 128, 2);
+}
+
+TEST_F(SceneLightingGPU, BlendingNeedsNoOrder) {
+  add_sky({}, {});
+  add_square("wall", {0.0f, 0.0f, -5.0f}, 5.0f, glowing({0.0f, 0.0f, 1.0f}, 1.0f));
+
+  auto frames = std::vector<Frame>();
+  for (const auto is_near_first : {true, false}) {
+    auto panes = std::vector<flecs::entity>();
+    for (const auto is_red : {is_near_first, !is_near_first}) {
+      const auto position = glm::vec3(0.0f, 0.0f, is_red ? -3.0f : -4.0f);
+      const auto color = is_red ? glm::vec3(1.0f, 0.0f, 0.0f) : glm::vec3(0.0f, 1.0f, 0.0f);
+      panes.push_back(add_square(is_red ? "red" : "green", position, 1.0f, glowing(color, 0.5f)));
+    }
+
+    frames.push_back(draw_frame());
+    for (auto pane : panes) {
+      pane.destruct();
+    }
+  }
+
+  // a quarter of the wall is left, 137 in sRGB, and of the other two the closer one shows more
+  const auto pixel = frames[0].at(32, 32);
+  EXPECT_NEAR(pixel[2], 137, 3);
+  EXPECT_GT(pixel[0], pixel[1] + 20);
+  EXPECT_GT(pixel[1], 100);
+  EXPECT_TRUE(is_near(frames[1].at(32, 32), pixel));
+}
+
+// the two are lit by shaders of their own. The shadow of the caster has its left edge on the wall at -1 or -2, and
+// close up it is only as sharp as the pages that were drawn for whichever wall is there
+TEST_F(SceneLightingGPU, WhatBlendsIsLitLikeWhatIsOpaque) {
+  scene->renderer_cvar.cvar_vbgtao_enable.set(0);
+  add_square("caster", {2.0f, 0.0f, -3.0f}, 1.0f, {0.5f, 0.5f, 0.5f});
+
+  const auto compare = [this](std::string_view light) -> void {
+    SCOPED_TRACE(light);
+    auto material = Material{.albedo_color = {0.8f, 0.4f, 0.2f, 1.0f}, .roughness_factor = 0.4f};
+    auto wall = add_square("opaque wall", {0.0f, 0.0f, -5.0f}, 5.0f, material);
+    const auto opaque = draw_frame();
+    wall.destruct();
+
+    material.alpha_mode = AlphaMode::Blend;
+    wall = add_square("blend wall", {0.0f, 0.0f, -5.0f}, 5.0f, material);
+    const auto blended = draw_frame();
+    wall.destruct();
+
+    EXPECT_GT(opaque.at(4, 32)[0], 40);
+    auto different = 0;
+    for (auto y = 0_u32; y < SIZE; y++) {
+      for (auto x = 0_u32; x < SIZE; x++) {
+        different += is_near(blended.at(x, y), opaque.at(x, y), 6) ? 0 : 1;
+      }
+    }
+    EXPECT_EQ(different, 0);
+  };
+
+  auto sky = add_sky({}, glm::vec3(0.5f));
+  compare("sky");
+  sky.destruct();
+  sky = add_sky({}, {});
+
+  const auto look_closely_at = [this](f32 x) -> void {
+    camera.set<TransformComponent>({.position = {x, 0.0f, 0.0f}}).set<CameraComponent>({.fov = 10.0f});
+  };
+  look_closely_at(-1.0f);
+  auto sun = add_sun({1.0f, 0.0f, 1.0f}, glm::pi<f32>());
+  compare("sun");
+  sun.destruct();
+  look_closely_at(-2.0f);
+  auto spot = add_light(
+    {.type = LightComponent::LightType::Spot,
+     .color = glm::vec3(1.0f),
+     .intensity = 300.0f,
+     .radius = 30.0f,
+     .outer_cone_angle = glm::radians(50.0f),
+     .inner_cone_angle = glm::radians(45.0f)},
+    {4.0f, 0.0f, -1.0f},
+    {-1.0f, 0.0f, -1.0f}
+  );
+  compare("spot light");
+  spot.destruct();
+  sky.destruct();
+
+  camera.set<TransformComponent>({}).set<CameraComponent>({.fov = 90.0f});
+  sun = add_sun({0.0f, 1.0f, 1.0f}, 2.0f);
+  sun.add<AtmosphereComponent>();
+  compare("atmosphere");
+}
+
+TEST_F(SceneLightingGPU, ADoubleSidedPaneIsLitOnBothSides) {
+  add_sky({}, {});
+  add_sun({0.0f, 0.0f, 1.0f}, glm::pi<f32>());
+  auto material = Material{.albedo_color = {0.5f, 0.5f, 0.5f, 0.9f}, .alpha_mode = AlphaMode::Blend};
+  const auto turned = TransformComponent{
+    .position = {0.0f, 0.0f, -5.0f},
+    .rotation = glm::angleAxis(glm::pi<f32>(), glm::vec3(0.0f, 1.0f, 0.0f)),
+  };
+
+  auto pane = add_square("one sided", {0.0f, 0.0f, -5.0f}, 2.0f, material);
+  const auto front = draw_frame().at(32, 32);
+  EXPECT_GT(front[0], 150);
+  pane.set<TransformComponent>(turned);
+  EXPECT_TRUE(is_near(draw_frame().at(32, 32), BLACK));
+  pane.destruct();
+
+  material.double_sided = true;
+  pane = add_square("double sided", {0.0f, 0.0f, -5.0f}, 2.0f, material);
+  EXPECT_TRUE(is_near(draw_frame().at(32, 32), front));
+  pane.set<TransformComponent>(turned);
+  EXPECT_TRUE(is_near(draw_frame().at(32, 32), front));
+}
+
+TEST_F(SceneLightingGPU, TheCoverageViewShowsWhatBlends) {
+  add_sky({}, {});
+  add_square("wall", {0.0f, 0.0f, -5.0f}, 5.0f, glowing({0.0f, 0.0f, 1.0f}, 1.0f));
+  scene->renderer_cvar.cvar_debug_view.set(std::to_underlying(GPU::DebugView::TransparencyCoverage));
+
+  // nothing blends, so it stays the lit scene
+  EXPECT_TRUE(is_near(draw_frame().at(32, 32), {0, 0, 255, 255}));
+
+  add_square("pane", {0.0f, 0.0f, -4.0f}, 2.0f, glowing({0.0f, 1.0f, 0.0f}, 0.5f));
+  add_square("hidden", {0.0f, 0.0f, -6.0f}, 6.0f, glowing({0.0f, 1.0f, 0.0f}, 0.5f));
+  const auto frame = draw_frame();
+  EXPECT_TRUE(is_near(frame.at(32, 32), {188, 0, 0, 255}));
+  EXPECT_EQ(frame.at(8, 32), BLACK);
 }
 
 // a frame takes no time in a test, so the exposure only moves when the camera cuts

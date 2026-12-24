@@ -1,7 +1,6 @@
 #include "Render/Passes/Lighting.hpp"
 
 #include <algorithm>
-#include <ankerl/svector.h>
 #include <cstring>
 #include <gir/gir.hpp>
 #include <span>
@@ -22,16 +21,6 @@ constexpr static auto AERIAL_PERSPECTIVE_EXTENT = gir::Extent3D{32, 32, 32};
 constexpr static auto SUN_AMBIENT_STRENGTH = 0.15f;
 // the ambient light of a scene without an atmosphere or a sky
 constexpr static auto BASE_AMBIENT_COLOR = glm::vec3(0.02f, 0.03f, 0.04f);
-
-// the atmosphere as this frame's camera sees it
-struct SkyValues {
-  // a GPU::Atmosphere
-  gir::ValueId atmosphere = gir::ValueId::Invalid;
-  gir::ValueId transmittance = gir::ValueId::Invalid;
-  gir::ValueId cubemap = gir::ValueId::Invalid;
-  gir::ValueId view = gir::ValueId::Invalid;
-  gir::ValueId aerial_perspective = gir::ValueId::Invalid;
-};
 
 static auto to_lut_size(const gir::Extent3D& extent) -> glm::ivec3 {
   return {static_cast<i32>(extent.width), static_cast<i32>(extent.height), static_cast<i32>(extent.depth)};
@@ -78,7 +67,12 @@ auto AtmosphereImages::create(this AtmosphereImages& self) -> bool {
   return self.transmittance && self.multiscattering && self.cubemap;
 }
 
-static auto draw_sky(
+// the shaders normalize the direction even when there is no sun
+static auto sun_of(const SceneLighting& lighting) -> GPU::DirectionalLight {
+  return lighting.sun.value_or(GPU::DirectionalLight{.intensity = 0.0f, .direction = glm::vec3(0.0f, 1.0f, 0.0f)});
+}
+
+static auto draw_atmosphere(
   gir::Module& module,
   RenderContext& render_context,
   const SceneLighting& lighting,
@@ -98,7 +92,7 @@ static auto draw_sky(
   const auto linear_clamped = render_context.sampler_handle(LinearSamplerClamped);
   const auto multiscattering = module.import_image(images.multiscattering.image, images.multiscattering.access);
   const auto sky = SkyValues{
-    .atmosphere = filled_buffer(
+    .environment = filled_buffer(
       module,
       gir::BufferUsage::Uniform | gir::BufferUsage::Storage,
       atmosphere,
@@ -131,12 +125,12 @@ static auto draw_sky(
 
     module //
       .begin_compute(
-        {{sky.transmittance, gir::Access::ComputeWrite}, {sky.atmosphere, gir::Access::ComputeUniformRead}}
+        {{sky.transmittance, gir::Access::ComputeWrite}, {sky.environment, gir::Access::ComputeUniformRead}}
       )
       .with_name("sky transmittance")
       .bind_compute_pipeline(render_context.pipeline("sky_transmittance"))
       .bind_image(0, 0, sky.transmittance)
-      .bind_buffer(0, 1, sky.atmosphere)
+      .bind_buffer(0, 1, sky.environment)
       .dispatch_invocations_per_pixel(sky.transmittance)
       .end_compute();
 
@@ -144,14 +138,14 @@ static auto draw_sky(
       .begin_compute(
         {{sky.transmittance, gir::Access::ComputeSampled},
          {multiscattering, gir::Access::ComputeWrite},
-         {sky.atmosphere, gir::Access::ComputeUniformRead}}
+         {sky.environment, gir::Access::ComputeUniformRead}}
       )
       .with_name("sky multiscattering")
       .bind_compute_pipeline(render_context.pipeline("sky_multiscatter"))
       .bind_sampler(0, 0, linear_clamped)
       .bind_image(0, 1, sky.transmittance)
       .bind_image(0, 2, multiscattering)
-      .bind_buffer(0, 3, sky.atmosphere)
+      .bind_buffer(0, 3, sky.environment)
       .dispatch_invocations_per_pixel(multiscattering)
       .end_compute();
   }
@@ -160,7 +154,7 @@ static auto draw_sky(
     .begin_compute(
       {{sky.transmittance, gir::Access::ComputeSampled},
        {multiscattering, gir::Access::ComputeSampled},
-       {sky.atmosphere, gir::Access::ComputeUniformRead},
+       {sky.environment, gir::Access::ComputeUniformRead},
        {sky.view, gir::Access::ComputeWrite}}
     )
     .with_name("sky view")
@@ -168,7 +162,7 @@ static auto draw_sky(
     .bind_sampler(0, 0, linear_clamped)
     .bind_image(0, 1, sky.transmittance)
     .bind_image(0, 2, multiscattering)
-    .bind_buffer(0, 3, sky.atmosphere)
+    .bind_buffer(0, 3, sky.environment)
     .bind_image(0, 4, sky.view)
     .push_constants(PushConstants(sun.direction, sun.intensity, glm::vec3(camera.position)))
     .dispatch_invocations_per_pixel(sky.view)
@@ -182,7 +176,7 @@ static auto draw_sky(
        {sky.transmittance, gir::Access::ComputeSampled},
        {camera_buffer, gir::Access::ComputeUniformRead},
        {sky.cubemap, gir::Access::ComputeRW},
-       {sky.atmosphere, gir::Access::ComputeRead}}
+       {sky.environment, gir::Access::ComputeRead}}
     )
     .with_name("sky cubemap")
     .bind_compute_pipeline(render_context.pipeline("sky_ibl"))
@@ -191,7 +185,7 @@ static auto draw_sky(
     .bind_image(0, 2, sky.transmittance)
     .bind_buffer(0, 3, camera_buffer)
     .bind_image(0, 4, sky.cubemap)
-    .push_constant_address(0, sky.atmosphere)
+    .push_constant_address(0, sky.environment)
     .push_constants_at(
       sizeof(u64),
       PushConstants(
@@ -209,7 +203,7 @@ static auto draw_sky(
     .begin_compute(
       {{sky.transmittance, gir::Access::ComputeSampled},
        {multiscattering, gir::Access::ComputeSampled},
-       {sky.atmosphere, gir::Access::ComputeUniformRead},
+       {sky.environment, gir::Access::ComputeUniformRead},
        {camera_buffer, gir::Access::ComputeUniformRead},
        {sky.aerial_perspective, gir::Access::ComputeWrite}}
     )
@@ -218,7 +212,7 @@ static auto draw_sky(
     .bind_sampler(0, 0, linear_clamped)
     .bind_image(0, 1, sky.transmittance)
     .bind_image(0, 2, multiscattering)
-    .bind_buffer(0, 3, sky.atmosphere)
+    .bind_buffer(0, 3, sky.environment)
     .bind_buffer(0, 4, camera_buffer)
     .bind_image(0, 5, sky.aerial_perspective)
     .push_constants(PushConstants(sun.direction, sun.intensity))
@@ -305,19 +299,58 @@ static auto trace_sun_contact_shadows(
   return visibility;
 }
 
-auto draw_lighting(
+// a scene without an atmosphere
+static auto create_plain_sky(gir::Module& module, const GPU::Sky& sky) -> SkyValues {
+  ZoneScoped;
+
+  const auto empty_image = [&module](const gir::ImageInfo& info) -> gir::ValueId {
+    const auto image = module.transient_image(info);
+    module.clear(image, gir::ClearValue::color(0.0f, 0.0f, 0.0f, 0.0f));
+
+    return image;
+  };
+  constexpr auto USAGE = gir::ImageUsage::Sampled | gir::ImageUsage::TransferDst;
+  const auto flat = empty_image({
+    .extent = {1, 1, 1},
+    .format = gir::Format::RGBA16Float,
+    .usage = USAGE,
+    .name = "no sky",
+  });
+
+  return {
+    .environment = filled_buffer(module, gir::BufferUsage::Storage, sky, "sky"),
+    .transmittance = flat,
+    .cubemap = empty_image({
+      .extent = {1, 1, 1},
+      .format = gir::Format::RGBA16Float,
+      .usage = USAGE,
+      .view_type = gir::ImageViewType::Cube,
+      .flags = gir::ImageFlags::CubeCompatible,
+      .array_layers = 6,
+      .name = "no sky cubemap",
+    }),
+    .view = flat,
+    .aerial_perspective = empty_image({
+      .extent = {1, 1, 1},
+      .format = gir::Format::RGBA16Float,
+      .usage = USAGE,
+      .image_type = gir::ImageType::e3D,
+      .view_type = gir::ImageViewType::e3D,
+      .name = "no sky aerial perspective",
+    }),
+  };
+}
+
+auto prepare_lighting(
   gir::Module& module,
   RenderContext& render_context,
   const SceneLighting& lighting,
   const LightValues& lights,
-  const option<ShadowValues>& shadows,
+  const ShadowValues& shadows,
   AtmosphereImages& atmosphere_images,
   const GPU::Camera& camera,
-  gir::ValueId camera_buffer,
-  gir::ValueId depth,
-  const GBuffer& gbuffer,
-  gir::ValueId ambient_occlusion
-) -> gir::ValueId {
+  gir::ValueId camera_buffer
+) -> LightingValues {
   ZoneScoped;
 
   auto flags = GPU::SceneFlags::None;
@@ -333,6 +366,48 @@ auto draw_lighting(
   if (lighting.is_background_transparent) {
     flags |= GPU::SceneFlags::TransparentBackground;
   }
+
+  const auto sun = sun_of(lighting);
+  return {
+    .flags = flags,
+    .settings = filled_buffer(
+      module,
+      gir::BufferUsage::Storage,
+      GPU::PBRLighting{
+        .vsm = shadows.sun_context,
+        .sun_direction = sun.direction,
+        .sun_intensity = sun.intensity,
+        .base_ambient_color = BASE_AMBIENT_COLOR,
+        .light_count = lights.count,
+        .light_grid_origin = lights.grid_origin,
+        .contact_shadows = lighting.contact_shadows.value_or(GPU::ContactShadowTraceSettings{}),
+        .sun_contact_shadow_strength = lighting.sun_contact_shadow_strength,
+      },
+      "lighting"
+    ),
+    .lights = lights,
+    .shadows = shadows,
+    .sky = lighting.atmosphere
+             ? draw_atmosphere(module, render_context, lighting, atmosphere_images, sun, camera, camera_buffer)
+             : create_plain_sky(module, lighting.sky.value_or(GPU::Sky{})),
+  };
+}
+
+auto draw_lighting(
+  gir::Module& module,
+  RenderContext& render_context,
+  const SceneLighting& lighting,
+  const LightingValues& values,
+  const GPU::Camera& camera,
+  gir::ValueId camera_buffer,
+  gir::ValueId depth,
+  const GBuffer& gbuffer,
+  gir::ValueId ambient_occlusion
+) -> gir::ValueId {
+  ZoneScoped;
+
+  const auto& [scene_flags, settings, lights, shadows, sky] = values;
+  auto flags = scene_flags;
   if (ambient_occlusion != gir::ValueId::Invalid) {
     flags |= GPU::SceneFlags::HasGTAO;
   }
@@ -348,64 +423,21 @@ auto draw_lighting(
     flags |= GPU::SceneFlags::HasLocalContactShadows;
   }
 
-  // the shaders normalize the direction even when there is no sun
-  const auto sun = lighting.sun.value_or(
-    GPU::DirectionalLight{.intensity = 0.0f, .direction = glm::vec3(0.0f, 1.0f, 0.0f)}
-  );
-
-  const auto lighting_buffer = filled_buffer(
-    module,
-    gir::BufferUsage::Storage,
-    GPU::PBRLighting{
-      .vsm = shadows ? shadows->sun_context : GPU::VSMContext{},
-      .sun_direction = sun.direction,
-      .sun_intensity = sun.intensity,
-      .base_ambient_color = BASE_AMBIENT_COLOR,
-      .light_count = lights.count,
-      .light_grid_origin = lights.grid_origin,
-      .contact_shadows = lighting.contact_shadows.value_or(GPU::ContactShadowTraceSettings{}),
-      .sun_contact_shadow_strength = lighting.sun_contact_shadow_strength,
-    },
-    "lighting"
-  );
-
-  auto sky = SkyValues{};
-  if (lighting.atmosphere) {
-    sky = draw_sky(module, render_context, lighting, atmosphere_images, sun, camera, camera_buffer);
-  }
-
-  // the shader takes one or the other at the same place
-  const auto background = lighting.atmosphere ? sky.atmosphere
-                                              : filled_buffer(
-                                                  module,
-                                                  gir::BufferUsage::Storage,
-                                                  lighting.sky.value_or(GPU::Sky{}),
-                                                  "sky"
-                                                );
-
-  // there may be no shadows and nothing occluded, so these stand in for both
-  const auto no_pages = module.transient_image({
-    .extent = {1, 1, 1},
-    .format = gir::Format::R32Uint,
-    .usage = gir::ImageUsage::Sampled | gir::ImageUsage::TransferDst,
-    .view_type = gir::ImageViewType::e2DArray,
-    .name = "no shadow pages",
-  });
+  // there may be nothing occluded
   const auto white = module.transient_image({
     .extent = {1, 1, 1},
     .format = gir::Format::R8Unorm,
     .usage = gir::ImageUsage::Sampled | gir::ImageUsage::TransferDst,
     .name = "white",
   });
-  module.clear(no_pages, gir::ClearValue::color_u32({0, 0, 0, 0}))
-    .clear(white, gir::ClearValue::color(1.0f, 1.0f, 1.0f, 1.0f));
+  module.clear(white, gir::ClearValue::color(1.0f, 1.0f, 1.0f, 1.0f));
   if (ambient_occlusion == gir::ValueId::Invalid) {
     ambient_occlusion = white;
   }
   auto contact_visibility = white;
   if (has_sun_contact_shadows) {
     contact_visibility =
-      trace_sun_contact_shadows(module, render_context, *lighting.contact_shadows, sun, camera, depth);
+      trace_sun_contact_shadows(module, render_context, *lighting.contact_shadows, sun_of(lighting), camera, depth);
   }
 
   const auto color = module.transient_image({
@@ -415,56 +447,44 @@ auto draw_lighting(
     .name = "lit color",
   });
 
-  auto accesses = ankerl::svector<gir::ResourceAccess, 24>{
-    {color, gir::Access::ColorWrite},
-    {depth, gir::Access::FragmentSampled},
-    {gbuffer.albedo, gir::Access::FragmentSampled},
-    {gbuffer.normal, gir::Access::FragmentSampled},
-    {gbuffer.emissive, gir::Access::FragmentSampled},
-    {gbuffer.metallic_roughness, gir::Access::FragmentSampled},
-    {ambient_occlusion, gir::Access::FragmentSampled},
-    {contact_visibility, gir::Access::FragmentSampled},
-    {no_pages, gir::Access::FragmentSampled},
-    {white, gir::Access::FragmentSampled},
-    {camera_buffer, gir::Access::FragmentUniformRead},
-    {background, gir::Access::FragmentRead},
-    {lighting_buffer, gir::Access::FragmentRead},
-    {lights.lights, gir::Access::FragmentRead},
-    {lights.grid, gir::Access::FragmentRead},
-  };
-  if (shadows) {
-    accesses.push_back({shadows->sun_pages, gir::Access::FragmentSampled});
-    accesses.push_back({shadows->pointspot_pages, gir::Access::FragmentSampled});
-    accesses.push_back({shadows->physical_pages, gir::Access::FragmentSampled});
-    accesses.push_back({shadows->clipmaps, gir::Access::FragmentRead});
-    accesses.push_back({shadows->pointspot_views, gir::Access::FragmentRead});
-  }
-  if (lighting.atmosphere) {
-    accesses.push_back({sky.transmittance, gir::Access::FragmentSampled});
-    accesses.push_back({sky.aerial_perspective, gir::Access::FragmentSampled});
-    accesses.push_back({sky.cubemap, gir::Access::FragmentSampled});
-    accesses.push_back({sky.view, gir::Access::FragmentSampled});
-  }
-
-  auto pass = module.begin_rendering(accesses)
+  auto pass = module
+                .begin_rendering(
+                  {{color, gir::Access::ColorWrite},
+                   {depth, gir::Access::FragmentSampled},
+                   {gbuffer.albedo, gir::Access::FragmentSampled},
+                   {gbuffer.normal, gir::Access::FragmentSampled},
+                   {gbuffer.emissive, gir::Access::FragmentSampled},
+                   {gbuffer.metallic_roughness, gir::Access::FragmentSampled},
+                   {ambient_occlusion, gir::Access::FragmentSampled},
+                   {contact_visibility, gir::Access::FragmentSampled},
+                   {camera_buffer, gir::Access::FragmentUniformRead},
+                   {settings, gir::Access::FragmentRead},
+                   {lights.lights, gir::Access::FragmentRead},
+                   {lights.grid, gir::Access::FragmentRead},
+                   {shadows.sun_pages, gir::Access::FragmentSampled},
+                   {shadows.pointspot_pages, gir::Access::FragmentSampled},
+                   {shadows.physical_pages, gir::Access::FragmentSampled},
+                   {shadows.clipmaps, gir::Access::FragmentRead},
+                   {shadows.pointspot_views, gir::Access::FragmentRead},
+                   {sky.environment, gir::Access::FragmentRead},
+                   {sky.transmittance, gir::Access::FragmentSampled},
+                   {sky.aerial_perspective, gir::Access::FragmentSampled},
+                   {sky.cubemap, gir::Access::FragmentSampled},
+                   {sky.view, gir::Access::FragmentSampled}}
+                )
                 .with_name("lighting")
                 .bind_graphics_pipeline(
                   render_context.pipeline(lighting.atmosphere ? "pbr_apply" : "pbr_apply_no_atmos")
                 )
                 .set_viewport(0, gir::Rect2DSpec::framebuffer())
                 .set_scissor(0, gir::Rect2DSpec::framebuffer());
+  // the other pipeline has no bindings for these
   if (lighting.atmosphere) {
     pass.bind_sampler(0, 0, render_context.sampler_handle(LinearSamplerClamped))
       .bind_image(0, 13, sky.transmittance)
       .bind_image(0, 14, sky.aerial_perspective)
       .bind_image(0, 15, sky.cubemap)
       .bind_image(0, 16, sky.view);
-  }
-  // no shader follows these addresses for a light without a shadow
-  if (shadows) {
-    pass.push_constant_address(32, shadows->pointspot_views).push_constant_address(40, shadows->clipmaps);
-  } else {
-    pass.push_constants_at(32, PushConstants(0_u64, 0_u64));
   }
 
   pass.bind_sampler(0, 1, render_context.sampler_handle(LinearSamplerRepeated))
@@ -476,16 +496,18 @@ auto draw_lighting(
     .bind_image(0, 7, gbuffer.metallic_roughness)
     .bind_image(0, 8, ambient_occlusion)
     .bind_buffer(0, 9, camera_buffer)
-    .bind_image(0, 10, shadows ? shadows->sun_pages : no_pages)
-    .bind_image(0, 11, shadows ? shadows->pointspot_pages : no_pages)
-    .bind_image(0, 12, shadows ? shadows->physical_pages : white)
+    .bind_image(0, 10, shadows.sun_pages)
+    .bind_image(0, 11, shadows.pointspot_pages)
+    .bind_image(0, 12, shadows.physical_pages)
     .bind_image(0, 17, contact_visibility)
     .specialize_constant(0, std::to_underlying(flags))
-    .specialize_constant(1, shadows && shadows->has_sun ? 1_u32 : 0_u32)
-    .push_constant_address(0, background)
-    .push_constant_address(8, lighting_buffer)
+    .specialize_constant(1, shadows.has_sun ? 1_u32 : 0_u32)
+    .push_constant_address(0, sky.environment)
+    .push_constant_address(8, settings)
     .push_constant_address(16, lights.lights)
     .push_constant_address(24, lights.grid)
+    .push_constant_address(32, shadows.pointspot_views)
+    .push_constant_address(40, shadows.clipmaps)
     .draw(3, 1)
     .end_rendering();
 

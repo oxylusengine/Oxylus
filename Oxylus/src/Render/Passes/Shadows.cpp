@@ -718,30 +718,32 @@ static auto invalidate_pointspot_pages(
   }
 }
 
-// asks for every page that lighting is going to sample
+// asks for every page that lighting `surface` is going to sample. One that blends finds its normal through its ids, and
+// skips the pixels where `opaque_depth` is all there is
 static auto mark_sun_pages(
   gir::Module& module,
   const RenderContext& render_context,
   const SunValues& sun,
   const PageAllocator& allocator,
   const SceneValues& scene,
-  gir::ValueId meshlet_instances,
-  const VisBuffer& visbuffer,
+  const VisBuffer& surface,
+  gir::ValueId opaque_depth,
   const GBuffer& gbuffer
 ) -> void {
   ZoneScoped;
 
-  // everything after the allocator is only read for transparent surfaces
+  const auto is_blending = surface.depth != opaque_depth;
   module //
     .begin_compute(with_page_lists(
       {{scene.camera, gir::Access::ComputeUniformRead},
        {sun.clipmaps, gir::Access::ComputeRead},
-       {visbuffer.depth, gir::Access::ComputeSampled},
+       {surface.depth, gir::Access::ComputeSampled},
        {gbuffer.normal, gir::Access::ComputeSampled},
        {sun.pages, gir::Access::ComputeRW},
        {allocator.state, gir::Access::ComputeRW},
-       {visbuffer.ids, gir::Access::ComputeSampled},
-       {meshlet_instances, gir::Access::ComputeRead},
+       {surface.ids, gir::Access::ComputeSampled},
+       {opaque_depth, gir::Access::ComputeSampled},
+       {surface.meshlet_instances, gir::Access::ComputeRead},
        {scene.mesh_instances, gir::Access::ComputeRead},
        {scene.meshes, gir::Access::ComputeRead},
        {scene.transforms, gir::Access::ComputeRead},
@@ -749,24 +751,24 @@ static auto mark_sun_pages(
       allocator,
       gir::Access::ComputeRW
     ))
-    .with_name("mark visible sun pages")
+    .with_name(is_blending ? "mark blend sun pages" : "mark visible sun pages")
     .bind_compute_pipeline(render_context.pipeline("rmvsm_mark_visible_pages"))
     .bind_buffer(0, 0, scene.camera)
     .bind_buffer(0, 1, sun.clipmaps)
-    .bind_image(0, 2, visbuffer.depth)
+    .bind_image(0, 2, surface.depth)
     .bind_image(0, 3, gbuffer.normal)
     .bind_image(0, 4, sun.pages)
     .bind_buffer(0, 6, allocator.state)
-    .bind_image(0, 7, visbuffer.ids)
-    .bind_image(0, 8, visbuffer.depth)
-    .bind_buffer(0, 9, meshlet_instances)
+    .bind_image(0, 7, surface.ids)
+    .bind_image(0, 8, opaque_depth)
+    .bind_buffer(0, 9, surface.meshlet_instances)
     .bind_buffer(0, 10, scene.mesh_instances)
     .bind_buffer(0, 11, scene.meshes)
     .bind_buffer(0, 12, scene.transforms)
     .bind_buffer(0, 13, scene.materials)
-    .specialize_constant(0, false)
+    .specialize_constant(0, is_blending)
     .push_constants(sun.context)
-    .dispatch_invocations_per_pixel(visbuffer.depth)
+    .dispatch_invocations_per_pixel(surface.depth)
     .end_compute();
 }
 
@@ -777,32 +779,34 @@ static auto mark_pointspot_pages(
   const PageAllocator& allocator,
   const LightValues& lights,
   gir::ValueId camera_buffer,
-  const VisBuffer& visbuffer
+  const VisBuffer& surface,
+  gir::ValueId opaque_depth
 ) -> void {
   ZoneScoped;
 
-  // the last two images are only read for transparent surfaces
+  const auto is_blending = surface.depth != opaque_depth;
   module //
     .begin_compute(with_page_lists(
       with_mips(
         {{camera_buffer, gir::Access::ComputeUniformRead},
          {pointspot.views, gir::Access::ComputeRead},
          {lights.grid, gir::Access::ComputeRead},
-         {visbuffer.depth, gir::Access::ComputeSampled},
+         {surface.depth, gir::Access::ComputeSampled},
          {allocator.state, gir::Access::ComputeRW},
-         {visbuffer.ids, gir::Access::ComputeSampled}},
+         {surface.ids, gir::Access::ComputeSampled},
+         {opaque_depth, gir::Access::ComputeSampled}},
         pointspot,
         gir::Access::ComputeRW
       ),
       allocator,
       gir::Access::ComputeRW
     ))
-    .with_name("mark visible point and spot pages")
+    .with_name(is_blending ? "mark blend point and spot pages" : "mark visible point and spot pages")
     .bind_compute_pipeline(render_context.pipeline("rmvsm_mark_visible_pages_pointspot"))
     .bind_buffer(0, 0, camera_buffer)
     .bind_buffer(0, 1, pointspot.views)
     .bind_buffer(0, 2, lights.grid)
-    .bind_image(0, 3, visbuffer.depth)
+    .bind_image(0, 3, surface.depth)
     .bind_image(0, 4, pointspot.mips[0])
     .bind_image(0, 5, pointspot.mips[1])
     .bind_image(0, 6, pointspot.mips[2])
@@ -810,14 +814,23 @@ static auto mark_pointspot_pages(
     .bind_image(0, 8, pointspot.mips[4])
     .bind_image(0, 9, pointspot.mips[5])
     .bind_buffer(0, 11, allocator.state)
-    .bind_image(0, 12, visbuffer.ids)
-    .bind_image(0, 13, visbuffer.depth)
-    .specialize_constant(0, false)
+    .bind_image(0, 12, surface.ids)
+    .bind_image(0, 13, opaque_depth)
+    .specialize_constant(0, is_blending)
     .push_constants(PushConstants(pointspot.context, lights.grid_origin))
-    .dispatch_invocations_per_pixel(visbuffer.depth)
+    .dispatch_invocations_per_pixel(surface.depth)
     .end_compute();
+}
 
-  // the last mip is always there, for what found no memory in a better one
+// the last mip is always there, for what found no memory in a better one
+static auto mark_coarse_pointspot_pages(
+  gir::Module& module,
+  const RenderContext& render_context,
+  const PointSpotValues& pointspot,
+  const PageAllocator& allocator
+) -> void {
+  ZoneScoped;
+
   module //
     .begin_compute(with_page_lists(
       {{pointspot.views, gir::Access::ComputeRead},
@@ -1396,6 +1409,34 @@ static auto draw_pointspot_pages(
   }
 }
 
+auto create_empty_shadows(gir::Module& module) -> ShadowValues {
+  ZoneScoped;
+
+  const auto no_pages = module.transient_image({
+    .extent = {1, 1, 1},
+    .format = gir::Format::R32Uint,
+    .usage = gir::ImageUsage::Sampled | gir::ImageUsage::TransferDst,
+    .view_type = gir::ImageViewType::e2DArray,
+    .name = "no shadow pages",
+  });
+  const auto no_depth = module.transient_image({
+    .extent = {1, 1, 1},
+    .format = gir::Format::R32Float,
+    .usage = gir::ImageUsage::Sampled | gir::ImageUsage::TransferDst,
+    .name = "no shadow depth",
+  });
+  module.clear(no_pages, gir::ClearValue::color_u32({0, 0, 0, 0}))
+    .clear(no_depth, gir::ClearValue::color(0.0f, 0.0f, 0.0f, 0.0f));
+
+  return {
+    .sun_pages = no_pages,
+    .pointspot_pages = no_pages,
+    .physical_pages = no_depth,
+    .clipmaps = zeroed_buffer(module, CLIPMAP_COUNT * sizeof(GPU::VirtualClipmap), "no sun clipmaps"),
+    .pointspot_views = zeroed_buffer(module, sizeof(GPU::VSMPointSpotView), "no point and spot views"),
+  };
+}
+
 auto draw_shadows(
   gir::Module& module,
   RenderContext& render_context,
@@ -1403,8 +1444,8 @@ auto draw_shadows(
   const SceneLighting& lighting,
   const LightValues& lights,
   const SceneValues& scene,
-  gir::ValueId meshlet_instances,
   const VisBuffer& visbuffer,
+  const option<VisBuffer>& blend_visbuffer,
   const GBuffer& gbuffer,
   glm::vec3 camera_position
 ) -> ShadowValues {
@@ -1456,13 +1497,32 @@ auto draw_shadows(
     };
   }
 
+  auto surfaces = ankerl::svector<VisBuffer, 2>{visbuffer};
+  if (blend_visbuffer) {
+    surfaces.push_back(*blend_visbuffer);
+  }
+
   if (has_sun) {
     invalidate_sun_pages(module, render_context, sun, scene, changed);
-    mark_sun_pages(module, render_context, sun, allocator, scene, meshlet_instances, visbuffer, gbuffer);
+    for (const auto& surface : surfaces) {
+      mark_sun_pages(module, render_context, sun, allocator, scene, surface, visbuffer.depth, gbuffer);
+    }
   }
   if (has_pointspot) {
     invalidate_pointspot_pages(module, render_context, maps, pointspot, scene, changed);
-    mark_pointspot_pages(module, render_context, pointspot, allocator, lights, scene.camera, visbuffer);
+    for (const auto& surface : surfaces) {
+      mark_pointspot_pages(
+        module,
+        render_context,
+        pointspot,
+        allocator,
+        lights,
+        scene.camera,
+        surface,
+        visbuffer.depth
+      );
+    }
+    mark_coarse_pointspot_pages(module, render_context, pointspot, allocator);
   }
 
   allocate_pages(module, render_context, allocator, sun_pages, pointspot);

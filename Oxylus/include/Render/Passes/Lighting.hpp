@@ -69,6 +69,28 @@ struct AtmosphereImages {
   auto create(this AtmosphereImages& self) -> bool;
 };
 
+// the background and the ambient light. Without an atmosphere all of the images are empty
+struct SkyValues {
+  // a GPU::Atmosphere, or the GPU::Sky when there is none, which shaders take at the same place
+  gir::ValueId environment = gir::ValueId::Invalid;
+  gir::ValueId transmittance = gir::ValueId::Invalid;
+  gir::ValueId cubemap = gir::ValueId::Invalid;
+  // as this frame's camera sees it
+  gir::ValueId view = gir::ValueId::Invalid;
+  gir::ValueId aerial_perspective = gir::ValueId::Invalid;
+};
+
+// what every pass that lights a surface reads
+struct LightingValues {
+  // what the scene has of all this
+  GPU::SceneFlags flags = GPU::SceneFlags::None;
+  // a GPU::PBRLighting
+  gir::ValueId settings = gir::ValueId::Invalid;
+  LightValues lights = {};
+  ShadowValues shadows = {};
+  SkyValues sky = {};
+};
+
 auto upload_lights(
   gir::Module& module,
   const RenderContext& render_context,
@@ -76,16 +98,26 @@ auto upload_lights(
   glm::vec3 camera_position
 ) -> LightValues;
 
-// lights the G-buffer and draws the background behind it, in linear HDR. `atmosphere_images` have to exist when the
-// scene has an atmosphere, and no light may have a slot in the shadow maps without `shadows`. `ambient_occlusion` is
-// what `generate_ambient_occlusion` returned, or Invalid when nothing is occluded
-auto draw_lighting(
+// draws the sky and gathers everything else a surface is lit with. `atmosphere_images` have to exist when the scene has
+// an atmosphere, and no light may have a slot in the shadow maps when `shadows` are the empty ones
+auto prepare_lighting(
   gir::Module& module,
   RenderContext& render_context,
   const SceneLighting& lighting,
   const LightValues& lights,
-  const option<ShadowValues>& shadows,
+  const ShadowValues& shadows,
   AtmosphereImages& atmosphere_images,
+  const GPU::Camera& camera,
+  gir::ValueId camera_buffer
+) -> LightingValues;
+
+// lights the G-buffer and draws the background behind it, in linear HDR. `ambient_occlusion` is what
+// `generate_ambient_occlusion` returned, or Invalid when nothing is occluded
+auto draw_lighting(
+  gir::Module& module,
+  RenderContext& render_context,
+  const SceneLighting& lighting,
+  const LightingValues& values,
   const GPU::Camera& camera,
   gir::ValueId camera_buffer,
   gir::ValueId depth,

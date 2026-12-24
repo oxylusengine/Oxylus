@@ -11,6 +11,7 @@
 #include "Memory/Stack.hpp"
 #include "Render/Passes/AmbientOcclusion.hpp"
 #include "Render/Passes/CullGeometry.hpp"
+#include "Render/Passes/Transparency.hpp"
 #include "Render/RenderContext.hpp"
 #include "Render/Renderer.hpp"
 #include "Render/Utils/ArrayUpload.hpp"
@@ -42,25 +43,26 @@ constexpr static auto AMBIENT_OCCLUSION_QUALITIES = std::array{
 };
 
 // the views what is drawn so far can fill in. Everything else shows the lit scene
-static auto to_shown_view(GPU::DebugView view, bool has_ambient_occlusion) -> GPU::DebugView {
+static auto to_shown_view(GPU::DebugView view, bool has_ambient_occlusion, bool has_blend_materials) -> GPU::DebugView {
   switch (view) {
-    case GPU::DebugView::Triangles      :
-    case GPU::DebugView::Meshlets       :
-    case GPU::DebugView::Overdraw       :
-    case GPU::DebugView::Materials      :
-    case GPU::DebugView::MeshInstances  :
-    case GPU::DebugView::MeshLods       :
-    case GPU::DebugView::Albedo         :
-    case GPU::DebugView::Normal         :
-    case GPU::DebugView::Emissive       :
-    case GPU::DebugView::Metallic       :
-    case GPU::DebugView::Roughness      :
-    case GPU::DebugView::BakedOcclusion :
-    case GPU::DebugView::GeometricNormal:
-    case GPU::DebugView::RMVSM          :
-    case GPU::DebugView::RMVSMPointSpot : return view;
-    case GPU::DebugView::GTAO           : return has_ambient_occlusion ? view : GPU::DebugView::None;
-    default                             : return GPU::DebugView::None;
+    case GPU::DebugView::Triangles           :
+    case GPU::DebugView::Meshlets            :
+    case GPU::DebugView::Overdraw            :
+    case GPU::DebugView::Materials           :
+    case GPU::DebugView::MeshInstances       :
+    case GPU::DebugView::MeshLods            :
+    case GPU::DebugView::Albedo              :
+    case GPU::DebugView::Normal              :
+    case GPU::DebugView::Emissive            :
+    case GPU::DebugView::Metallic            :
+    case GPU::DebugView::Roughness           :
+    case GPU::DebugView::BakedOcclusion      :
+    case GPU::DebugView::GeometricNormal     :
+    case GPU::DebugView::RMVSM               :
+    case GPU::DebugView::RMVSMPointSpot      : return view;
+    case GPU::DebugView::GTAO                : return has_ambient_occlusion ? view : GPU::DebugView::None;
+    case GPU::DebugView::TransparencyCoverage: return has_blend_materials ? view : GPU::DebugView::None;
+    default                                  : return GPU::DebugView::None;
   }
 }
 
@@ -96,22 +98,34 @@ static auto to_gpu_atmosphere(const AtmosphereComponent& component) -> GPU::Atmo
   };
 }
 
+static auto create_visbuffer_ids(gir::Module& module, const gir::Extent3D& extent, std::string_view name)
+  -> gir::ValueId {
+  const auto ids = module.transient_image({
+    .extent = extent,
+    .format = gir::Format::R32Uint,
+    .usage = gir::ImageUsage::ColorAttachment | gir::ImageUsage::Sampled | gir::ImageUsage::TransferDst,
+    .name = name,
+  });
+  module.clear(ids, gir::ClearValue::color_u32({~0_u32, ~0_u32, ~0_u32, ~0_u32}));
+
+  return ids;
+}
+
+static auto create_depth(gir::Module& module, const gir::Extent3D& extent, std::string_view name) -> gir::ValueId {
+  return module.transient_image({
+    .extent = extent,
+    .format = gir::Format::D32Float,
+    .usage = gir::ImageUsage::DepthStencilAttachment | gir::ImageUsage::Sampled | gir::ImageUsage::TransferDst |
+             gir::ImageUsage::TransferSrc,
+    .name = name,
+  });
+}
+
 // cleared, so what is behind the geometry reads as nothing
 static auto create_visbuffer(gir::Module& module, const gir::Extent3D& extent, bool is_counting_overdraw) -> VisBuffer {
   const auto visbuffer = VisBuffer{
-    .ids = module.transient_image({
-      .extent = extent,
-      .format = gir::Format::R32Uint,
-      .usage = gir::ImageUsage::ColorAttachment | gir::ImageUsage::Sampled,
-      .name = "visbuffer",
-    }),
-    .depth = module.transient_image({
-      .extent = extent,
-      .format = gir::Format::D32Float,
-      // a scene without geometry has no pass that could clear it
-      .usage = gir::ImageUsage::DepthStencilAttachment | gir::ImageUsage::Sampled | gir::ImageUsage::TransferDst,
-      .name = "depth",
-    }),
+    .ids = create_visbuffer_ids(module, extent, "visbuffer"),
+    .depth = create_depth(module, extent, "depth"),
     .overdraw = module.transient_image({
       .extent = is_counting_overdraw ? extent : gir::Extent3D{1, 1, 1},
       .format = gir::Format::R32Uint,
@@ -119,8 +133,7 @@ static auto create_visbuffer(gir::Module& module, const gir::Extent3D& extent, b
       .name = "overdraw",
     }),
   };
-  module.clear(visbuffer.ids, gir::ClearValue::color_u32({~0_u32, ~0_u32, ~0_u32, ~0_u32}))
-    .clear(visbuffer.depth, gir::ClearValue::depth_stencil(0.0f))
+  module.clear(visbuffer.depth, gir::ClearValue::depth_stencil(0.0f))
     .clear(visbuffer.overdraw, gir::ClearValue::color_u32({0, 0, 0, 0}));
 
   return visbuffer;
@@ -205,11 +218,34 @@ static auto draw_visbuffer(
     .end_rendering();
 }
 
+// the nearest surface that blends, where that isn't behind something opaque
+static auto draw_blend_visbuffer(
+  gir::Module& module,
+  const RenderContext& render_context,
+  const SceneValues& scene,
+  const VisibleGeometry& visible,
+  const VisBuffer& opaque
+) -> VisBuffer {
+  ZoneScoped;
+
+  const auto extent = module.image_info(opaque.depth).extent;
+  const auto visbuffer = VisBuffer{
+    .ids = create_visbuffer_ids(module, extent, "blend visbuffer"),
+    .depth = create_depth(module, extent, "blend depth"),
+    // only there to be bound
+    .overdraw = opaque.overdraw,
+    .meshlet_instances = visible.meshlet_instances,
+  };
+  module.copy_image(opaque.depth, visbuffer.depth);
+  draw_visbuffer(module, render_context, scene, visible, visbuffer, false);
+
+  return visbuffer;
+}
+
 static auto decode_visbuffer(
   gir::Module& module,
   const RenderContext& render_context,
   const SceneValues& scene,
-  gir::ValueId meshlet_instances,
   const VisBuffer& visbuffer,
   const GBuffer& gbuffer
 ) -> void {
@@ -223,7 +259,7 @@ static auto decode_visbuffer(
        {gbuffer.metallic_roughness, gir::Access::ColorRW},
        {gbuffer.velocity, gir::Access::ColorRW},
        {visbuffer.ids, gir::Access::FragmentSampled},
-       {meshlet_instances, gir::Access::FragmentRead},
+       {visbuffer.meshlet_instances, gir::Access::FragmentRead},
        {scene.camera, gir::Access::FragmentUniformRead},
        {scene.meshes, gir::Access::FragmentRead},
        {scene.mesh_instances, gir::Access::FragmentRead},
@@ -236,7 +272,7 @@ static auto decode_visbuffer(
     .set_viewport(0, gir::Rect2DSpec::framebuffer())
     .set_scissor(0, gir::Rect2DSpec::framebuffer())
     .bind_buffer(0, 0, scene.camera)
-    .bind_buffer(0, 1, meshlet_instances)
+    .bind_buffer(0, 1, visbuffer.meshlet_instances)
     .bind_buffer(0, 2, scene.mesh_instances)
     .bind_buffer(0, 3, scene.meshes)
     .bind_buffer(0, 4, scene.transforms)
@@ -253,7 +289,6 @@ static auto draw_debug_view(
   gir::Module& module,
   RenderContext& render_context,
   const SceneValues& scene,
-  gir::ValueId meshlet_instances,
   const VisBuffer& visbuffer,
   const GBuffer& gbuffer,
   gir::ValueId ambient_occlusion,
@@ -278,7 +313,7 @@ static auto draw_debug_view(
        {gbuffer.emissive, gir::Access::FragmentSampled},
        {gbuffer.metallic_roughness, gir::Access::FragmentSampled},
        {ambient_occlusion, gir::Access::FragmentSampled},
-       {meshlet_instances, gir::Access::FragmentRead},
+       {visbuffer.meshlet_instances, gir::Access::FragmentRead},
        {scene.mesh_instances, gir::Access::FragmentRead},
        {scene.meshes, gir::Access::FragmentRead}}
     )
@@ -295,7 +330,7 @@ static auto draw_debug_view(
     .bind_image(0, 6, gbuffer.emissive)
     .bind_image(0, 7, gbuffer.metallic_roughness)
     .bind_image(0, 8, ambient_occlusion)
-    .bind_buffer(0, 9, meshlet_instances)
+    .bind_buffer(0, 9, visbuffer.meshlet_instances)
     .bind_buffer(0, 10, scene.mesh_instances)
     .bind_buffer(0, 11, scene.meshes)
     .push_constants(PushConstants(std::to_underlying(view), OVERDRAW_HEATMAP_SCALE))
@@ -748,10 +783,6 @@ auto RendererInstance::update(
   self.update_ambient_occlusion(cvar);
   self.update_post_process(cvar);
   self.update_lens_effects();
-  self.debug_view = to_shown_view(
-    static_cast<GPU::DebugView>(cvar.cvar_debug_view.get()),
-    self.ambient_occlusion.has_value()
-  );
   self.mesh_instance_count = info.mesh_instance_count;
   self.max_meshlet_instance_count = info.max_meshlet_instance_count;
   // what loaded after the renderer's own update, like the model of a thumbnail, isn't in the buffer yet
@@ -759,6 +790,12 @@ auto RendererInstance::update(
   self.is_uploaded = self.upload_scene(info);
   self.has_geometry = self.is_uploaded && info.mesh_instance_count != 0 && info.max_meshlet_instance_count != 0 &&
                       !App::mod<Renderer>().materials_buffer.is_null();
+  self.has_blend_materials = self.has_geometry && App::mod<Renderer>().blend_material_count != 0;
+  self.debug_view = to_shown_view(
+    static_cast<GPU::DebugView>(cvar.cvar_debug_view.get()),
+    self.ambient_occlusion.has_value(),
+    self.has_blend_materials
+  );
   self.update_occlusion_culling(cvar);
   self.update_contact_shadows(cvar);
   self.update_shadows(info, cvar);
@@ -775,7 +812,8 @@ auto RendererInstance::render(
 
   const auto is_shadow_view = self.debug_view == GPU::DebugView::RMVSM ||
                               self.debug_view == GPU::DebugView::RMVSMPointSpot;
-  const auto is_lit = self.debug_view == GPU::DebugView::None;
+  const auto is_lit = self.debug_view == GPU::DebugView::None ||
+                      self.debug_view == GPU::DebugView::TransparencyCoverage;
   // without geometry there is still a sky, but no debug view of it
   if (!self.camera || (!self.has_geometry && !is_lit)) {
     return;
@@ -788,16 +826,18 @@ auto RendererInstance::render(
   auto camera = *self.camera;
   camera.resolution = glm::vec2(extent.width, extent.height);
   const auto camera_buffer = filled_buffer(module, gir::BufferUsage::Uniform, camera, "camera");
-  const auto visbuffer = create_visbuffer(module, extent, is_counting_overdraw);
+  auto visbuffer = create_visbuffer(module, extent, is_counting_overdraw);
   const auto gbuffer = create_gbuffer(module, extent);
 
   const auto lights = upload_lights(module, render_context, self.lighting.lights, glm::vec3(camera.position));
 
+  auto scene = SceneValues{.camera = camera_buffer};
+  auto blend = option<VisibleGeometry>();
   auto shadows = option<ShadowValues>();
   auto ambient_occlusion = gir::ValueId::Invalid;
   if (self.has_geometry) {
     const auto mesh_instances = module.import_buffer(self.mesh_instances_buffer, gir::Access::MemoryRead);
-    const auto scene = SceneValues{
+    scene = SceneValues{
       .camera = camera_buffer,
       .meshes = module.import_buffer(self.meshes_buffer, gir::Access::MemoryRead),
       .mesh_instances = copy_mesh_instances(module, mesh_instances, self.mesh_instance_count, "view mesh instances"),
@@ -806,13 +846,15 @@ auto RendererInstance::render(
       .materials = module.import_buffer(App::mod<Renderer>().materials_buffer, gir::Access::MemoryRead),
       .mesh_instance_count = self.mesh_instance_count,
       .max_meshlet_instance_count = self.max_meshlet_instance_count,
+      .has_blend_materials = self.has_blend_materials,
     };
     auto cull_camera = self.cull_camera;
     cull_camera.resolution = camera.resolution;
     cull_camera.mesh_instance_count = scene.mesh_instance_count;
     cull_camera.meshlet_instance_capacity = scene.max_meshlet_instance_count;
 
-    auto meshlet_instances = gir::ValueId::Invalid;
+    auto opaque = CameraGeometry{};
+    auto hiz = gir::ValueId::Invalid;
     if (self.is_culling_occlusion) {
       // only passes write it, so every module finds it the way culling leaves it
       const auto visibility = module.import_buffer(self.meshlet_visibility_buffer, gir::Access::ComputeRW);
@@ -821,19 +863,18 @@ auto RendererInstance::render(
         self.is_meshlet_visibility_cleared = true;
       }
 
-      const auto early = cull_early_geometry(module, render_context, scene, cull_camera, visibility, visbuffer.depth);
-      draw_visbuffer(module, render_context, scene, early.visible, visbuffer, is_counting_overdraw);
-      const auto hiz = generate_hiz(module, render_context, visbuffer.depth);
-      const auto late = cull_late_geometry(module, render_context, scene, cull_camera, visibility, hiz, early);
+      opaque = cull_early_geometry(module, render_context, scene, cull_camera, visibility, visbuffer.depth);
+      draw_visbuffer(module, render_context, scene, opaque.visible, visbuffer, is_counting_overdraw);
+      hiz = generate_hiz(module, render_context, visbuffer.depth);
+      const auto late = cull_late_geometry(module, render_context, scene, cull_camera, visibility, hiz, opaque);
       draw_visbuffer(module, render_context, scene, late, visbuffer, is_counting_overdraw);
-      meshlet_instances = early.meshes.meshlet_instances;
     } else {
-      const auto visible = cull_geometry(module, render_context, scene, cull_camera);
-      draw_visbuffer(module, render_context, scene, visible, visbuffer, is_counting_overdraw);
-      meshlet_instances = visible.meshlet_instances;
+      opaque = cull_geometry(module, render_context, scene, cull_camera);
+      draw_visbuffer(module, render_context, scene, opaque.visible, visbuffer, is_counting_overdraw);
     }
+    visbuffer.meshlet_instances = opaque.meshes.meshlet_instances;
 
-    decode_visbuffer(module, render_context, scene, meshlet_instances, visbuffer, gbuffer);
+    decode_visbuffer(module, render_context, scene, visbuffer, gbuffer);
     const auto is_gbuffer_view = !is_lit && !is_shadow_view;
     if (self.ambient_occlusion && (!is_gbuffer_view || self.debug_view == GPU::DebugView::GTAO)) {
       ambient_occlusion = generate_ambient_occlusion(
@@ -848,21 +889,18 @@ auto RendererInstance::render(
     }
 
     if (is_gbuffer_view) {
-      draw_debug_view(
-        module,
-        render_context,
-        scene,
-        meshlet_instances,
-        visbuffer,
-        gbuffer,
-        ambient_occlusion,
-        target,
-        self.debug_view
-      );
+      draw_debug_view(module, render_context, scene, visbuffer, gbuffer, ambient_occlusion, target, self.debug_view);
       return;
     }
 
+    if (scene.has_blend_materials) {
+      blend = cull_blend_geometry(module, render_context, scene, cull_camera, hiz, opaque);
+    }
+
     if (self.has_shadows) {
+      const auto blend_visbuffer = blend.transform([&](const VisibleGeometry& visible) -> VisBuffer {
+        return draw_blend_visbuffer(module, render_context, scene, visible, visbuffer);
+      });
       auto shadow_scene = scene;
       shadow_scene.mesh_instances = copy_mesh_instances(
         module,
@@ -877,8 +915,8 @@ auto RendererInstance::render(
         self.lighting,
         lights,
         shadow_scene,
-        meshlet_instances,
         visbuffer,
+        blend_visbuffer,
         gbuffer,
         glm::vec3(camera.position)
       );
@@ -904,19 +942,37 @@ auto RendererInstance::render(
     }
   }
 
-  const auto color = draw_lighting(
+  const auto lighting = prepare_lighting(
     module,
     render_context,
     self.lighting,
     lights,
-    shadows,
+    shadows ? *shadows : create_empty_shadows(module),
     self.atmosphere_images,
+    camera,
+    camera_buffer
+  );
+  const auto color = draw_lighting(
+    module,
+    render_context,
+    self.lighting,
+    lighting,
     camera,
     camera_buffer,
     visbuffer.depth,
     gbuffer,
     ambient_occlusion
   );
+
+  if (blend) {
+    const auto surfaces = accumulate_blended_surfaces(module, render_context, scene, lighting, *blend, visbuffer.depth);
+    if (self.debug_view == GPU::DebugView::TransparencyCoverage) {
+      draw_blend_coverage_view(module, render_context, scene, *blend, surfaces, visbuffer.ids, target);
+      return;
+    }
+
+    resolve_blended_surfaces(module, render_context, surfaces, color);
+  }
 
   auto exposure = gir::ValueId::Invalid;
   if (self.eye_adaptation) {

@@ -131,3 +131,8 @@ func ms_main(
 func fs_main(ForwardVertex input, bool is_front_face : SV_IsFrontFace) -> ForwardOutput {
     return shade_transparent(input, is_front_face, push.forward);
 }
+
+[[shader("fragment")]]
+func fs_split(ForwardVertex input, bool is_front_face : SV_IsFrontFace) -> SplitForwardOutput {
+    return split_by_refractor(shade_transparent(input, is_front_face, push.forward), input.position);
+}
