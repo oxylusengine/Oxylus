@@ -225,6 +225,19 @@ static auto bake_color_grading(
   return grading;
 }
 
+// what the shaders of both passes that may write the target go by
+static auto to_scene_flags(const PostProcess& post_process) -> GPU::SceneFlags {
+  auto flags = post_process.lens_effects;
+  if (post_process.is_background_transparent) {
+    flags |= GPU::SceneFlags::TransparentBackground;
+  }
+  if (post_process.has_fxaa) {
+    flags |= GPU::SceneFlags::HasFXAA;
+  }
+
+  return flags;
+}
+
 auto draw_tonemap(
   gir::Module& module,
   RenderContext& render_context,
@@ -237,11 +250,7 @@ auto draw_tonemap(
 ) -> void {
   ZoneScoped;
 
-  auto flags = post_process.lens_effects;
-  if (post_process.is_background_transparent) {
-    flags |= GPU::SceneFlags::TransparentBackground;
-  }
-
+  auto flags = to_scene_flags(post_process);
   auto bloom_intensity = 0.0f;
   if (bloom != gir::ValueId::Invalid) {
     flags |= GPU::SceneFlags::HasBloom;
@@ -292,6 +301,32 @@ auto draw_tonemap(
       glm::ivec2(static_cast<i32>(extent.width), static_cast<i32>(extent.height)),
       bloom_intensity
     ))
+    .draw(3, 1)
+    .end_rendering();
+}
+
+auto draw_fxaa(
+  gir::Module& module,
+  RenderContext& render_context,
+  gir::ValueId tonemapped,
+  gir::ValueId target,
+  const PostProcess& post_process
+) -> void {
+  ZoneScoped;
+
+  const auto extent = module.image_info(target).extent;
+  module //
+    .begin_rendering({{target, gir::Access::ColorWrite}, {tonemapped, gir::Access::FragmentSampled}})
+    .with_name("fxaa")
+    .bind_graphics_pipeline(render_context.pipeline("fxaa"))
+    .set_viewport(0, gir::Rect2DSpec::framebuffer())
+    .set_scissor(0, gir::Rect2DSpec::framebuffer())
+    .bind_image(0, 0, tonemapped)
+    .bind_sampler(0, 1, render_context.sampler_handle(LinearSamplerClamped))
+    .specialize_constant(0, std::to_underlying(to_scene_flags(post_process)))
+    .push_constants(
+      PushConstants(post_process.settings, glm::ivec2(static_cast<i32>(extent.width), static_cast<i32>(extent.height)))
+    )
     .draw(3, 1)
     .end_rendering();
 }

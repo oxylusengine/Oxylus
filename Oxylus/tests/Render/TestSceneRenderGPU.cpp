@@ -30,11 +30,16 @@ constexpr static auto SIZE = 64_u32;
 constexpr static auto BLACK = Pixel{0, 0, 0, 255};
 constexpr static auto RED = Pixel{255, 0, 0, 255};
 constexpr static auto GREEN = Pixel{0, 255, 0, 255};
+constexpr static auto BLUE = Pixel{0, 0, 255, 255};
+constexpr static auto OPAQUE_RED = glm::vec4(1.0f, 0.0f, 0.0f, 1.0f);
+constexpr static auto OPAQUE_BLUE = glm::vec4(0.0f, 0.0f, 1.0f, 1.0f);
 
 struct Frame {
   std::vector<Pixel> pixels = std::vector<Pixel>(SIZE * SIZE);
 
   auto at(this const Frame& self, u32 x, u32 y) -> Pixel { return self.pixels[y * SIZE + x]; }
+
+  auto count(this const Frame& self, Pixel pixel) -> i64 { return std::ranges::count(self.pixels, pixel); }
 };
 
 // a scene seen through a camera at the origin that looks down -z, read back after every frame
@@ -293,6 +298,26 @@ TEST_F(SceneRenderGPU, AFrozenCullingFrustumStaysBehind) {
   EXPECT_EQ(draw_frame().at(32, 32), GREEN);
 }
 
+TEST_F(SceneRenderGPU, ShowsTheFrozenCullingFrustum) {
+  auto& cvar = scene->renderer_cvar;
+  camera.set<CameraComponent>({.fov = 90.0f, .far_clip = 20.0f, .near_clip = 1.0f});
+  draw_frame();
+
+  // from behind it, the far plane is 40 units wide where the view is 80
+  cvar.cvar_freeze_culling_frustum.set(1);
+  camera.set<TransformComponent>({.position = {0.0f, 0.0f, 20.0f}});
+  camera.set<CameraComponent>({.fov = 90.0f});
+  const auto frame = draw_frame();
+  EXPECT_EQ(frame.at(32, 32), BLACK);
+  EXPECT_GT(frame.count(GREEN), 100);
+  for (auto x = 18_u32; x < 46; x++) {
+    EXPECT_TRUE(frame.at(x, 15) == GREEN || frame.at(x, 16) == GREEN) << "column " << x;
+  }
+
+  cvar.cvar_draw_camera_frustum.set(0);
+  EXPECT_EQ(draw_frame().count(BLACK), SIZE * SIZE);
+}
+
 TEST_F(SceneRenderGPU, WhatIsHiddenIsNotDrawn) {
   auto& cvar = scene->renderer_cvar;
   cvar.cvar_debug_view.set(std::to_underlying(GPU::DebugView::Overdraw));
@@ -392,7 +417,8 @@ TEST_F(SceneRenderGPU, NothingIsDrawnWithoutACamera) {
   EXPECT_EQ(draw_frame().at(32, 32), RED);
 
   camera.remove<CameraComponent>();
-  EXPECT_EQ(draw_frame().at(32, 32), BLACK);
+  scene->debug_renderer.draw_sphere(2.0f, {0.0f, 0.0f, -5.0f}, OPAQUE_RED);
+  EXPECT_EQ(draw_frame().count(BLACK), SIZE * SIZE);
 }
 
 TEST_F(SceneRenderGPU, EveryDebugViewLeavesTheBackgroundAlone) {
@@ -420,6 +446,104 @@ TEST_F(SceneRenderGPU, EveryDebugViewLeavesTheBackgroundAlone) {
       default                       : break;
     }
   }
+}
+
+TEST_F(SceneRenderGPU, DebugLinesLastForAFrame) {
+  // through the middle of the pixels in row 32, from column 8 to column 56
+  const auto draw_line = [this](f32 z, glm::vec4 color, bool depth_tested) -> void {
+    const auto row = 0.5f / 32.0f * z;
+    const auto end = 0.75f * z;
+    scene->debug_renderer.draw_line({end, row, z}, {-end, row, z}, 1.0f, color, depth_tested);
+  };
+  add_square("square", {0.0f, 0.0f, -5.0f}, 1.5f, {0.0f, 1.0f, 0.0f});
+
+  draw_line(-4.0f, OPAQUE_RED, true);
+  auto frame = draw_frame();
+  EXPECT_EQ(frame.at(32, 32), RED);
+  EXPECT_EQ(frame.at(10, 32), RED);
+  EXPECT_EQ(frame.at(32, 31), GREEN);
+  EXPECT_EQ(frame.at(32, 33), GREEN);
+  EXPECT_EQ(frame.at(4, 32), BLACK);
+  EXPECT_EQ(draw_frame().at(32, 32), GREEN);
+
+  // behind the square
+  draw_line(-8.0f, OPAQUE_RED, true);
+  frame = draw_frame();
+  EXPECT_EQ(frame.at(32, 32), GREEN);
+  EXPECT_EQ(frame.at(10, 32), RED);
+  draw_line(-8.0f, OPAQUE_RED, false);
+  frame = draw_frame();
+  EXPECT_EQ(frame.at(32, 32), (Pixel{170, 0, 0, 255}));
+  EXPECT_EQ(frame.at(10, 32), RED);
+
+  // the one that is never hidden stays on top
+  draw_line(-4.0f, OPAQUE_BLUE, false);
+  draw_line(-3.0f, OPAQUE_RED, true);
+  EXPECT_EQ(draw_frame().at(32, 32), BLUE);
+
+  draw_line(-4.0f, {1.0f, 0.0f, 0.0f, 0.5f}, false);
+  frame = draw_frame();
+  EXPECT_NEAR(frame.at(32, 32)[0], 188, 1);
+  EXPECT_NEAR(frame.at(32, 32)[1], 188, 1);
+
+  // what is added while they are off doesn't pile up
+  scene->renderer_cvar.cvar_enable_debug_renderer.set(0);
+  draw_line(-4.0f, OPAQUE_RED, false);
+  EXPECT_EQ(draw_frame().at(32, 32), GREEN);
+  scene->renderer_cvar.cvar_enable_debug_renderer.set(1);
+  EXPECT_EQ(draw_frame().at(32, 32), GREEN);
+}
+
+TEST_F(SceneRenderGPU, DebugTrianglesShowTheirFront) {
+  const auto draw_triangle = [this](f32 z, bool is_facing, bool depth_tested) -> void {
+    const auto left = glm::vec3(z, z, z);
+    const auto right = glm::vec3(-z, z, z);
+    const auto top = glm::vec3(0.0f, -z, z);
+    scene->debug_renderer
+      .draw_triangle(is_facing ? left : right, is_facing ? right : left, top, OPAQUE_RED, depth_tested);
+  };
+  add_square("square", {0.0f, 0.0f, -5.0f}, 1.5f, {0.0f, 1.0f, 0.0f});
+
+  draw_triangle(-4.0f, true, true);
+  EXPECT_EQ(draw_frame().at(32, 32), RED);
+  draw_triangle(-4.0f, false, true);
+  EXPECT_EQ(draw_frame().at(32, 32), GREEN);
+
+  draw_triangle(-8.0f, true, true);
+  auto frame = draw_frame();
+  EXPECT_EQ(frame.at(32, 32), GREEN);
+  // darker where the view meets it at an angle
+  EXPECT_GT(frame.at(32, 50)[0], 220);
+  EXPECT_LT(frame.at(32, 50)[0], 255);
+  draw_triangle(-8.0f, true, false);
+  frame = draw_frame();
+  EXPECT_EQ(frame.at(32, 32), (Pixel{170, 0, 0, 255}));
+
+  // an outline shows on what it is around
+  draw_triangle(-4.0f, true, false);
+  scene->debug_renderer.draw_line({-3.0f, -0.0625f, -4.0f}, {3.0f, -0.0625f, -4.0f}, 1.0f, OPAQUE_BLUE, true);
+  EXPECT_EQ(draw_frame().at(32, 32), BLUE);
+}
+
+// the buffer grows on the way and holds more than the frame draws after that
+TEST_F(SceneRenderGPU, DrawsAsManyDebugShapesAsThereAre) {
+  for (const auto lines_per_row : {1, 100, 1000, 3}) {
+    SCOPED_TRACE(lines_per_row);
+    for (auto row = 0; row < static_cast<i32>(SIZE); row++) {
+      const auto y = 1.0f - (static_cast<f32>(row) + 0.5f) / 32.0f;
+      for (auto i = 0; i < lines_per_row; i++) {
+        scene->debug_renderer.draw_line({-2.0f, y, -1.0f}, {2.0f, y, -1.0f}, 1.0f, OPAQUE_RED);
+      }
+    }
+    EXPECT_EQ(draw_frame().count(RED), SIZE * SIZE);
+  }
+}
+
+TEST_F(SceneRenderGPU, DebugTextFacesTheCamera) {
+  // to the left of where the camera looks at first
+  camera.set<TransformComponent>({.rotation = glm::angleAxis(glm::half_pi<f32>(), glm::vec3(0.0f, 1.0f, 0.0f))});
+  scene->debug_renderer.draw_text({-5.0f, 0.0f, 0.0f}, "-", 6.0f, OPAQUE_RED);
+  EXPECT_GT(draw_frame().count(RED), 10);
 }
 
 TEST_F(SceneRenderGPU, DrawsInAnUploadModule) {
@@ -954,6 +1078,67 @@ TEST_F(SceneLightingGPU, ALetterboxCoversTheTopAndTheBottom) {
   EXPECT_TRUE(is_near(partly.at(20, 9), plain));
 }
 
+TEST_F(SceneLightingGPU, FXAASmoothsEdges) {
+  // far brighter than the screen, which mustn't keep the edge from being smooth
+  add_sky({}, {});
+  auto square = add_square("square", {0.0f, 0.0f, -5.0f}, 2.5f, glowing(glm::vec3(20.0f), 1.0f));
+  square.set<TransformComponent>({
+    .position = {0.0f, 0.0f, -5.0f},
+    .rotation = glm::angleAxis(glm::radians(10.0f), glm::vec3(0.0f, 0.0f, 1.0f)),
+  });
+  const auto count_between = [](const Frame& frame) -> i64 {
+    return std::ranges::count_if(frame.pixels, [](const Pixel& pixel) -> bool {
+      return pixel[0] > 40 && pixel[0] < 215;
+    });
+  };
+  const auto jagged = draw_frame();
+  EXPECT_EQ(count_between(jagged), 0);
+
+  scene->renderer_cvar.cvar_fxaa_enable.set(1);
+  const auto smooth = draw_frame();
+  EXPECT_GT(count_between(smooth), 60);
+  // nothing further from an edge than a pixel changes
+  for (auto y = 1_u32; y < SIZE - 1; y++) {
+    for (auto x = 1_u32; x < SIZE - 1; x++) {
+      auto is_flat = true;
+      for (auto i = 0_u32; i < 9; i++) {
+        is_flat &= is_near(jagged.at(x + i % 3 - 1, y + i / 3 - 1), jagged.at(x, y)) == true;
+      }
+      if (is_flat) {
+        ASSERT_TRUE(is_near(smooth.at(x, y), jagged.at(x, y))) << x << ", " << y;
+      }
+    }
+  }
+}
+
+TEST_F(SceneLightingGPU, FXAALeavesWhatLiesOnTheScreenAlone) {
+  add_sky(glm::vec3(0.5f), {});
+  camera.set<FilmGrainComponent>({})
+    .set<LetterboxComponent>({.amount = 8.5f / 16.0f, .target_aspect = 2.0f, .color = {1.0f, 0.0f, 0.0f}})
+    .set<ScreenFadeComponent>({.color = {0.0f, 1.0f, 0.0f}, .amount = 0.25f});
+
+  // grain repeats after 16 frames
+  const auto without = draw_frame();
+  scene->renderer_cvar.cvar_fxaa_enable.set(1);
+  for (auto i = 0; i < 15; i++) {
+    draw_frame();
+  }
+  const auto with = draw_frame();
+  for (auto i = 0_sz; i < with.pixels.size(); i++) {
+    ASSERT_TRUE(is_near(with.pixels[i], without.pixels[i], 1)) << "pixel " << i;
+  }
+}
+
+// what debug shapes look like has nothing to do with the light around them
+TEST_F(SceneLightingGPU, DebugShapesKeepTheirColor) {
+  scene->renderer_cvar.cvar_exposure.set(0.1f);
+  add_sky(glm::vec3(0.5f), {});
+  scene->debug_renderer.draw_line({-2.0f, -0.015625f, -1.0f}, {2.0f, -0.015625f, -1.0f}, 1.0f, OPAQUE_RED, true);
+  const auto frame = draw_frame();
+  EXPECT_EQ(frame.at(32, 32), RED);
+  EXPECT_TRUE(is_near(frame.at(32, 30), {63, 63, 63, 255}));
+}
+
 TEST_F(SceneLightingGPU, AScreenFadeCoversEverything) {
   add_sky(glm::vec3(0.5f), {});
   const auto plain = draw_frame().at(32, 32);
@@ -979,6 +1164,7 @@ TEST_F(SceneLightingGPU, AScreenFadeCoversEverything) {
 // smaller than what a group of any pass covers, and with fewer mips than some of them want
 TEST_F(SceneLightingGPU, DrawsIntoTargetsOfAnySize) {
   scene->renderer_cvar.cvar_bloom_enable.set(1);
+  scene->renderer_cvar.cvar_fxaa_enable.set(1);
   camera.set<ChromaticAberrationComponent>({}).set<VignetteComponent>({}).set<FilmGrainComponent>({.amount = 0.1f});
   add_sky({}, glm::vec3(1.0f));
   add_square("wall", {0.0f, 0.0f, -5.0f}, 5.0f, {0.5f, 0.5f, 0.5f});

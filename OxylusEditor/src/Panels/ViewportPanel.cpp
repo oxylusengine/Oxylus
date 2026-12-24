@@ -1317,14 +1317,7 @@ auto ViewportPanel::draw_render_settings(this ViewportPanel& self, SettingsUI& u
     ui.drag("Sharpness", cvar_sys.cvar_upscaler_sharpness, 0.0f, 1.0f);
     ui.end_disabled();
 
-    ui.begin_disabled(upscaling_active);
-    ui.checkbox(
-      "FXAA",
-      cvar_sys.cvar_fxaa_enable,
-      upscaling_active ? "The upscaler already resolves aliasing, so FXAA is skipped while it is active"
-                       : "Post-process anti-aliasing, used when no upscaler is active"
-    );
-    ui.end_disabled();
+    ui.checkbox("FXAA", cvar_sys.cvar_fxaa_enable, "Smooths edges after tonemapping");
 
     ui.begin_advanced();
     ui.begin_disabled(!upscaling_active);

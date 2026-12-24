@@ -559,6 +559,22 @@ struct ProbeVolume {
   f32 max_probe_distance = 0.0f;
 };
 
+// --- Debug shapes ---
+
+struct DebugVertex {
+  f32x3 position = {};
+  // rgba8, r in the lowest byte (same layout as JPH::Color)
+  u32 color = 0;
+};
+
+enum class DebugShapeFlags : u32 {
+  None = 0,
+  // left out where something is in front, instead of only dimmed
+  DepthTested = 1 << 0,
+  Shaded = 1 << 1,
+};
+OX_BITMASK(DebugShapeFlags)
+
 // --- Post processing ---
 
 enum class SceneFlags : u32 {

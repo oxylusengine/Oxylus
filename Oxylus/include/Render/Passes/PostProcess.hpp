@@ -38,6 +38,8 @@ struct PostProcess {
   option<BloomSettings> bloom = nullopt;
   // empty while colors stay as they are
   option<ColorGrading> color_grading = nullopt;
+  // whether `draw_fxaa` follows on tonemapping, which leaves what lies on the screen to it, like film grain
+  bool has_fxaa = false;
   // whether the target gets the alpha of what is drawn to it
   bool is_background_transparent = false;
 };
@@ -87,5 +89,14 @@ auto draw_tonemap(
   gir::ValueId target,
   const PostProcess& post_process,
   ColorGradingLut& grading_lut
+) -> void;
+
+// smooths the edges of `tonemapped` into `target`
+auto draw_fxaa(
+  gir::Module& module,
+  RenderContext& render_context,
+  gir::ValueId tonemapped,
+  gir::ValueId target,
+  const PostProcess& post_process
 ) -> void;
 } // namespace ox

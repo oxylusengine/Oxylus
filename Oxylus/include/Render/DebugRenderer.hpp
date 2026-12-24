@@ -16,16 +16,13 @@
 #include "Core/Types.hpp"
 #include "Physics/RayCast.hpp"
 #include "Render/BoundingVolume.hpp"
+#include "Render/GPU/Shared.hpp"
 
 namespace ox {
 // one per scene so a scene's shapes only ever show up in its own viewport
 class DebugRenderer {
 public:
-  struct Vertex {
-    glm::vec3 position = {};
-    // rgba8, r in the lowest byte (same layout as JPH::Color)
-    u32 color = 0;
-  };
+  using Vertex = GPU::DebugVertex;
 
   enum class Primitive : u8 { Lines, Triangles };
   // retained primitives survive flushes until clear_retained, physics replays its last step with them

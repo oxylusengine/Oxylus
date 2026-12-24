@@ -9,6 +9,7 @@
 #include "Asset/Model.hpp"
 #include "Core/Option.hpp"
 #include "Render/Fwd.hpp"
+#include "Render/Passes/DebugShapes.hpp"
 #include "Render/Passes/Lighting.hpp"
 #include "Render/Passes/PostProcess.hpp"
 #include "Render/Passes/Shadows.hpp"
@@ -22,6 +23,7 @@ using entity_t = std::uint64_t;
 namespace ox {
 class Scene;
 struct RendererCVar;
+struct VisBuffer;
 
 // what changed in the scene since the last frame it rendered. The spans are only good during `update`
 struct RendererInstanceUpdateInfo {
@@ -126,6 +128,8 @@ private:
   // what `adapt_exposure` keeps, made once a scene asks for it
   gir::Buffer exposure_buffer = {};
 
+  DebugShapes debug_shapes = {};
+
   auto update_camera(this RendererInstance& self, const RendererCVar& cvar) -> void;
   auto update_lighting(this RendererInstance& self, const RendererCVar& cvar) -> void;
   auto update_ambient_occlusion(this RendererInstance& self, const RendererCVar& cvar) -> void;
@@ -136,5 +140,16 @@ private:
   auto update_contact_shadows(this RendererInstance& self, const RendererCVar& cvar) -> void;
   auto update_shadows(this RendererInstance& self, const RendererInstanceUpdateInfo& info, const RendererCVar& cvar)
     -> void;
+  auto update_debug_shapes(this RendererInstance& self, const RendererCVar& cvar) -> void;
+  // the scene itself or the debug view of it, without anything over it. Leaves the depth of what is opaque in
+  // `visbuffer`
+  auto draw_scene(
+    this RendererInstance& self,
+    gir::Module& module,
+    const GPU::Camera& camera,
+    gir::ValueId camera_buffer,
+    VisBuffer visbuffer,
+    gir::ValueId target
+  ) -> void;
 };
 } // namespace ox

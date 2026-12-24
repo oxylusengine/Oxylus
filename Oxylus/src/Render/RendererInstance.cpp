@@ -354,6 +354,7 @@ RendererInstance::~RendererInstance() {
   render_context.free(previous_transforms_buffer);
   render_context.free(exposure_buffer);
   render_context.free(meshlet_visibility_buffer);
+  render_context.free(debug_shapes.buffer);
   shadow_maps.destroy();
 }
 
@@ -532,6 +533,7 @@ auto RendererInstance::update_post_process(this RendererInstance& self, const Re
 
   self.post_process = PostProcess{
     .exposure = cvar.cvar_exposure.get(),
+    .has_fxaa = cvar.cvar_fxaa_enable.as_bool(),
     .is_background_transparent = cvar.cvar_transparent_background.as_bool(),
   };
   self.scene.world.each([&self](const TonemappingComponent& component) -> void {
@@ -782,13 +784,34 @@ auto RendererInstance::update_shadows(
   self.shadow_maps.is_stale |= cvar.cvar_vsm_force_invalidate.as_bool();
 }
 
+auto RendererInstance::update_debug_shapes(this RendererInstance& self, const RendererCVar& cvar) -> void {
+  ZoneScoped;
+
+  auto& debug_renderer = self.scene.debug_renderer;
+  self.debug_shapes.ranges = {};
+  if (!self.camera || !cvar.cvar_enable_debug_renderer.as_bool()) {
+    // the scene adds more every frame, whether they are drawn or not
+    debug_renderer.discard();
+    return;
+  }
+
+  if (cvar.cvar_freeze_culling_frustum.as_bool() && cvar.cvar_draw_camera_frustum.as_bool()) {
+    const auto& frozen = self.cull_camera;
+    debug_renderer
+      .draw_frustum(frozen.projection_view, glm::vec4(0.0f, 1.0f, 0.0f, 1.0f), frozen.near_clip, self.camera->far_clip);
+  }
+
+  self.debug_shapes.collect(
+    App::get_rendercontext(),
+    debug_renderer,
+    {.position = glm::vec3(self.camera->position), .right = self.camera->right, .up = self.camera->up}
+  );
+}
+
 auto RendererInstance::update(
   this RendererInstance& self, const RendererInstanceUpdateInfo& info, const RendererCVar& cvar
 ) -> void {
   ZoneScoped;
-
-  // nothing draws them yet, and the scene adds more every frame
-  self.scene.debug_renderer.discard();
 
   self.update_camera(cvar);
   self.update_lighting(cvar);
@@ -813,6 +836,7 @@ auto RendererInstance::update(
   self.update_occlusion_culling(cvar);
   self.update_contact_shadows(cvar);
   self.update_shadows(info, cvar);
+  self.update_debug_shapes(cvar);
 }
 
 auto RendererInstance::render(
@@ -823,6 +847,30 @@ auto RendererInstance::render(
   self.viewport_size = viewport_size;
 
   module.clear(target, gir::ClearValue::color(0.0f, 0.0f, 0.0f, 1.0f));
+  if (!self.camera) {
+    return;
+  }
+
+  const auto extent = module.image_info(target).extent;
+  auto camera = *self.camera;
+  camera.resolution = glm::vec2(extent.width, extent.height);
+  const auto camera_buffer = filled_buffer(module, gir::BufferUsage::Uniform, camera, "camera");
+  const auto visbuffer = create_visbuffer(module, extent, self.debug_view == GPU::DebugView::Overdraw);
+  self.draw_scene(module, camera, camera_buffer, visbuffer, target);
+  if (!self.debug_shapes.ranges.empty()) {
+    draw_debug_shapes(module, App::get_rendercontext(), self.debug_shapes, camera_buffer, visbuffer.depth, target);
+  }
+}
+
+auto RendererInstance::draw_scene(
+  this RendererInstance& self,
+  gir::Module& module,
+  const GPU::Camera& camera,
+  gir::ValueId camera_buffer,
+  VisBuffer visbuffer,
+  gir::ValueId target
+) -> void {
+  ZoneScoped;
 
   const auto is_shadow_view = self.debug_view == GPU::DebugView::RMVSM ||
                               self.debug_view == GPU::DebugView::RMVSMPointSpot;
@@ -831,18 +879,13 @@ auto RendererInstance::render(
   const auto is_lit = self.debug_view == GPU::DebugView::None ||
                       self.debug_view == GPU::DebugView::TransparencyCoverage;
   // without geometry there is still a sky, but no debug view of it
-  if (!self.camera || (!self.has_geometry && !is_lit)) {
+  if (!self.has_geometry && !is_lit) {
     return;
   }
 
   auto& render_context = App::get_rendercontext();
   const auto extent = module.image_info(target).extent;
   const auto is_counting_overdraw = self.debug_view == GPU::DebugView::Overdraw;
-
-  auto camera = *self.camera;
-  camera.resolution = glm::vec2(extent.width, extent.height);
-  const auto camera_buffer = filled_buffer(module, gir::BufferUsage::Uniform, camera, "camera");
-  auto visbuffer = create_visbuffer(module, extent, is_counting_overdraw);
   const auto gbuffer = create_gbuffer(module, extent);
 
   const auto lights = upload_lights(module, render_context, self.lighting.lights, glm::vec3(camera.position));
@@ -1047,6 +1090,18 @@ auto RendererInstance::render(
     bloom = draw_bloom(module, render_context, color, exposure, *self.post_process.bloom);
   }
 
-  draw_tonemap(module, render_context, color, exposure, bloom, target, self.post_process, self.color_grading_lut);
+  // FXAA looks for edges the way the eye does, so it needs the colors that end up on the screen
+  const auto tonemapped = self.post_process.has_fxaa
+                            ? module.transient_image({
+                                .extent = extent,
+                                .format = gir::Format::RGBA16Float,
+                                .usage = gir::ImageUsage::ColorAttachment | gir::ImageUsage::Sampled,
+                                .name = "tonemapped",
+                              })
+                            : target;
+  draw_tonemap(module, render_context, color, exposure, bloom, tonemapped, self.post_process, self.color_grading_lut);
+  if (self.post_process.has_fxaa) {
+    draw_fxaa(module, render_context, tonemapped, target, self.post_process);
+  }
 }
 } // namespace ox
