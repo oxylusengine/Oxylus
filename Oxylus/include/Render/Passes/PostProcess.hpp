@@ -31,6 +31,8 @@ struct PostProcess {
   // what the scene is exposed with while nothing adapts it
   f32 exposure = 1.0f;
   GPU::PostProcessSettings settings = {};
+  // which of the effects in `settings` are on
+  GPU::SceneFlags lens_effects = GPU::SceneFlags::None;
   GPU::TonemapType tonemap_type = GPU::TonemapType::AgX;
   // empty while nothing glows
   option<BloomSettings> bloom = nullopt;

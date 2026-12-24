@@ -809,9 +809,144 @@ TEST_F(SceneLightingGPU, ColorGradingTakesALutOfAnyFormat) {
   EXPECT_TRUE(is_near(draw_frame().at(32, 32), ungraded));
 }
 
+// the lamp covers the pixels 16 to 47. At this amount red is spread to 1.4 times its size and green to 1.24 times
+TEST_F(SceneLightingGPU, ChromaticAberrationSpreadsColorsApart) {
+  add_sky({}, {});
+  add_square("lamp", {0.0f, 0.0f, -5.0f}, 2.5f, {1.0f, 1.0f, 1.0f});
+  add_sun({0.0f, 0.0f, 1.0f}, 4.0f * glm::pi<f32>());
+  const auto plain = draw_frame();
+
+  // all of it, as sampling between pixels would only show at the edges
+  camera.set<ChromaticAberrationComponent>({.amount = 0.0f});
+  const auto unchanged = draw_frame();
+  for (auto i = 0_sz; i < plain.pixels.size(); i++) {
+    ASSERT_TRUE(is_near(unchanged.pixels[i], plain.pixels[i])) << i % SIZE << ", " << i / SIZE;
+  }
+
+  constexpr auto WHITE = Pixel{255, 255, 255, 255};
+  constexpr auto YELLOW = Pixel{255, 255, 0, 255};
+  camera.set<ChromaticAberrationComponent>({.amount = 50.0f});
+  const auto spread = draw_frame();
+  EXPECT_TRUE(is_near(spread.at(32, 32), WHITE));
+  EXPECT_TRUE(is_near(spread.at(45, 32), WHITE));
+  for (const auto pixel : {glm::uvec2(50, 32), glm::uvec2(13, 32), glm::uvec2(32, 50), glm::uvec2(32, 13)}) {
+    EXPECT_TRUE(is_near(spread.at(pixel.x, pixel.y), YELLOW)) << pixel.x << ", " << pixel.y;
+  }
+  EXPECT_TRUE(is_near(spread.at(53, 32), RED));
+  EXPECT_TRUE(is_near(spread.at(60, 32), BLACK));
+}
+
+TEST_F(SceneLightingGPU, AVignetteDarkensTheCorners) {
+  add_sky(glm::vec3(0.5f), {});
+  const auto plain = draw_frame().at(32, 32);
+
+  camera.set<VignetteComponent>({.amount = 1.0f});
+  const auto frame = draw_frame();
+  EXPECT_TRUE(is_near(frame.at(32, 32), plain));
+  EXPECT_LT(frame.at(0, 32)[0], plain[0] - 50);
+  EXPECT_LT(frame.at(0, 0)[0], frame.at(0, 32)[0] - 30);
+  for (const auto pixel : {glm::uvec2(63, 0), glm::uvec2(0, 63), glm::uvec2(63, 63)}) {
+    EXPECT_TRUE(is_near(frame.at(pixel.x, pixel.y), frame.at(0, 0))) << pixel.x << ", " << pixel.y;
+  }
+
+  // more of it never gets brighter again
+  camera.set<VignetteComponent>({.amount = 4.0f});
+  const auto strong = draw_frame();
+  EXPECT_TRUE(is_near(strong.at(32, 32), plain));
+  EXPECT_TRUE(is_near(strong.at(0, 0), BLACK));
+  EXPECT_TRUE(is_near(strong.at(0, 32), BLACK));
+}
+
+TEST_F(SceneLightingGPU, FilmGrainIsDifferentEverywhereAndEveryFrame) {
+  add_sky(glm::vec3(0.5f), {});
+  const auto plain = draw_frame().at(32, 32);
+  const auto count_changed = [](const Frame& frame, const Frame& other, u32 offset) -> u32 {
+    auto changed = 0_u32;
+    for (auto y = offset; y < SIZE; y++) {
+      for (auto x = 0_u32; x < SIZE - offset; x++) {
+        changed += is_near(frame.at(x, y), other.at(x + offset, y - offset), 5) ? 0 : 1;
+      }
+    }
+
+    return changed;
+  };
+
+  camera.set<FilmGrainComponent>({.amount = 0.0f});
+  const auto none = draw_frame();
+  for (const auto& pixel : none.pixels) {
+    ASSERT_TRUE(is_near(pixel, plain));
+  }
+
+  camera.set<FilmGrainComponent>({});
+  const auto first = draw_frame();
+  const auto second = draw_frame();
+  EXPECT_GT(count_changed(first, none, 0), SIZE * SIZE / 2);
+  EXPECT_GT(count_changed(first, second, 0), SIZE * SIZE / 2);
+  // without noise of its own for every pixel, a scale of 0.7 repeats after 7 of them along this diagonal
+  EXPECT_GT(count_changed(first, first, 7), (SIZE - 7) * (SIZE - 7) / 2);
+
+  // nothing sensible, but nothing that breaks the frame either
+  camera.set<FilmGrainComponent>({.scale = 0.0f});
+  EXPECT_GT(draw_frame().at(32, 32)[0], 50);
+}
+
+TEST_F(SceneLightingGPU, ALetterboxCoversTheTopAndTheBottom) {
+  add_sky(glm::vec3(0.5f), {});
+  const auto plain = draw_frame().at(32, 32);
+  const auto expect_bars = [this, plain](LetterboxComponent letterbox, u32 rows) -> void {
+    SCOPED_TRACE(fmt::format("amount {}, aspect {}", letterbox.amount, letterbox.target_aspect));
+    letterbox.color = {1.0f, 0.0f, 0.0f};
+    camera.set<LetterboxComponent>(letterbox);
+    const auto frame = draw_frame();
+    for (auto y = 0_u32; y < SIZE; y++) {
+      const auto is_covered = std::min(y, SIZE - 1 - y) < rows;
+      EXPECT_TRUE(is_near(frame.at(20, y), is_covered ? RED : plain)) << "row " << y;
+    }
+  };
+
+  // the target is as wide as it is high, so an aspect of 2 leaves half of it
+  expect_bars({.amount = 1.0f, .target_aspect = 2.0f}, 16);
+  expect_bars({.amount = 0.5f, .target_aspect = 2.0f}, 8);
+  expect_bars({.amount = 0.0f, .target_aspect = 2.0f}, 0);
+  expect_bars({.amount = 1.0f, .target_aspect = 0.5f}, 0);
+  // both bars together cover the amount without an aspect
+  expect_bars({.amount = 0.5f, .target_aspect = 0.0f}, 16);
+  expect_bars({.amount = 1.0f, .target_aspect = 0.0f}, 32);
+
+  // a bar that ends inside of a pixel covers that part of it
+  camera.set<LetterboxComponent>({.amount = 8.5f / 16.0f, .target_aspect = 2.0f});
+  const auto partly = draw_frame();
+  EXPECT_TRUE(is_near(partly.at(20, 7), BLACK));
+  EXPECT_TRUE(is_near(partly.at(20, 8), {137, 137, 137, 255}));
+  EXPECT_TRUE(is_near(partly.at(20, 9), plain));
+}
+
+TEST_F(SceneLightingGPU, AScreenFadeCoversEverything) {
+  add_sky(glm::vec3(0.5f), {});
+  const auto plain = draw_frame().at(32, 32);
+  camera.set<LetterboxComponent>({.amount = 1.0f, .target_aspect = 2.0f, .color = {1.0f, 0.0f, 0.0f}});
+
+  camera.set<ScreenFadeComponent>({.color = {0.0f, 1.0f, 0.0f}, .amount = 0.0f});
+  auto frame = draw_frame();
+  EXPECT_TRUE(is_near(frame.at(32, 32), plain));
+  EXPECT_TRUE(is_near(frame.at(32, 2), RED));
+
+  // half of what is there and half of the color, 0.25 and 0.75
+  camera.set<ScreenFadeComponent>({.color = {0.0f, 1.0f, 0.0f}, .amount = 0.5f});
+  frame = draw_frame();
+  EXPECT_TRUE(is_near(frame.at(32, 32), {137, 225, 137, 255}));
+  EXPECT_TRUE(is_near(frame.at(32, 2), {188, 188, 0, 255}));
+
+  camera.set<ScreenFadeComponent>({.color = {0.0f, 1.0f, 0.0f}, .amount = 2.0f});
+  frame = draw_frame();
+  EXPECT_TRUE(is_near(frame.at(32, 32), GREEN));
+  EXPECT_TRUE(is_near(frame.at(32, 2), GREEN));
+}
+
 // smaller than what a group of any pass covers, and with fewer mips than some of them want
 TEST_F(SceneLightingGPU, DrawsIntoTargetsOfAnySize) {
   scene->renderer_cvar.cvar_bloom_enable.set(1);
+  camera.set<ChromaticAberrationComponent>({}).set<VignetteComponent>({}).set<FilmGrainComponent>({.amount = 0.1f});
   add_sky({}, glm::vec3(1.0f));
   add_square("wall", {0.0f, 0.0f, -5.0f}, 5.0f, {0.5f, 0.5f, 0.5f});
   auto& context = App::get_rendercontext();

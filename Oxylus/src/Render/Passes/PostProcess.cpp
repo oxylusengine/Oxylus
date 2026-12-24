@@ -237,7 +237,7 @@ auto draw_tonemap(
 ) -> void {
   ZoneScoped;
 
-  auto flags = GPU::SceneFlags::None;
+  auto flags = post_process.lens_effects;
   if (post_process.is_background_transparent) {
     flags |= GPU::SceneFlags::TransparentBackground;
   }

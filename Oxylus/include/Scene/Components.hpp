@@ -414,7 +414,7 @@ struct FilmGrainComponent {
 
 OX_COMPONENT()
 struct LetterboxComponent {
-  // fraction of screen height covered by each bar, and the scale applied to the aspect-derived size
+  // fraction of screen height covered by both bars together, and the scale applied to the aspect-derived size
   f32 amount = 1.0f;
   // when > 0, bars are sized to frame the image to this aspect instead of using `amount` directly
   f32 target_aspect = 2.39f;

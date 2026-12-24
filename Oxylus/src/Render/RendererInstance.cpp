@@ -26,6 +26,8 @@ namespace ox {
 constexpr static auto OVERDRAW_HEATMAP_SCALE = 5.0f;
 // further than this in one frame, the camera shows another place instead of having moved there
 constexpr static auto CAMERA_CUT_DISTANCE = 5.0f;
+// how many frames film grain takes to repeat
+constexpr static auto FILM_GRAIN_FRAMES = 16_u64;
 
 struct AmbientOcclusionQuality {
   u32 slice_count = 0;
@@ -565,6 +567,40 @@ auto RendererInstance::update_post_process(this RendererInstance& self, const Re
   self.exposure_buffer = *buffer;
 }
 
+auto RendererInstance::update_lens_effects(this RendererInstance& self) -> void {
+  ZoneScoped;
+
+  auto& settings = self.post_process.settings;
+  auto& effects = self.post_process.lens_effects;
+  const auto& world = self.scene.world;
+  world.each([&settings, &effects](const ChromaticAberrationComponent& component) -> void {
+    settings.chromatic_aberration_amount = component.amount;
+    effects |= GPU::SceneFlags::HasChromaticAberration;
+  });
+  world.each([&settings, &effects](const VignetteComponent& component) -> void {
+    settings.vignette_amount = component.amount;
+    effects |= GPU::SceneFlags::HasVignette;
+  });
+  world.each([&settings, &effects](const FilmGrainComponent& component) -> void {
+    settings.film_grain_amount = component.amount;
+    // the shader divides by it
+    settings.film_grain_scale = std::max(component.scale, 1e-2f);
+    settings.film_grain_seed = static_cast<u32>(App::get_rendercontext().num_frames % FILM_GRAIN_FRAMES);
+    effects |= GPU::SceneFlags::HasFilmGrain;
+  });
+  world.each([&settings, &effects](const LetterboxComponent& component) -> void {
+    settings.letterbox_amount = component.amount;
+    settings.letterbox_aspect = component.target_aspect;
+    settings.letterbox_color = component.color;
+    effects |= GPU::SceneFlags::HasLetterbox;
+  });
+  world.each([&settings, &effects](const ScreenFadeComponent& component) -> void {
+    settings.fade_amount = component.amount;
+    settings.fade_color = component.color;
+    effects |= GPU::SceneFlags::HasScreenFade;
+  });
+}
+
 auto RendererInstance::upload_scene(this RendererInstance& self, const RendererInstanceUpdateInfo& info) -> bool {
   ZoneScoped;
   memory::ScopedStack stack;
@@ -711,6 +747,7 @@ auto RendererInstance::update(
   self.update_lighting(cvar);
   self.update_ambient_occlusion(cvar);
   self.update_post_process(cvar);
+  self.update_lens_effects();
   self.debug_view = to_shown_view(
     static_cast<GPU::DebugView>(cvar.cvar_debug_view.get()),
     self.ambient_occlusion.has_value()

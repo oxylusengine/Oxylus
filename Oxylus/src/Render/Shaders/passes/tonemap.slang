@@ -55,7 +55,7 @@ f32x4 fs_main(VertexOutput input) {
 
     if ((scene_flags & SceneFlags::HasChromaticAberration) != 0) {
         let rgmag = FfxLensGetRGMag(C.post_process_settings.chromatic_aberration_amount);
-        color = FfxLensSampleWithChromaticAberration(input_image, sampler, i32x2(input.position.xy), C.screen_size / 2, rgmag.x, rgmag.y);
+        color = FfxLensSampleWithChromaticAberration(input_image, sampler, input.tex_coord, rgmag.x, rgmag.y);
     }
 
     color *= histogram_luminance.exposure;
@@ -72,7 +72,7 @@ f32x4 fs_main(VertexOutput input) {
     }
 
     if ((scene_flags & SceneFlags::HasVignette) != 0) {
-        FfxLensApplyVignette(i32x2(input.position.xy), C.screen_size / 2, color, C.post_process_settings.vignette_amount);
+        FfxLensApplyVignette(input.tex_coord, color, C.post_process_settings.vignette_amount);
     }
 
     if ((scene_flags & SceneFlags::HasFilmGrain) != 0) {
@@ -91,11 +91,9 @@ f32x4 fs_main(VertexOutput input) {
             ? saturate(0.5 * (1.0 - screen_aspect / target_aspect)) * C.post_process_settings.letterbox_amount
             : C.post_process_settings.letterbox_amount * 0.5);
 
-        // one pixel of feather at each edge, so the bar does not crawl while it animates
-        let feather = 1.0 / max(f32(C.screen_size.y), 1.0);
-        let v = input.tex_coord.y;
-        let inside = min(smoothstep(bar - feather, bar + feather, v),
-                         smoothstep(bar - feather, bar + feather, 1.0 - v));
+        // how much of the pixel is left open, so a bar doesn't crawl while it animates
+        let from_edge = min(input.tex_coord.y, 1.0 - input.tex_coord.y);
+        let inside = saturate((from_edge - bar) * f32(C.screen_size.y) + 0.5);
         color = lerp(C.post_process_settings.letterbox_color, color, inside);
     }
 

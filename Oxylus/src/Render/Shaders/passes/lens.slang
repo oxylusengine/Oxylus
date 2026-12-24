@@ -68,21 +68,19 @@ public func FfxLensGetRGMag(f32 chromAbIntensity) -> f32x2 {
 
 /// Function call to apply chromatic aberration effect when sampling the color input texture.
 ///
-/// @param coord The input window coordinate [0, widthPixels), [0, heightPixels).
-/// @param centerCoord The center window coordinate of the screen.
+/// @param texCoord The middle of the pixel, from 0 to 1 across the screen.
 /// @param redMag Magnitude value for the offset calculation of the red wavelength (texture channel).
 /// @param greenMag Magnitude value for the offset calculation of the green wavelength (texture channel).
 /// @return The final sampled RGB color.
 /// @ingroup FfxGPULens
-public func FfxLensSampleWithChromaticAberration(Image2D<f32x4> input_image, Sampler sampler, i32x2 coord, i32x2 centerCoord, f32 redMag, f32 greenMag) -> f32x3 {
-    f32x2 redShift = (coord - centerCoord) * redMag + centerCoord + 0.5;
-    redShift *= rcp(2 * centerCoord);
-    f32x2 greenShift = (coord - centerCoord) * greenMag + centerCoord + 0.5;
-    greenShift *= rcp(2 * centerCoord);
+public func FfxLensSampleWithChromaticAberration(Image2D<f32x4> input_image, Sampler sampler, f32x2 texCoord, f32 redMag, f32 greenMag) -> f32x3 {
+    // unlike FFX all three are sampled at the middle of a pixel, so an amount of 0 leaves the image as it is
+    let redShift   = (texCoord - 0.5) * redMag + 0.5;
+    let greenShift = (texCoord - 0.5) * greenMag + 0.5;
 
     f32 red   = input_image.SampleLevel(sampler, redShift, 0.0).r;
     f32 green = input_image.SampleLevel(sampler, greenShift, 0.0).g;
-    f32 blue  = input_image.SampleLevel(sampler, coord * rcp(2 * centerCoord), 0.0).b;
+    f32 blue  = input_image.SampleLevel(sampler, texCoord, 0.0).b;
 
     return f32x3(red, green, blue);
 }
@@ -96,7 +94,7 @@ public func FfxLensSampleWithChromaticAberration(Image2D<f32x4> input_image, Sam
 /// @param grainSeedVal Seed value for the grain noise, for example, to change how the noise functions effect the grain frame to frame.
 /// @ingroup FfxGPULens
 public func FfxLensApplyFilmGrain(i32x2 coord, inout f32x3 color, f32 grainScaleVal, f32 grainAmountVal, uint grainSeedVal) -> void {
-    f32x2     randomNumberFine = toFloat16(pcg3d16(u32x3(coord / (i32)(grainScaleVal / 8), grainSeedVal)).xy).xy;
+    f32x2     randomNumberFine = toFloat16(pcg3d16(u32x3(u32x2(f32x2(coord) / (grainScaleVal / 8)), grainSeedVal)).xy).xy;
     f32x2     simplexP         = simplex(coord / grainScaleVal + randomNumberFine);
     const f32 grainShape       = 3;
 
@@ -107,17 +105,16 @@ public func FfxLensApplyFilmGrain(i32x2 coord, inout f32x3 color, f32 grainScale
 
 /// Function call to apply vignette effect to inout color. This call could be skipped entirely as the choice to use the vignette is optional.
 ///
-/// @param coord The input window coordinate [0, widthPixels), [0, heightPixels).
-/// @param centerCoord The center window coordinate of the screen.
+/// @param texCoord The middle of the pixel, from 0 to 1 across the screen.
 /// @param color The current running color, or more clearly, the sampled input color texture color after being modified by chromatic aberration and film grain functions.
 /// @param vignetteAmount Intensity constant value of the vignette effect.
 /// @ingroup FfxGPULens
-public func FfxLensApplyVignette(i32x2 coord, i32x2 centerCoord, inout f32x3 color, f32 vignetteAmount) -> void {
-    f32x2 vignetteMask    = f32x2(0.0, 0.0);
-    f32x2 coordFromCenter = abs(coord - centerCoord) / f32x2(centerCoord);
+public func FfxLensApplyVignette(f32x2 texCoord, inout f32x3 color, f32 vignetteAmount) -> void {
+    let coordFromCenter = abs(texCoord * 2.0 - 1.0);
 
     const f32 piOver4 = PI * 0.25;
-    vignetteMask = cos(coordFromCenter * vignetteAmount * piOver4);
+    // past a right angle the cosine would brighten the corners again
+    f32x2 vignetteMask = cos(min(coordFromCenter * abs(vignetteAmount) * piOver4, PI * 0.5));
     vignetteMask = vignetteMask * vignetteMask;
     vignetteMask = vignetteMask * vignetteMask;
 
