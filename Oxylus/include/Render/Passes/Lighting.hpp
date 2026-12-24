@@ -11,6 +11,9 @@
 #include "Render/Passes/Shadows.hpp"
 
 namespace ox {
+// the ambient light of a scene without an atmosphere or a sky
+constexpr static auto BASE_AMBIENT_COLOR = glm::vec3(0.02f, 0.03f, 0.04f);
+
 // what lighting knows of the surface behind every pixel, besides its depth
 struct GBuffer {
   // baked occlusion in alpha
@@ -41,7 +44,7 @@ struct SceneLighting {
   option<GPU::Atmosphere> atmosphere = nullopt;
   option<GPU::Sky> sky = nullopt;
   bool is_background_transparent = false;
-  // seconds, what water moves by
+  // seconds, what water and the noise in fog move by
   f64 time = 0.0;
 };
 
@@ -91,7 +94,15 @@ struct LightingValues {
   LightValues lights = {};
   ShadowValues shadows = {};
   SkyValues sky = {};
+  // the volumetric fog in front of everything, see `draw_volumetric_fog`. Without any it is just some 3D image, which
+  // shaders have to be given but don't read
+  gir::ValueId froxels = gir::ValueId::Invalid;
 };
+
+// how much of the sun and the sky is left as the sun goes down, which only an atmosphere dims
+auto get_horizon_darkening(const SceneLighting& lighting) -> f32;
+// what the sun shines on a surface at this height that faces it, the same as in the shaders
+auto get_sun_illuminance(const SceneLighting& lighting, f32 height) -> glm::vec3;
 
 auto upload_lights(
   gir::Module& module,

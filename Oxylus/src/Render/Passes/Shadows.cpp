@@ -130,21 +130,6 @@ static auto zeroed_buffer(gir::Module& module, u64 size, std::string_view name) 
   return buffer;
 }
 
-template <typename T>
-static auto uploaded_buffer(gir::Module& module, std::span<const T> elements, std::string_view name) -> gir::ValueId {
-  const auto buffer = module.transient_buffer({
-    .size = std::max<u64>(elements.size(), 1) * sizeof(T),
-    .usage = gir::BufferUsage::Storage | gir::BufferUsage::TransferDst,
-    .location = gir::MemoryLocation::GpuOnly,
-    .name = name,
-  });
-  if (!elements.empty()) {
-    module.update_buffer(buffer, gir::bytes_of(elements));
-  }
-
-  return buffer;
-}
-
 // the shaders bind every mip on its own
 static auto with_mips(PassAccesses accesses, const PointSpotValues& pointspot, gir::Access access) -> PassAccesses {
   for (const auto mip : pointspot.mips) {
@@ -180,7 +165,7 @@ auto ShadowMaps::create(this ShadowMaps& self) -> bool {
   self.destroy();
 
   constexpr auto USAGE = gir::ImageUsage::Sampled | gir::ImageUsage::Storage;
-  constexpr auto RESTS_AT = gir::Access::FragmentSampled;
+  constexpr auto RESTS_AT = gir::Access::ComputeSampled | gir::Access::FragmentSampled;
   self.sun_pages = Texture::create({
     .format = gir::Format::R32Uint,
     .extent = {SUN_TABLE_SIZE, SUN_TABLE_SIZE, 1},
@@ -822,6 +807,40 @@ static auto mark_pointspot_pages(
     .end_compute();
 }
 
+// the same for the places where volumetric fog looks for the sun, which no surface asks for
+static auto mark_froxel_pages(
+  gir::Module& module,
+  const RenderContext& render_context,
+  const SunValues& sun,
+  const PageAllocator& allocator,
+  gir::ValueId camera_buffer,
+  gir::ValueId froxel_depths
+) -> void {
+  ZoneScoped;
+
+  const auto grid = module.image_info(froxel_depths).extent;
+  module //
+    .begin_compute(with_page_lists(
+      {{camera_buffer, gir::Access::ComputeUniformRead},
+       {sun.clipmaps, gir::Access::ComputeRead},
+       {sun.pages, gir::Access::ComputeRW},
+       {allocator.state, gir::Access::ComputeRW},
+       {froxel_depths, gir::Access::ComputeSampled}},
+      allocator,
+      gir::Access::ComputeRW
+    ))
+    .with_name("mark sun pages in fog")
+    .bind_compute_pipeline(render_context.pipeline("rmvsm_mark_froxel_pages"))
+    .bind_buffer(0, 0, camera_buffer)
+    .bind_buffer(0, 1, sun.clipmaps)
+    .bind_image(0, 2, sun.pages)
+    .bind_buffer(0, 4, allocator.state)
+    .bind_image(0, 5, froxel_depths)
+    .push_constants(sun.context)
+    .dispatch_invocations(grid.width, grid.height, GPU::FROXEL_DEPTH_SLICES)
+    .end_compute();
+}
+
 // the last mip is always there, for what found no memory in a better one
 static auto mark_coarse_pointspot_pages(
   gir::Module& module,
@@ -1447,6 +1466,7 @@ auto draw_shadows(
   const VisBuffer& visbuffer,
   std::span<const VisBuffer> transparent_surfaces,
   const GBuffer& gbuffer,
+  gir::ValueId froxel_depths,
   glm::vec3 camera_position
 ) -> ShadowValues {
   ZoneScoped;
@@ -1504,6 +1524,9 @@ auto draw_shadows(
     invalidate_sun_pages(module, render_context, sun, scene, changed);
     for (const auto& surface : surfaces) {
       mark_sun_pages(module, render_context, sun, allocator, scene, surface, visbuffer.depth, gbuffer);
+    }
+    if (froxel_depths != gir::ValueId::Invalid) {
+      mark_froxel_pages(module, render_context, sun, allocator, scene.camera, froxel_depths);
     }
   }
   if (has_pointspot) {

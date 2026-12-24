@@ -564,6 +564,8 @@ static auto is_near(Pixel actual, Pixel expected, i32 tolerance = 3) -> testing:
   return testing::AssertionSuccess();
 }
 
+static auto to_linear(u8 value) -> f32 { return std::pow(static_cast<f32>(value) / 255.0f, 2.2f); }
+
 // the scene as it is meant to look instead of a debug view, tonemapped by nothing so the numbers stay easy
 class SceneLightingGPU : public SceneRenderGPU {
 protected:
@@ -597,6 +599,13 @@ protected:
     sky.set<SkyComponent>({.solid_color = glm::vec4(color, 1.0f), .ambient_color = ambient});
 
     return sky;
+  }
+
+  auto add_fog(const HeightFogComponent& component, glm::vec3 position = {}) -> flecs::entity {
+    auto fog = scene->create_entity("fog");
+    fog.set<TransformComponent>({.position = position}).set<HeightFogComponent>(component);
+
+    return fog;
   }
 
   static auto facing(glm::vec3 direction) -> glm::quat {
@@ -1172,6 +1181,7 @@ TEST_F(SceneLightingGPU, DrawsIntoTargetsOfAnySize) {
   auto rough_glass = clear_glass({1.0f, 1.0f, 1.0f});
   rough_glass.roughness_factor = 1.0f;
   add_square("glass", {0.0f, 0.0f, -3.0f}, 3.0f, rough_glass);
+  add_fog({.volumetric = true});
   auto& context = App::get_rendercontext();
   App::mod<AssetManager>().commit();
   for (const auto size : {glm::ivec2(1, 1), glm::ivec2(3, 2), glm::ivec2(17, 15), glm::ivec2(333, 7)}) {
@@ -1559,6 +1569,324 @@ TEST_F(SceneLightingGPU, TheExposureAdaptsToWhatTheCameraSees) {
 
 // the caster stands 2 units in front of the wall and the sun 45 degrees to the right, so the shadow falls 2 units to
 // the left of the caster. A unit of the wall is 6.4 pixels, and the edges of a shadow are soft over a few of those
+// lets half of the light through every 5 units, and has the same density everywhere
+constexpr static auto EVEN_FOG = HeightFogComponent{
+  .density = 0.138629f,
+  .height_falloff = 0.0f,
+  .albedo = {0.0f, 0.0f, 1.0f},
+  .sky_distance = 0.0f,
+};
+
+TEST_F(SceneLightingGPU, FogCoversWhatIsFarAway) {
+  add_sky({}, {});
+  add_square("wall", {0.0f, 0.0f, -5.0f}, 2.5f, glowing({1.0f, 0.0f, 0.0f}, 1.0f));
+  auto near_wall = add_square("near wall", {0.0f, 0.0f, -2.5f}, 0.5f, glowing({1.0f, 0.0f, 0.0f}, 1.0f));
+  auto fog = add_fog(EVEN_FOG);
+
+  // 0.71 and 0.29, then 0.5 and 0.5 a little further out
+  auto frame = draw_frame();
+  EXPECT_TRUE(is_near(frame.at(32, 32), {218, 0, 147, 255}));
+  EXPECT_NEAR(frame.at(20, 32)[0], 184, 4);
+  EXPECT_NEAR(frame.at(20, 32)[2], 191, 4);
+  EXPECT_TRUE(is_near(frame.at(2, 2), BLACK));
+  near_wall.destruct();
+  EXPECT_TRUE(is_near(draw_frame().at(32, 32), {188, 0, 188, 255}));
+
+  // the background is as foggy as if it were that far away
+  auto changed = EVEN_FOG;
+  changed.sky_distance = 5.0f;
+  fog.set<HeightFogComponent>(changed);
+  EXPECT_TRUE(is_near(draw_frame().at(2, 2), {0, 0, 188, 255}));
+  scene->renderer_cvar.cvar_transparent_background.set(1);
+  frame = draw_frame();
+  EXPECT_TRUE(is_near(frame.at(32, 32), {188, 0, 188, 255}));
+  EXPECT_TRUE(is_near(frame.at(2, 2), {0, 0, 0, 0}));
+  scene->renderer_cvar.cvar_transparent_background.set(0);
+
+  changed = EVEN_FOG;
+  changed.max_opacity = 0.25f;
+  fog.set<HeightFogComponent>(changed);
+  EXPECT_TRUE(is_near(draw_frame().at(32, 32), {225, 0, 137, 255}));
+
+  changed = EVEN_FOG;
+  changed.start_distance = 6.0f;
+  fog.set<HeightFogComponent>(changed);
+  EXPECT_TRUE(is_near(draw_frame().at(32, 32), RED));
+
+  fog.set<HeightFogComponent>(EVEN_FOG);
+  camera.set<CameraComponent>({.projection = CameraComponent::Orthographic, .zoom = 5.0f});
+  EXPECT_TRUE(is_near(draw_frame().at(32, 32), RED));
+  camera.set<CameraComponent>({.fov = 90.0f});
+  EXPECT_TRUE(is_near(draw_frame().at(32, 32), {188, 0, 188, 255}));
+  fog.disable();
+  EXPECT_TRUE(is_near(draw_frame().at(32, 32), RED));
+}
+
+TEST_F(SceneLightingGPU, FogIsThickestAtItsBase) {
+  add_sky({}, {});
+  add_square("wall", {0.0f, 0.0f, -5.0f}, 5.0f, glowing({1.0f, 0.0f, 0.0f}, 1.0f));
+  auto component = EVEN_FOG;
+  component.height_falloff = 1.0f;
+  auto fog = add_fog(component, {0.0f, -4.0f, 0.0f});
+
+  auto frame = draw_frame();
+  EXPECT_GT(frame.at(32, 60)[2], frame.at(32, 32)[2] + 40);
+  EXPECT_GT(frame.at(32, 32)[2], frame.at(32, 4)[2] + 5);
+
+  // level with the camera it is as dense as `EVEN_FOG` straight ahead
+  fog.set<TransformComponent>({});
+  EXPECT_NEAR(draw_frame().at(32, 32)[0], 188, 5);
+}
+
+TEST_F(SceneLightingGPU, FogGlowsAroundTheSun) {
+  add_sky({}, {});
+  auto component = EVEN_FOG;
+  component.density = 10.0f;
+  component.albedo = glm::vec3(1.0f);
+  component.ambient_intensity = 0.0f;
+  component.anisotropy = 0.0f;
+  component.sky_distance = 100.0f;
+  auto fog = add_fog(component);
+  auto sun = add_sun({0.0f, 0.0f, -1.0f}, glm::two_pi<f32>());
+
+  // without a direction it scatters 1 / 4pi of the light, half of 1 here
+  auto frame = draw_frame();
+  EXPECT_TRUE(is_near(frame.at(32, 32), {188, 188, 188, 255}));
+  EXPECT_TRUE(is_near(frame.at(2, 2), {188, 188, 188, 255}));
+
+  component.anisotropy = 0.3f;
+  fog.set<HeightFogComponent>(component);
+  frame = draw_frame();
+  EXPECT_GT(frame.at(32, 32)[0], 220);
+  EXPECT_LT(frame.at(2, 2)[0], frame.at(32, 32)[0] - 10);
+  sun.set<TransformComponent>({.rotation = facing({0.0f, 0.0f, 1.0f})});
+  EXPECT_LT(draw_frame().at(32, 32)[0], 160);
+}
+
+// the fog finds out on the CPU how much of the sun the atmosphere lets through, a surface looks it up on the GPU
+TEST_F(SceneLightingGPU, FogAndSurfacesSeeTheSameSun) {
+  add_square("wall", {0.0f, 0.0f, -5.0f}, 5.0f, {1.0f, 1.0f, 1.0f});
+  auto blocker = add_square("blocker", {0.0f, 0.0f, 2.0f}, 2.0f, {1.0f, 1.0f, 1.0f});
+  auto component = EVEN_FOG;
+  component.density = 10.0f;
+  component.albedo = glm::vec3(1.0f);
+  component.ambient_intensity = 0.0f;
+  component.anisotropy = 0.0f;
+  for (const auto height : {0.08f, 0.6f}) {
+    SCOPED_TRACE(height);
+    const auto direction = glm::normalize(glm::vec3(0.0f, height, 1.0f));
+    blocker.set<TransformComponent>({.position = {0.0f, 7.0f * height, 2.0f}});
+    auto sun = add_sun(direction, 3.0f);
+    sun.add<AtmosphereComponent>();
+
+    // only the ambient light is left on the wall behind the blocker
+    const auto shadowed = draw_frame().at(32, 32);
+    blocker.get_mut<MeshComponent>().cast_shadows = false;
+    blocker.modified<MeshComponent>();
+    const auto lit = draw_frame().at(32, 32);
+    blocker.get_mut<MeshComponent>().cast_shadows = true;
+    blocker.modified<MeshComponent>();
+    auto fog = add_fog(component);
+    const auto fogged = draw_frame().at(32, 32);
+    for (auto i = 0_sz; i < 3; i++) {
+      const auto illuminance = (to_linear(lit[i]) - to_linear(shadowed[i])) / direction.z;
+      EXPECT_NEAR(to_linear(fogged[i]) * 4.0f, illuminance, illuminance * 0.15f + 0.02f);
+    }
+    // it is redder closer to the horizon
+    EXPECT_GT(fogged[0], fogged[2] + (height < 0.1f ? 20 : 0));
+
+    fog.destruct();
+    sun.destruct();
+  }
+}
+
+TEST_F(SceneLightingGPU, WhatIsNotOpaqueIsFoggedToo) {
+  constexpr auto BLUE = Pixel{0, 0, 255, 255};
+  add_sky({}, glm::vec3(1.0f));
+  add_square("wall", {0.0f, 0.0f, -9.0f}, 9.0f, glowing({1.0f, 1.0f, 1.0f}, 1.0f));
+  add_square("pane", {-2.0f, 0.0f, -4.0f}, 1.5f, glowing({1.0f, 0.0f, 0.0f}, 0.5f));
+  add_square("glass", {2.0f, 0.0f, -4.0f}, 1.5f, clear_glass({1.0f, 1.0f, 1.0f}));
+  auto component = EVEN_FOG;
+  component.density = 3.0f;
+  auto fog = add_fog(component);
+  for (const auto is_volumetric : {false, true}) {
+    SCOPED_TRACE(is_volumetric);
+    component.volumetric = is_volumetric;
+    fog.set<HeightFogComponent>(component);
+    const auto frame = draw_frame();
+    EXPECT_TRUE(is_near(frame.at(32, 32), BLUE));
+    EXPECT_TRUE(is_near(frame.at(16, 32), BLUE));
+    EXPECT_TRUE(is_near(frame.at(48, 32), BLUE));
+  }
+
+  // half of the pane, of which half gets here
+  add_square("near pane", {0.0f, 0.0f, -5.0f}, 0.5f, glowing({1.0f, 0.0f, 0.0f}, 0.5f));
+  component = EVEN_FOG;
+  for (const auto is_volumetric : {false, true}) {
+    SCOPED_TRACE(is_volumetric);
+    component.volumetric = is_volumetric;
+    fog.set<HeightFogComponent>(component);
+    const auto wall = 0.5f * std::exp2(-9.0f / 5.0f);
+    EXPECT_NEAR(to_linear(draw_frame().at(32, 32)[0]), wall + 0.25f, 0.02f);
+  }
+}
+
+// where nothing but the ambient light reaches it, volumetric fog has the same closed form
+TEST_F(SceneLightingGPU, VolumetricFogContinuesTheOther) {
+  add_sky({}, glm::vec3(1.0f));
+  add_square("wall", {0.0f, 0.0f, -5.0f}, 2.5f, glowing({1.0f, 0.0f, 0.0f}, 1.0f));
+  auto component = EVEN_FOG;
+  component.density = 0.1f;
+  component.sky_distance = 20.0f;
+  auto fog = add_fog(component);
+  const auto expected = draw_frame();
+
+  // the froxels end behind the wall, and then in front of it
+  component.volumetric = true;
+  for (const auto distance : {15.0f, 3.0f}) {
+    SCOPED_TRACE(distance);
+    component.volumetric_distance = distance;
+    fog.set<HeightFogComponent>(component);
+    for (auto i = 0; i < 3; i++) {
+      const auto frame = draw_frame();
+      for (const auto x : {2_u32, 20_u32, 32_u32, 44_u32}) {
+        EXPECT_TRUE(is_near(frame.at(x, 32), expected.at(x, 32), 5)) << x;
+      }
+    }
+  }
+
+  // the same without anything to mark tiles with, and next to a frame instead of in it
+  EXPECT_TRUE(is_near(draw_upload().at(32, 32), expected.at(32, 32), 5));
+}
+
+// a wall to the right keeps the sun away from everything above the camera
+TEST_F(SceneLightingGPU, ShadowsFallThroughVolumetricFog) {
+  add_sky({}, {});
+  auto blocker = add_square("blocker", {15.0f, 15.0f, -10.0f}, 15.0f, {0.5f, 0.5f, 0.5f});
+  blocker.set<TransformComponent>({
+    .position = {15.0f, 15.0f, -10.0f},
+    .rotation = facing({-1.0f, 0.0f, 0.0f}),
+  });
+  auto sun = add_sun({1.0f, 0.0f, 0.0f}, 40.0f);
+  auto component = EVEN_FOG;
+  component.albedo = glm::vec3(1.0f);
+  component.anisotropy = 0.0f;
+  component.volumetric = true;
+  component.volumetric_distance = 10.0f;
+  add_fog(component);
+
+  for (auto i = 0; i < 3; i++) {
+    // past the last slice there is still a sliver of the other kind, which knows of no shadows
+    const auto frame = draw_frame();
+    EXPECT_LT(frame.at(20, 8)[0], 8);
+    EXPECT_LT(frame.at(32, 24)[0], 8);
+    EXPECT_GT(frame.at(32, 40)[0], 100);
+    EXPECT_GT(frame.at(20, 56)[0], 100);
+  }
+
+  sun.get_mut<LightComponent>().cast_shadows = false;
+  sun.modified<LightComponent>();
+  camera.set<TransformComponent>({.position = {0.0f, 0.0f, 6.0f}});
+  EXPECT_GT(draw_frame().at(20, 8)[0], 100);
+}
+
+TEST_F(SceneLightingGPU, PointLightsGlowInVolumetricFog) {
+  add_sky({}, {});
+  auto light = add_light(
+    {.type = LightComponent::LightType::Point, .color = {1.0f, 0.0f, 0.0f}, .intensity = 20.0f, .radius = 2.0f},
+    {0.0f, 0.0f, -5.0f}
+  );
+  auto component = EVEN_FOG;
+  component.albedo = glm::vec3(1.0f);
+  auto fog = add_fog(component);
+  EXPECT_TRUE(is_near(draw_frame().at(32, 32), BLACK));
+
+  component.volumetric = true;
+  component.volumetric_history_weight = 0.98f;
+  fog.set<HeightFogComponent>(component);
+  auto frame = draw_frame();
+  EXPECT_GT(frame.at(32, 32)[0], 60);
+  EXPECT_TRUE(is_near({0, frame.at(32, 32)[1], frame.at(32, 32)[2], 255}, BLACK));
+  EXPECT_TRUE(is_near(frame.at(4, 32), BLACK));
+
+  // it fades instead of going out, unless the camera jumps elsewhere
+  light.destruct();
+  EXPECT_GT(draw_frame().at(32, 32)[0], 60);
+  camera.set<TransformComponent>({.position = {0.0f, 0.0f, 50.0f}});
+  draw_frame();
+  camera.set<TransformComponent>({});
+  EXPECT_TRUE(is_near(draw_frame().at(32, 32), BLACK));
+}
+
+TEST_F(SceneLightingGPU, FogVolumesFillTheirBox) {
+  add_sky({}, glm::vec3(1.0f));
+  const auto add_volume = [this](glm::vec3 position, glm::vec3 scale, const FogVolumeComponent& component) -> auto {
+    auto volume = scene->create_entity("volume", true);
+    volume.set<TransformComponent>({.position = position, .scale = scale}).set<FogVolumeComponent>(component);
+
+    return volume;
+  };
+  const auto dense = FogVolumeComponent{.density = 5.0f, .noise_strength = 0.0f};
+  auto volume = add_volume({-3.0f, 0.0f, -6.0f}, glm::vec3(3.0f), dense);
+  EXPECT_TRUE(is_near(draw_frame().at(16, 32), BLACK));
+
+  // there only to turn it on
+  auto component = HeightFogComponent{.density = 0.0f, .sky_distance = 0.0f, .volumetric = true};
+  auto fog = add_fog(component);
+  auto frame = draw_frame();
+  EXPECT_GT(frame.at(16, 32)[0], 200);
+  EXPECT_TRUE(is_near(frame.at(16, 8), BLACK));
+  EXPECT_TRUE(is_near(frame.at(48, 32), BLACK));
+
+  // glows on its own, and there is nothing inside of a flat one
+  component.ambient_intensity = 0.0f;
+  component.volumetric_history_weight = 0.0f;
+  fog.set<HeightFogComponent>(component);
+  volume.set<FogVolumeComponent>({.density = 1.0f, .emissive = {0.0f, 1.0f, 0.0f}, .noise_strength = 0.0f});
+  frame = draw_frame();
+  EXPECT_GT(frame.at(16, 32)[1], 200);
+  EXPECT_TRUE(is_near({frame.at(16, 32)[0], 0, frame.at(16, 32)[2], 255}, BLACK));
+  volume.set<TransformComponent>({.position = {-3.0f, 0.0f, -6.0f}, .scale = {3.0f, 3.0f, 0.0f}});
+  EXPECT_TRUE(is_near(draw_frame().at(16, 32), BLACK));
+
+  // the nearest are kept when there are too many
+  component.ambient_intensity = 1.0f;
+  fog.set<HeightFogComponent>(component);
+  for (auto i = 0_u32; i < GPU::MAX_FOG_VOLUMES + 6; i++) {
+    add_volume({20.0f, 0.0f, -40.0f}, glm::vec3(1.0f), dense);
+  }
+  volume.set<TransformComponent>({.position = {-3.0f, 0.0f, -6.0f}, .scale = glm::vec3(3.0f)});
+  volume.set<FogVolumeComponent>(dense);
+  EXPECT_GT(draw_frame().at(16, 32)[0], 200);
+}
+
+TEST_F(SceneLightingGPU, TheWindMovesTheNoiseInFog) {
+  add_sky({}, glm::vec3(1.0f));
+  add_fog({.density = 0.0f, .sky_distance = 0.0f, .volumetric = true, .volumetric_history_weight = 0.0f});
+  auto volume = scene->create_entity("volume");
+  volume.set<TransformComponent>({.position = {0.0f, 0.0f, -8.0f}, .scale = glm::vec3(8.0f)});
+  volume.set<FogVolumeComponent>({.density = 1.0f, .noise_scale = 2.0f, .noise_strength = 1.0f, .wind = {}});
+  const auto difference = [](const Frame& a, const Frame& b) -> i32 {
+    auto sum = 0;
+    for (auto i = 0_sz; i < a.pixels.size(); i++) {
+      sum += std::abs(a.pixels[i][0] - b.pixels[i][0]);
+    }
+
+    return sum / static_cast<i32>(a.pixels.size());
+  };
+
+  // every frame looks at another spot of the froxels, and 64 frames later at the same one again
+  const auto draw_same_spot = [this](const Timestep& step = App::get_timestep()) -> Frame {
+    App::get_rendercontext().num_frames += 63;
+    return draw_frame(step);
+  };
+  const auto first = draw_frame();
+  EXPECT_LE(difference(draw_same_spot(), first), 1);
+  EXPECT_LE(difference(draw_same_spot(Timestep(1000.0)), first), 1);
+  volume.get_mut<FogVolumeComponent>().wind = {2.0f, 0.0f, 0.0f};
+  EXPECT_GT(difference(draw_same_spot(), first), 10);
+}
+
 TEST_F(SceneLightingGPU, TheSunCastsShadows) {
   auto caster = add_wall_and_caster({2.0f, 0.0f, -3.0f}, 1.0f);
   auto sun = add_sun({1.0f, 0.0f, 1.0f}, glm::pi<f32>());

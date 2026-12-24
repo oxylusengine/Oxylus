@@ -33,6 +33,7 @@ Be aware that Oxylus is still in it's early stages of development. Some importan
 	- [GT-VBAO](https://cdrinmatane.github.io/posts/ssaovb-code/)
 	- Virtual Shadows (directional, point, spot) (by [Matěj Sakmary](https://github.com/MatejSakmary))
 	- Physically-based sky and atmosphere
+	- Height fog and volumetric fog with shadows, point and spot lights and fog volumes
 	- Physically-based Bloom, Depth Of Field, HDR, Tonemapping, Auto Exposure, Chromatic Aberration, Film Grain, Vignette, Sharpen and various other post-processing effects.
 	- 2D Rendering
 		- Animated sprites

@@ -72,13 +72,12 @@ auto accumulate_blended_surfaces(
   const auto has_refractors = refractor_depth != gir::ValueId::Invalid;
   auto layers = BlendedLayers{.back = create_blended_surfaces(module, extent)};
 
-  const auto& [flags, settings, lights, shadows, sky] = lighting;
-  // there are no probes or froxels yet, so something of the right kind stands in for them
+  const auto& [flags, settings, lights, shadows, sky, froxels] = lighting;
+  // there are no probes yet, so something of the right kind stands in for them
   const auto no_probes = scene.materials;
   const auto no_atlas = sky.transmittance;
-  const auto no_froxels = sky.aerial_perspective;
 
-  auto accesses = ankerl::svector<gir::ResourceAccess, 26>{
+  auto accesses = ankerl::svector<gir::ResourceAccess, 27>{
     {layers.back.accumulation, gir::Access::ColorRW},
     {layers.back.revealage, gir::Access::ColorRW},
     {depth, gir::Access::DepthStencilRead | gir::Access::FragmentSampled},
@@ -102,6 +101,7 @@ auto accumulate_blended_surfaces(
     {sky.transmittance, gir::Access::FragmentSampled},
     {sky.aerial_perspective, gir::Access::FragmentSampled},
     {sky.cubemap, gir::Access::FragmentSampled},
+    {froxels, gir::Access::FragmentSampled},
   };
   if (has_refractors) {
     layers.front = create_blended_surfaces(module, extent);
@@ -145,7 +145,7 @@ auto accumulate_blended_surfaces(
     .bind_buffer(0, 16, visible.meshlet_instances)
     .bind_buffer(0, 17, scene.transforms)
     .bind_image(0, 23, depth)
-    .bind_image(0, 24, no_froxels)
+    .bind_image(0, 24, froxels)
     .specialize_constant(0, std::to_underlying(flags))
     .specialize_constant(1, shadows.has_sun ? 1_u32 : 0_u32)
     .push_constant_address(0, sky.environment)
@@ -233,11 +233,10 @@ auto draw_refractors(
 
   const auto transmission_source = create_transmission_source(module, render_context, color);
 
-  const auto& [flags, settings, lights, shadows, sky] = lighting;
-  // there are no probes or froxels yet, so something of the right kind stands in for them
+  const auto& [flags, settings, lights, shadows, sky, froxels] = lighting;
+  // there are no probes yet, so something of the right kind stands in for them
   const auto no_probes = scene.materials;
   const auto no_atlas = sky.transmittance;
-  const auto no_froxels = sky.aerial_perspective;
   // or traced reflections, for which there is nothing with the right format
   const auto no_reflections = module.transient_image({
     .extent = {1, 1, 1},
@@ -272,7 +271,8 @@ auto draw_refractors(
        {sky.environment, gir::Access::FragmentRead},
        {sky.transmittance, gir::Access::FragmentSampled},
        {sky.aerial_perspective, gir::Access::FragmentSampled},
-       {sky.cubemap, gir::Access::FragmentSampled}}
+       {sky.cubemap, gir::Access::FragmentSampled},
+       {froxels, gir::Access::FragmentSampled}}
     )
     .with_name("draw refractors")
     .bind_graphics_pipeline(render_context.pipeline("refractor_shade"))
@@ -301,7 +301,7 @@ auto draw_refractors(
     .bind_image(0, 21, transmission_source)
     .bind_image(0, 22, no_reflections)
     .bind_image(0, 23, depth)
-    .bind_image(0, 24, no_froxels)
+    .bind_image(0, 24, froxels)
     .specialize_constant(0, std::to_underlying(flags))
     .specialize_constant(1, shadows.has_sun ? 1_u32 : 0_u32)
     .push_constant_address(0, sky.environment)

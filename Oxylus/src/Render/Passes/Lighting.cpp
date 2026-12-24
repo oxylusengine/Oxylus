@@ -1,6 +1,7 @@
 #include "Render/Passes/Lighting.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <gir/gir.hpp>
 #include <span>
@@ -19,8 +20,8 @@ constexpr static auto SKY_CUBEMAP_EXTENT = gir::Extent3D{32, 32, 1};
 constexpr static auto SKY_VIEW_EXTENT = gir::Extent3D{312, 192, 1};
 constexpr static auto AERIAL_PERSPECTIVE_EXTENT = gir::Extent3D{32, 32, 32};
 constexpr static auto SUN_AMBIENT_STRENGTH = 0.15f;
-// the ambient light of a scene without an atmosphere or a sky
-constexpr static auto BASE_AMBIENT_COLOR = glm::vec3(0.02f, 0.03f, 0.04f);
+// how often the time in the shaders starts over, so that a float stays precise enough
+constexpr static auto SHADER_TIME_PERIOD = 3600.0;
 
 static auto to_lut_size(const gir::Extent3D& extent) -> glm::ivec3 {
   return {static_cast<i32>(extent.width), static_cast<i32>(extent.height), static_cast<i32>(extent.depth)};
@@ -70,6 +71,95 @@ auto AtmosphereImages::create(this AtmosphereImages& self) -> bool {
 // the shaders normalize the direction even when there is no sun
 static auto sun_of(const SceneLighting& lighting) -> GPU::DirectionalLight {
   return lighting.sun.value_or(GPU::DirectionalLight{.intensity = 0.0f, .direction = glm::vec3(0.0f, 1.0f, 0.0f)});
+}
+
+static auto sample_density_profile(
+  const GPU::DensityProfileLayer& layer_0, const GPU::DensityProfileLayer& layer_1, f32 height
+) -> f32 {
+  if (height >= layer_0.width + layer_1.width) {
+    return 0.0f;
+  }
+
+  const auto& layer = height < layer_0.width ? layer_0 : layer_1;
+  const auto exponential = layer.exp_term * std::exp(layer.exp_scale * height);
+  return std::max(exponential + layer.linear_term * height + layer.constant_term, 0.0f);
+}
+
+static auto integrate_density_layer(const GPU::DensityProfileLayer& layer, f32 start, f32 end) -> f32 {
+  auto exponential = layer.exp_term * (end - start);
+  if (std::abs(layer.exp_scale) > 1e-6f) {
+    exponential = layer.exp_term * (std::exp(layer.exp_scale * end) - std::exp(layer.exp_scale * start)) /
+                  layer.exp_scale;
+  }
+
+  return exponential + 0.5f * layer.linear_term * (end * end - start * start) + layer.constant_term * (end - start);
+}
+
+// the same as in sky.slang
+static auto average_density_profile(
+  const GPU::DensityProfileLayer& layer_0, const GPU::DensityProfileLayer& layer_1, f32 height_a, f32 height_b
+) -> f32 {
+  const auto low = std::min(height_a, height_b);
+  const auto high = std::max(height_a, height_b);
+  if (high - low <= 1e-4f) {
+    return sample_density_profile(layer_0, layer_1, 0.5f * (low + high));
+  }
+
+  const auto middle = layer_0.width;
+  const auto top = layer_0.width + layer_1.width;
+  const auto integral = integrate_density_layer(layer_0, std::min(low, middle), std::min(high, middle)) +
+                        integrate_density_layer(layer_1, std::clamp(low, middle, top), std::clamp(high, middle, top));
+  return std::max(integral / (high - low), 0.0f);
+}
+
+// what the "sky transmittance" pass computes for every height and angle, for a single one of them
+static auto get_sun_transmittance(const GPU::Atmosphere& atmosphere, f32 eye_radius, f32 sun_cos_theta) -> glm::vec3 {
+  constexpr auto STEP_COUNT = 64;
+
+  const auto origin = glm::vec3(0.0f, eye_radius, 0.0f);
+  const auto sun_sin_theta = std::sqrt(std::max(1.0f - sun_cos_theta * sun_cos_theta, 0.0f));
+  const auto direction = glm::vec3(sun_sin_theta, sun_cos_theta, 0.0f);
+  // it starts inside the atmosphere, so the far root is where it leaves
+  const auto b = glm::dot(origin, direction);
+  const auto c = glm::dot(origin, origin) - atmosphere.atmos_radius * atmosphere.atmos_radius;
+  const auto step = (-b + std::sqrt(std::max(b * b - c, 0.0f))) / static_cast<f32>(STEP_COUNT);
+
+  auto optical_depth = glm::vec3(0.0f);
+  auto start = std::max(eye_radius - atmosphere.planet_radius, 0.0f);
+  for (auto i = 1; i <= STEP_COUNT; i++) {
+    const auto position = origin + direction * (static_cast<f32>(i) * step);
+    const auto end = std::max(glm::length(position) - atmosphere.planet_radius, 0.0f);
+    const auto rayleigh = average_density_profile(atmosphere.rayleigh_layer_0, atmosphere.rayleigh_layer_1, start, end);
+    const auto mie = average_density_profile(atmosphere.mie_layer_0, atmosphere.mie_layer_1, start, end);
+    const auto ozone = average_density_profile(atmosphere.ozone_layer_0, atmosphere.ozone_layer_1, start, end);
+    optical_depth += (atmosphere.rayleigh_scatter * rayleigh + atmosphere.mie_extinction * mie +
+                      atmosphere.ozone_absorption * ozone) *
+                     step;
+    start = end;
+  }
+
+  return glm::exp(-optical_depth);
+}
+
+auto get_horizon_darkening(const SceneLighting& lighting) -> f32 {
+  return lighting.atmosphere ? glm::smoothstep(-0.1f, 0.3f, sun_of(lighting).direction.y) : 1.0f;
+}
+
+auto get_sun_illuminance(const SceneLighting& lighting, f32 height) -> glm::vec3 {
+  ZoneScoped;
+
+  const auto sun = sun_of(lighting);
+  if (!lighting.sun || !lighting.atmosphere) {
+    return glm::vec3(sun.intensity);
+  }
+
+  const auto& atmosphere = *lighting.atmosphere;
+  const auto altitude = std::max(
+    atmosphere.base_altitude_km + height * GPU::CAMERA_SCALE_UNIT,
+    GPU::PLANET_RADIUS_OFFSET
+  );
+  const auto transmittance = get_sun_transmittance(atmosphere, atmosphere.planet_radius + altitude, sun.direction.y);
+  return sun.intensity * get_horizon_darkening(lighting) * transmittance;
 }
 
 static auto draw_atmosphere(
@@ -232,12 +322,7 @@ auto upload_lights(
 
   const auto half_size = glm::vec3(GPU::LIGHT_GRID_RESOLUTION) * (GPU::LIGHT_GRID_CELL_SIZE * 0.5f);
   const auto values = LightValues{
-    .lights = module.transient_buffer({
-      .size = std::max<u64>(lights.size(), 1) * sizeof(GPU::Light),
-      .usage = gir::BufferUsage::Storage | gir::BufferUsage::TransferDst,
-      .location = gir::MemoryLocation::GpuOnly,
-      .name = "lights",
-    }),
+    .lights = uploaded_buffer(module, lights, "lights"),
     .count = static_cast<u32>(lights.size()),
     .grid = module.transient_buffer({
       .size = GPU::LIGHT_GRID_CELL_COUNT * sizeof(GPU::LightGridCell),
@@ -247,9 +332,6 @@ auto upload_lights(
     }),
     .grid_origin = glm::floor((camera_position - half_size) / GPU::LIGHT_GRID_CELL_SIZE) * GPU::LIGHT_GRID_CELL_SIZE,
   };
-  if (!lights.empty()) {
-    module.update_buffer(values.lights, gir::bytes_of(lights));
-  }
 
   module //
     .begin_compute({{values.lights, gir::Access::ComputeRead}, {values.grid, gir::Access::ComputeWrite}})
@@ -368,6 +450,9 @@ auto prepare_lighting(
   }
 
   const auto sun = sun_of(lighting);
+  const auto sky = lighting.atmosphere
+                     ? draw_atmosphere(module, render_context, lighting, atmosphere_images, sun, camera, camera_buffer)
+                     : create_plain_sky(module, lighting.sky.value_or(GPU::Sky{}));
   return {
     .flags = flags,
     .settings = filled_buffer(
@@ -380,7 +465,7 @@ auto prepare_lighting(
         .base_ambient_color = BASE_AMBIENT_COLOR,
         .light_count = lights.count,
         .light_grid_origin = lights.grid_origin,
-        .time = static_cast<f32>(lighting.time),
+        .time = static_cast<f32>(std::fmod(lighting.time, SHADER_TIME_PERIOD)),
         .contact_shadows = lighting.contact_shadows.value_or(GPU::ContactShadowTraceSettings{}),
         .sun_contact_shadow_strength = lighting.sun_contact_shadow_strength,
       },
@@ -388,9 +473,8 @@ auto prepare_lighting(
     ),
     .lights = lights,
     .shadows = shadows,
-    .sky = lighting.atmosphere
-             ? draw_atmosphere(module, render_context, lighting, atmosphere_images, sun, camera, camera_buffer)
-             : create_plain_sky(module, lighting.sky.value_or(GPU::Sky{})),
+    .sky = sky,
+    .froxels = sky.aerial_perspective,
   };
 }
 
@@ -407,7 +491,7 @@ auto draw_lighting(
 ) -> gir::ValueId {
   ZoneScoped;
 
-  const auto& [scene_flags, settings, lights, shadows, sky] = values;
+  const auto& [scene_flags, settings, lights, shadows, sky, _] = values;
   auto flags = scene_flags;
   if (ambient_occlusion != gir::ValueId::Invalid) {
     flags |= GPU::SceneFlags::HasGTAO;

@@ -10,6 +10,7 @@
 #include "Core/Option.hpp"
 #include "Render/Fwd.hpp"
 #include "Render/Passes/DebugShapes.hpp"
+#include "Render/Passes/Fog.hpp"
 #include "Render/Passes/Lighting.hpp"
 #include "Render/Passes/PostProcess.hpp"
 #include "Render/Passes/Shadows.hpp"
@@ -112,6 +113,11 @@ private:
   AtmosphereImages atmosphere_images = {};
   bool has_warned_light_limit = false;
 
+  // drawn while `GPU::HeightFog::volumetric_distance` of the camera isn't 0
+  VolumetricFog volumetric_fog = {};
+  FogHistory fog_history = {};
+  bool has_warned_fog_volume_limit = false;
+
   // made once something in the scene casts a shadow
   ShadowMaps shadow_maps = {};
   bool has_shadows = false;
@@ -132,6 +138,7 @@ private:
 
   auto update_camera(this RendererInstance& self, const RendererCVar& cvar) -> void;
   auto update_lighting(this RendererInstance& self, const RendererCVar& cvar) -> void;
+  auto update_fog(this RendererInstance& self) -> void;
   auto update_ambient_occlusion(this RendererInstance& self, const RendererCVar& cvar) -> void;
   auto update_post_process(this RendererInstance& self, const RendererCVar& cvar) -> void;
   auto update_lens_effects(this RendererInstance& self) -> void;

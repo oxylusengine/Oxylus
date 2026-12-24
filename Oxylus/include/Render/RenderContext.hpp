@@ -147,7 +147,7 @@ public:
   auto free(this RenderContext& self, const gir::Image& image) -> void;
   auto device_address(this const RenderContext& self, const gir::Buffer& buffer) -> u64;
   // the target holds the data in every frame that ends after this. A frame recording right now sees it too, its
-  // uploads are submitted ahead of it
+  // uploads are submitted ahead of it. A module of `begin_upload` only sees what was queued before it began
   auto queue_upload(this RenderContext& self, PendingUpload&& upload) -> void;
   auto flush_uploads(this RenderContext& self) -> void;
 

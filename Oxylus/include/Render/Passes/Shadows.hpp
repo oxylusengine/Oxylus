@@ -40,7 +40,7 @@ struct ShadowSlot {
 
 // virtual shadow maps. Every light has far more texels than there is memory for, in pages that only get memory where
 // something on screen needs them, and are only drawn again once a caster moved in them.
-// passes write all of it and lighting samples the images last, so every module finds those at `Texture::access`
+// passes write all of it, and fog and lighting sample the images last, so every module finds those at `Texture::access`
 struct ShadowMaps {
   // a VSMPageMetadata for every page, a layer per clipmap
   Texture sun_pages = {};
@@ -101,7 +101,8 @@ auto create_empty_shadows(gir::Module& module) -> ShadowValues;
 // draws the pages that what is on screen needs and `maps` doesn't have yet. `mesh_instances` in `scene` has to be a
 // copy of its own, because casters are always drawn at their most detailed LOD. `maps` has to exist, and whatever
 // samples the result has to leave the images at `Texture::access`. `transparent_surfaces` are the nearest ones that
-// blend or refract. What is behind those makes do with the pages that are there
+// blend or refract. What is behind those makes do with the pages that are there. `froxel_depths` is what
+// `find_froxel_depths` returned, or Invalid when no volumetric fog is going to look for the sun
 auto draw_shadows(
   gir::Module& module,
   RenderContext& render_context,
@@ -112,6 +113,7 @@ auto draw_shadows(
   const VisBuffer& visbuffer,
   std::span<const VisBuffer> transparent_surfaces,
   const GBuffer& gbuffer,
+  gir::ValueId froxel_depths,
   glm::vec3 camera_position
 ) -> ShadowValues;
 

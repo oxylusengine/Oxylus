@@ -10,6 +10,8 @@
 #include "Core/App.hpp"
 #include "Core/Enum.hpp"
 #include "Memory/Stack.hpp"
+#include "Render/BoundingVolume.hpp"
+#include "Render/Camera.hpp"
 #include "Render/Passes/AmbientOcclusion.hpp"
 #include "Render/Passes/CullGeometry.hpp"
 #include "Render/Passes/Transparency.hpp"
@@ -30,6 +32,10 @@ constexpr static auto OVERDRAW_HEATMAP_SCALE = 5.0f;
 constexpr static auto CAMERA_CUT_DISTANCE = 5.0f;
 // how many frames film grain takes to repeat
 constexpr static auto FILM_GRAIN_FRAMES = 16_u64;
+// how far away the first slice of the froxels starts
+constexpr static auto VOLUMETRIC_FOG_NEAR = 0.25f;
+// how many spots of a froxel are looked at before it starts over
+constexpr static auto VOLUMETRIC_FOG_JITTERS = 64_u64;
 
 struct AmbientOcclusionQuality {
   u32 slice_count = 0;
@@ -101,6 +107,40 @@ static auto to_gpu_atmosphere(const AtmosphereComponent& component) -> GPU::Atmo
     .ozone_layer_0 = to_gpu_layer(component.ozone_layer_0),
     .ozone_layer_1 = to_gpu_layer(component.ozone_layer_1),
   };
+}
+
+static auto to_gpu_fog_volume(const FogVolumeComponent& component, const glm::mat4& world, f64 time) -> GPU::FogVolume {
+  constexpr auto PERIOD = static_cast<f64>(GPU::FOG_NOISE_PERIOD);
+
+  // in cells of the noise, which moves against where the wind carries it
+  const auto noise_frequency = component.noise_scale > 0.0f ? 1.0f / component.noise_scale : 0.0f;
+  const auto drift = glm::dvec3(component.wind) * static_cast<f64>(noise_frequency) * time;
+  return {
+    .world_to_volume = glm::inverse(world),
+    .albedo = component.albedo,
+    .density = component.density,
+    .emissive = component.emissive,
+    // the shader counts it from the middle of the box
+    .edge_fade = std::clamp(component.edge_fade, 0.0f, 1.0f) * 0.5f,
+    .noise_offset = glm::vec3(glm::mod(-drift, PERIOD)),
+    .noise_frequency = noise_frequency,
+    .noise_strength = std::clamp(component.noise_strength, 0.0f, 1.0f),
+  };
+}
+
+// how the shaders turn a depth into a position doesn't hold for an orthographic camera
+static auto is_perspective(const GPU::Camera& camera) -> bool { return camera.projection[2][3] != 0.0f; }
+
+// the digits of `index` mirrored at the point, which spreads any run of indices evenly over [0, 1)
+static auto radical_inverse(u64 index, u64 base) -> f32 {
+  auto result = 0.0f;
+  auto digit = 1.0f / static_cast<f32>(base);
+  for (; index > 0; index /= base) {
+    result += static_cast<f32>(index % base) * digit;
+    digit /= static_cast<f32>(base);
+  }
+
+  return result;
 }
 
 static auto create_visbuffer_ids(gir::Module& module, const gir::Extent3D& extent, std::string_view name)
@@ -502,17 +542,118 @@ auto RendererInstance::update_lighting(this RendererInstance& self, const Render
   // a running scene moves by its own clock, which stands still with it. One that is only being edited always moves
   const auto step = self.scene.is_running() ? static_cast<f64>(self.scene.last_step_delta)
                                             : App::get_timestep().get_seconds();
-  // starts over every hour, so that a float in a shader stays precise enough
-  lighting.time = std::fmod(lighting.time + step, 3600.0);
+  lighting.time += step;
+}
+
+auto RendererInstance::update_fog(this RendererInstance& self) -> void {
+  ZoneScoped;
+
+  self.volumetric_fog.volumes.clear();
+  if (!self.camera || !is_perspective(*self.camera)) {
+    return;
+  }
+
+  // one that isn't dense itself can still be there for the fog volumes
+  auto component = option<HeightFogComponent>();
+  auto base_height = 0.0f;
+  self.scene.world.each(
+    [&self, &component, &base_height](flecs::entity entity, const HeightFogComponent& candidate) -> void {
+      if (!component && (candidate.density > 0.0f || candidate.volumetric)) {
+        component = candidate;
+        base_height = self.scene.get_resolved_world_transform(entity)[3].y;
+      }
+    }
+  );
+  if (!component) {
+    return;
+  }
+
+  const auto& lighting = self.lighting;
+  const auto ambient_intensity = std::max(component->ambient_intensity, 0.0f);
+  const auto sun_illuminance = get_sun_illuminance(lighting, self.camera->position.y) *
+                               std::max(component->sun_scattering, 0.0f);
+  auto& fog = self.camera->fog;
+  fog = GPU::HeightFog{
+    .ambient_radiance = component->albedo * ambient_intensity,
+    .density = std::max(component->density, 0.0f),
+    .sun_radiance = component->albedo * sun_illuminance,
+    .height_falloff = std::max(component->height_falloff, 0.0f),
+    .sun_direction = lighting.sun ? lighting.sun->direction : glm::vec3(0.0f, 1.0f, 0.0f),
+    .base_height = base_height,
+    .start_distance = std::max(component->start_distance, 0.0f),
+    .max_opacity = std::clamp(component->max_opacity, 0.0f, 1.0f),
+    .anisotropy = std::clamp(component->anisotropy, -0.95f, 0.95f),
+    .sky_distance = std::max(component->sky_distance, 0.0f),
+  };
+  if (!component->volumetric || component->volumetric_distance <= VOLUMETRIC_FOG_NEAR * 2.0f) {
+    return;
+  }
+
+  self.fog_history.is_valid &= !self.is_camera_cut;
+
+  const auto jitter = App::get_rendercontext().num_frames % VOLUMETRIC_FOG_JITTERS + 1;
+  fog.volumetric_distance = component->volumetric_distance;
+  fog.volumetric_near = VOLUMETRIC_FOG_NEAR;
+  fog.volumetric_jitter = {radical_inverse(jitter, 2), radical_inverse(jitter, 3), radical_inverse(jitter, 5)};
+  self.volumetric_fog.params = GPU::VolumetricFogParams{
+    .height_albedo = component->albedo,
+    .ambient_intensity = ambient_intensity,
+    .sun_illuminance = sun_illuminance,
+    .local_light_scattering = std::max(component->local_light_scattering, 0.0f),
+    .history_weight = std::clamp(component->volumetric_history_weight, 0.0f, 0.98f),
+    .sky_ambient = lighting.sky ? lighting.sky->ambient_color : BASE_AMBIENT_COLOR,
+    .horizon_darkening = get_horizon_darkening(lighting),
+  };
+
+  // the froxels end before the camera does
+  auto froxel_camera = self.scene.world.entity(self.camera_entity).get<CameraComponent>();
+  froxel_camera.far_clip = std::min(froxel_camera.far_clip, fog.volumetric_distance);
+  const auto frustum = Camera::get_frustum(froxel_camera, froxel_camera.position);
+  struct VisibleVolume {
+    f32 distance = 0.0f;
+    GPU::FogVolume volume = {};
+  };
+  auto visible = ankerl::svector<VisibleVolume, 4>{};
+  self.scene.world.each(
+    [&self, &froxel_camera, &frustum, &visible](flecs::entity entity, const FogVolumeComponent& volume) -> void {
+      const auto world = self.scene.get_resolved_world_transform(entity);
+      // a flat box has no inside
+      if (volume.density <= 0.0f || std::abs(glm::determinant(glm::mat3(world))) < 1e-8f) {
+        return;
+      }
+
+      const auto bounds = AABB(glm::vec3(-0.5f), glm::vec3(0.5f)).get_transformed(world);
+      if (!bounds.is_on_frustum(frustum)) {
+        return;
+      }
+
+      const auto nearest = glm::clamp(froxel_camera.position, bounds.min, bounds.max);
+      visible.push_back({
+        .distance = glm::distance(nearest, froxel_camera.position),
+        .volume = to_gpu_fog_volume(volume, world, self.lighting.time),
+      });
+    }
+  );
+
+  if (visible.size() > GPU::MAX_FOG_VOLUMES) {
+    if (!self.has_warned_fog_volume_limit) {
+      OX_LOG_WARN("{} fog volumes are in view, only the nearest {} are drawn.", visible.size(), GPU::MAX_FOG_VOLUMES);
+      self.has_warned_fog_volume_limit = true;
+    }
+
+    std::ranges::nth_element(visible, visible.begin() + GPU::MAX_FOG_VOLUMES, {}, &VisibleVolume::distance);
+    visible.resize(GPU::MAX_FOG_VOLUMES);
+  }
+  for (const auto& [distance, volume] : visible) {
+    self.volumetric_fog.volumes.push_back(volume);
+  }
 }
 
 auto RendererInstance::update_ambient_occlusion(this RendererInstance& self, const RendererCVar& cvar) -> void {
   ZoneScoped;
 
   self.ambient_occlusion = nullopt;
-  // how the shaders turn a depth into a position doesn't hold for an orthographic camera
-  const auto is_perspective = self.camera && self.camera->projection[2][3] != 0.0f;
-  if (!cvar.cvar_vbgtao_enable.as_bool() || !is_perspective) {
+  if (!cvar.cvar_vbgtao_enable.as_bool() || !self.camera || !is_perspective(*self.camera)) {
     return;
   }
 
@@ -815,6 +956,7 @@ auto RendererInstance::update(
 
   self.update_camera(cvar);
   self.update_lighting(cvar);
+  self.update_fog();
   self.update_ambient_occlusion(cvar);
   self.update_post_process(cvar);
   self.update_lens_effects();
@@ -854,6 +996,11 @@ auto RendererInstance::render(
   const auto extent = module.image_info(target).extent;
   auto camera = *self.camera;
   camera.resolution = glm::vec2(extent.width, extent.height);
+  if (camera.fog.volumetric_distance > 0.0f && !self.fog_history.create({extent.width, extent.height})) {
+    // what doesn't need any memory covers all of it instead
+    camera.fog.volumetric_distance = 0.0f;
+  }
+
   const auto camera_buffer = filled_buffer(module, gir::BufferUsage::Uniform, camera, "camera");
   const auto visbuffer = create_visbuffer(module, extent, self.debug_view == GPU::DebugView::Overdraw);
   self.draw_scene(module, camera, camera_buffer, visbuffer, target);
@@ -886,11 +1033,13 @@ auto RendererInstance::draw_scene(
   auto& render_context = App::get_rendercontext();
   const auto extent = module.image_info(target).extent;
   const auto is_counting_overdraw = self.debug_view == GPU::DebugView::Overdraw;
+  const auto has_volumetric_fog = camera.fog.volumetric_distance > 0.0f;
   const auto gbuffer = create_gbuffer(module, extent);
 
   const auto lights = upload_lights(module, render_context, self.lighting.lights, glm::vec3(camera.position));
 
   auto scene = SceneValues{.camera = camera_buffer};
+  auto froxel_depths = gir::ValueId::Invalid;
   auto refractors = option<VisBuffer>();
   auto blend = option<VisibleGeometry>();
   auto shadows = option<ShadowValues>();
@@ -977,6 +1126,9 @@ auto RendererInstance::draw_scene(
         cull_transparent_geometry(module, render_context, scene, cull_camera, hiz, opaque, GPU::MaterialClass::Blend);
     }
 
+    if (has_volumetric_fog) {
+      froxel_depths = find_froxel_depths(module, render_context, camera_buffer, visbuffer.depth);
+    }
     if (self.has_shadows) {
       auto transparent_surfaces = ankerl::svector<VisBuffer, 2>{};
       if (refractors) {
@@ -1002,6 +1154,7 @@ auto RendererInstance::draw_scene(
         visbuffer,
         transparent_surfaces,
         gbuffer,
+        froxel_depths,
         glm::vec3(camera.position)
       );
     }
@@ -1024,9 +1177,11 @@ auto RendererInstance::draw_scene(
       );
       return;
     }
+  } else if (has_volumetric_fog) {
+    froxel_depths = find_froxel_depths(module, render_context, camera_buffer, visbuffer.depth);
   }
 
-  const auto lighting = prepare_lighting(
+  auto lighting = prepare_lighting(
     module,
     render_context,
     self.lighting,
@@ -1036,6 +1191,18 @@ auto RendererInstance::draw_scene(
     camera,
     camera_buffer
   );
+  if (has_volumetric_fog) {
+    lighting.froxels = draw_volumetric_fog(
+      module,
+      render_context,
+      self.volumetric_fog,
+      self.fog_history,
+      lighting,
+      camera_buffer,
+      froxel_depths
+    );
+  }
+
   const auto color = draw_lighting(
     module,
     render_context,
@@ -1047,6 +1214,9 @@ auto RendererInstance::draw_scene(
     gbuffer,
     ambient_occlusion
   );
+  if (has_volumetric_fog || camera.fog.density > 0.0f) {
+    draw_fog(module, render_context, lighting, camera_buffer, visbuffer.depth, color);
+  }
 
   auto blended = BlendedLayers{};
   if (blend) {
