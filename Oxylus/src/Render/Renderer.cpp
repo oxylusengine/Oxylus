@@ -12,6 +12,7 @@
 #include "Render/RenderContext.hpp"
 #include "Render/RendererInstance.hpp"
 #include "Render/Utils/ArrayUpload.hpp"
+#include "Render/Utils/BlueNoise.hpp"
 #include "Render/Utils/Samplers.hpp"
 
 namespace ox {
@@ -198,6 +199,17 @@ auto Renderer::init(this Renderer& self) -> std::expected<void, std::string> {
 
   self.render_context->create_pipelines(*shader_file);
 
+  self.blue_noise_texture = Texture::create({
+    .format = gir::Format::RG8Unorm,
+    .extent = {BLUE_NOISE_SIZE, BLUE_NOISE_SIZE, 1},
+    .usage = gir::ImageUsage::Sampled | gir::ImageUsage::TransferDst,
+  });
+  if (!self.blue_noise_texture) {
+    return std::unexpected("Cannot create the renderer's noise texture!");
+  }
+  self.blue_noise_texture.set_name("blue noise");
+  self.blue_noise_texture.upload(blue_noise(), gir::Access::MemoryRead);
+
   return {};
 }
 
@@ -273,6 +285,7 @@ auto Renderer::deinit(this Renderer& self) -> std::expected<void, std::string> {
 
   self.render_context->free(self.materials_buffer);
   self.materials_buffer = {};
+  self.blue_noise_texture = {};
 
   return {};
 }

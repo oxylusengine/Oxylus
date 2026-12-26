@@ -16,7 +16,7 @@ import passes.sssr.sssr_lib;
 [[vk::binding(8, 0)]] StructuredBuffer<Material> materials;
 [[vk::binding(9, 0)]] Texture2D<f32> depth_hierarchy;
 [[vk::binding(10, 0)]] Texture2D<f32x4> opaque_normal_image;
-[[vk::binding(11, 0)]] StorageImage2D<u32x4, ImageFormat::RGBA16UI> refractor_reflection;
+[[vk::image_format("rgba16ui")]] [[vk::binding(11, 0)]] StorageImage2D<u32x4, ImageFormat::RGBA16UI> refractor_reflection;
 
 [[shader("compute")]]
 [[numthreads(8, 8, 1)]]

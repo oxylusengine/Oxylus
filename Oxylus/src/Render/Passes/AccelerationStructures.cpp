@@ -40,9 +40,6 @@ constexpr static auto SKINNED_STRUCTURE_FLAGS = VkBuildAccelerationStructureFlag
 constexpr static auto SCENE_STRUCTURE_FLAGS = VkBuildAccelerationStructureFlagsKHR{
   VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR
 };
-// everything the last frame may have used a structure for
-constexpr static auto STRUCTURE_ACCESS = gir::Access::AccelerationStructureBuildRW |
-                                         gir::Access::ComputeAccelerationStructureRead;
 
 struct MeshStructureBuild {
   MeshTriangles triangles = {};
@@ -529,7 +526,10 @@ static auto build_skinned_structures(gir::Module& module, SkinnedStructures& ski
       build.info.srcAccelerationStructure = to_vk(entry.structure);
     }
     resources.push_back({
-      module.import_buffer(entry.structure.buffer, STRUCTURE_ACCESS),
+      module.import_buffer(
+        entry.structure.buffer,
+        gir::Access::AccelerationStructureBuildRW | gir::Access::ComputeAccelerationStructureRead
+      ),
       is_refit ? gir::Access::AccelerationStructureBuildRW : gir::Access::AccelerationStructureBuildWrite,
     });
 
@@ -560,7 +560,10 @@ auto build_scene_structure(
 
   auto traced = TracedScene{
     .structure = structure.structure.handle,
-    .buffer = module.import_buffer(structure.structure.buffer, STRUCTURE_ACCESS),
+    .buffer = module.import_buffer(
+      structure.structure.buffer,
+      gir::Access::AccelerationStructureBuildRW | gir::Access::ComputeAccelerationStructureRead
+    ),
   };
   const auto skinned_structures = stack.alloc<u64>(skinned.slots.size());
   for (auto index = 0_sz; index < skinned.slots.size(); index++) {
@@ -568,7 +571,10 @@ auto build_scene_structure(
     const auto is_built = found != skinned.entries.end() && found->second.is_built;
     skinned_structures[index] = is_built ? found->second.structure.device_address : 0_u64;
     if (is_built) {
-      traced.skinned_buffers.push_back(module.import_buffer(found->second.structure.buffer, STRUCTURE_ACCESS));
+      traced.skinned_buffers.push_back(module.import_buffer(
+        found->second.structure.buffer,
+        gir::Access::AccelerationStructureBuildRW | gir::Access::ComputeAccelerationStructureRead
+      ));
     }
   }
 

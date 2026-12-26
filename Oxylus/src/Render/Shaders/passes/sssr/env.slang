@@ -4,8 +4,6 @@
 
 #if defined(SSSR_ENV_SKY)
 [[vk::binding(20, 0)]] Sampler environment_sampler;
-#else
-[[vk::constant_id(0)]] const u32 scene_flags = 0;
 #endif
 
 #if defined(SSSR_CLASSIFY)
@@ -17,8 +15,7 @@ func sssr_rough_environment(in SSSRSettings settings, f32x3 N, f32x3 R, f32 perc
     #if defined(SSSR_ENV_SKY)
     return sky_cubemap_specular(sky_cubemap, environment_sampler, N, R, perceptual_roughness, settings.horizon_darkening);
     #else
-    let has_sky = (scene_flags & SceneFlags::HasSky) != 0;
-    return has_sky ? settings.sky_ambient_color : settings.base_ambient_color;
+    return settings.ambient_color;
     #endif
 }
 #else
@@ -46,8 +43,7 @@ func sssr_ray_environment(
         direction
     );
     #else
-    let has_sky = (scene_flags & SceneFlags::HasSky) != 0;
-    let radiance = has_sky ? settings.sky_ambient_color : settings.base_ambient_color;
+    let radiance = settings.ambient_color;
     #endif
 
     return radiance * specular_occlusion_image.Load(i32x3(texel, 0));

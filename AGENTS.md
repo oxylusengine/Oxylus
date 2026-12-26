@@ -101,6 +101,8 @@ shadows, glass, water, fog, sprites and particles so far, old passes are in git 
 - `record` callbacks run inside the submit, so capture values, not references that may be gone by then.
 - gir prints its errors to stderr, not to the log.
 - Record on the main thread. Jobs may only allocate, free and `queue_upload`.
+- `StorageImage2D` and its siblings ignore the format they are given. Slang assumes 32 bits for integer images, sampled
+  ones too, so a smaller one needs `[[vk::image_format("rgba16ui")]]`.
 - A new shader has to be listed in `OxylusEditor/Assets/engine.toml` or `editor.toml`. Only building `OxylusEditor`
   compiles them, the GPU tests run whatever it built last.
 - Types shared by C++ and Slang are written once, in `Render/GPU/Shared.hpp`, without `bool` fields.

@@ -395,11 +395,6 @@ path = "passes/hiz.slang"
 entry_points = ["cs_main"]
 
 [[shader_sessions.programs]]
-name = "sssr_blue_noise"
-path = "passes/sssr/blue_noise.slang"
-entry_points = ["cs_main"]
-
-[[shader_sessions.programs]]
 name = "sssr_classify_sky"
 path = "passes/sssr/classify_sky.slang"
 entry_points = ["cs_main"]

@@ -50,13 +50,16 @@ auto resolve_blended_surfaces(
 ) -> void;
 
 // lights the glass and water in `refractors` and draws them over the lit scene, which they show bent, blurred and
-// tinted. Every pixel has a single one, so one behind another isn't seen
+// tinted. Every pixel has a single one, so one behind another isn't seen. `reflections` is what
+// `trace_refractor_reflections` returned, which has to be there when the scene is lit with
+// `SceneLighting::has_reflections` and is Invalid otherwise
 auto draw_refractors(
   gir::Module& module,
   RenderContext& render_context,
   const SceneValues& scene,
   const LightingValues& lighting,
   const VisBuffer& refractors,
+  gir::ValueId reflections,
   gir::ValueId depth,
   const SceneColor& scene_color
 ) -> void;

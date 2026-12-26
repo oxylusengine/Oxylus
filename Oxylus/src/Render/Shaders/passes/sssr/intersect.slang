@@ -87,7 +87,7 @@ func cs_main(u32x3 thread_id : SV_DispatchThreadID, SSSR_ATMOSPHERE_PARAMETER un
         view_space_ray_direction,
         view_space_surface_normal,
         alpha,
-        blue_noise_image.Load(i32x3(texel % 128, 0))
+        sssr_animate_noise(blue_noise_image.Load(i32x3(texel % 128, 0)), settings.frame_index)
     );
     // projecting the unjittered view position keeps the jitter out of the difference
     let unjittered_origin = sssr_project_position(view_space_ray, camera.projection);
@@ -151,7 +151,7 @@ func cs_main(u32x3 thread_id : SV_DispatchThreadID, SSSR_ATMOSPHERE_PARAMETER un
         reflection_radiance = lerp(environment_lookup, reflection_radiance, confidence);
     }
 
-    let exposure = sssr_current_exposure(settings, exposure_buffer.exposure);
+    let exposure = sssr_current_exposure(exposure_buffer.exposure);
     let new_sample = f32x4(exposure * reflection_radiance, world_ray_length);
 
     intersection_radiance_image[texel] = new_sample;

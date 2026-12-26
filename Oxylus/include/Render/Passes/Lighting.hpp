@@ -46,6 +46,8 @@ struct SceneLighting {
   bool is_background_transparent = false;
   // whether later frames average the noise in this one, so it can do with fewer samples
   bool is_upscaled = false;
+  // whether `trace_reflections` adds what surfaces mirror afterwards, so lighting them leaves that out
+  bool has_reflections = false;
   // seconds, what water and the noise in fog move by
   f64 time = 0.0;
 };

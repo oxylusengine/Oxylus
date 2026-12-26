@@ -48,6 +48,11 @@ constexpr static auto VOLUMETRIC_FOG_NEAR = 0.25f;
 // how many spots of a froxel are looked at before it starts over
 constexpr static auto VOLUMETRIC_FOG_JITTERS = 64_u64;
 
+// more would only get the GPU stuck
+constexpr static auto MAX_REFLECTION_STEPS = 1024;
+// the coarsest level of the depth a ray can start at
+constexpr static auto MAX_REFLECTION_START_LEVEL = 6;
+
 struct AmbientOcclusionQuality {
   u32 slice_count = 0;
   u32 samples_per_slice_side = 0;
@@ -62,7 +67,11 @@ constexpr static auto AMBIENT_OCCLUSION_QUALITIES = std::array{
 
 // the views what is drawn so far can fill in. Everything else shows the lit scene
 static auto to_shown_view(
-  GPU::DebugView view, bool has_ambient_occlusion, bool has_blend_materials, bool has_refractor_materials
+  GPU::DebugView view,
+  bool has_ambient_occlusion,
+  bool has_reflections,
+  bool has_blend_materials,
+  bool has_refractor_materials
 ) -> GPU::DebugView {
   switch (view) {
     case GPU::DebugView::Triangles           :
@@ -82,6 +91,10 @@ static auto to_shown_view(
     case GPU::DebugView::RMVSMPointSpot      :
     case GPU::DebugView::ReactiveMask        : return view;
     case GPU::DebugView::GTAO                : return has_ambient_occlusion ? view : GPU::DebugView::None;
+    case GPU::DebugView::SSSRReflection      :
+    case GPU::DebugView::SSSRConfidence      :
+    case GPU::DebugView::SSSRVariance        :
+    case GPU::DebugView::SSSRSampleCount     : return has_reflections ? view : GPU::DebugView::None;
     case GPU::DebugView::TransparencyCoverage: return has_blend_materials ? view : GPU::DebugView::None;
     case GPU::DebugView::Refractors          :
     case GPU::DebugView::RefractorDepth      : return has_refractor_materials ? view : GPU::DebugView::None;
@@ -363,7 +376,8 @@ static auto create_visbuffer(gir::Module& module, const gir::Extent3D& extent, b
 }
 
 // cleared too, by the pass that decodes into it or on its own when there is no geometry
-static auto create_gbuffer(gir::Module& module, const gir::Extent3D& extent) -> GBuffer {
+// 8 bits of a normal are enough to light a surface, but bend what it mirrors
+static auto create_gbuffer(gir::Module& module, const gir::Extent3D& extent, bool has_reflections) -> GBuffer {
   const auto attachment = [&module, &extent](gir::Format format, std::string_view name) -> gir::ValueId {
     const auto image = module.transient_image({
       .extent = extent,
@@ -378,7 +392,7 @@ static auto create_gbuffer(gir::Module& module, const gir::Extent3D& extent) -> 
 
   return {
     .albedo = attachment(gir::Format::RGBA8Srgb, "albedo"),
-    .normal = attachment(gir::Format::RGBA8Snorm, "normal"),
+    .normal = attachment(has_reflections ? gir::Format::RGBA16Float : gir::Format::RGBA8Snorm, "normal"),
     .emissive = attachment(gir::Format::RG11B10Ufloat, "emissive"),
     .metallic_roughness = attachment(gir::Format::RG8Unorm, "metallic roughness"),
     .velocity = attachment(gir::Format::RG16Float, "velocity"),
@@ -914,6 +928,38 @@ auto RendererInstance::update_ambient_occlusion(this RendererInstance& self, con
     // the shader divides by it, so zero would turn the frame into NaN
     .effect_radius = std::max(cvar.cvar_vbgtao_radius.get(), 1e-3f),
     .final_power = cvar.cvar_vbgtao_final_power.get(),
+  };
+}
+
+auto RendererInstance::update_reflections(this RendererInstance& self, const RendererCVar& cvar) -> void {
+  ZoneScoped;
+
+  self.reflections = nullopt;
+  if (!cvar.cvar_sssr_enable.as_bool() || !self.camera || !is_perspective(*self.camera)) {
+    self.reflection_history = {};
+    return;
+  }
+
+  // the only ones the shaders know how to share between pixels
+  const auto samples = cvar.cvar_sssr_samples_per_quad.get();
+  const auto samples_per_quad = samples >= 4 ? 4_u32 : samples >= 2 ? 2_u32 : 1_u32;
+  self.reflections = GPU::SSSRSettings{
+    .roughness_threshold = cvar.cvar_sssr_roughness_threshold.get(),
+    .depth_thickness = cvar.cvar_sssr_depth_thickness.get(),
+    .max_traversal_intersections = static_cast<u32>(
+      std::clamp(cvar.cvar_sssr_max_traversal_intersections.get(), 1, MAX_REFLECTION_STEPS)
+    ),
+    .min_traversal_occupancy = static_cast<u32>(std::max(cvar.cvar_sssr_min_traversal_occupancy.get(), 0)),
+    .most_detailed_mip = static_cast<u32>(
+      std::clamp(cvar.cvar_sssr_most_detailed_mip.get(), 0, MAX_REFLECTION_START_LEVEL)
+    ),
+    .samples_per_quad = samples_per_quad,
+    .is_temporal_variance_guided = cvar.cvar_sssr_temporal_variance_guided.as_bool() ? 1_u32 : 0_u32,
+    .variance_threshold = cvar.cvar_sssr_variance_threshold.get(),
+    .temporal_stability = cvar.cvar_sssr_temporal_stability.get(),
+    .horizon_darkening = get_horizon_darkening(self.lighting),
+    .ambient_color = self.lighting.sky ? glm::vec3(self.lighting.sky->ambient_color) : BASE_AMBIENT_COLOR,
+    .sun_direction = self.lighting.sun ? self.lighting.sun->direction : glm::vec3(0.0f),
   };
 }
 
@@ -1517,6 +1563,7 @@ auto RendererInstance::update(
   self.update_lighting(cvar);
   self.update_fog();
   self.update_ambient_occlusion(cvar);
+  self.update_reflections(cvar);
   self.update_upscaler(cvar);
   self.update_post_process(cvar);
   self.update_lens_effects();
@@ -1539,6 +1586,7 @@ auto RendererInstance::update(
   self.debug_view = to_shown_view(
     static_cast<GPU::DebugView>(cvar.cvar_debug_view.get()),
     self.ambient_occlusion.has_value(),
+    self.reflections && (self.has_geometry || self.has_terrain),
     self.has_blend_materials,
     self.has_refractor_materials
   );
@@ -1576,6 +1624,12 @@ auto RendererInstance::prepare_camera(this RendererInstance& self, glm::uvec2 ta
     // what doesn't need any memory covers all of it instead
     camera.fog.volumetric_distance = 0.0f;
   }
+
+  // the jitter of the last frame is only known while the upscaler goes on
+  const auto is_history_cut = self.is_camera_cut ||
+                              (self.lighting.is_upscaled && self.upscaler_history.frame_count == 0);
+  self.lighting.has_reflections = self.reflections && (self.has_geometry || self.has_terrain) &&
+                                  self.reflection_history.prepare(glm::uvec2(camera.resolution), is_history_cut);
 
   return camera;
 }
@@ -1700,7 +1754,11 @@ auto RendererInstance::draw_scene(
                               self.debug_view == GPU::DebugView::RMVSMPointSpot;
   const auto is_refractor_view = self.debug_view == GPU::DebugView::Refractors ||
                                  self.debug_view == GPU::DebugView::RefractorDepth;
-  const auto is_lit = self.debug_view == GPU::DebugView::None ||
+  const auto is_reflection_view = self.debug_view == GPU::DebugView::SSSRReflection ||
+                                  self.debug_view == GPU::DebugView::SSSRConfidence ||
+                                  self.debug_view == GPU::DebugView::SSSRVariance ||
+                                  self.debug_view == GPU::DebugView::SSSRSampleCount;
+  const auto is_lit = self.debug_view == GPU::DebugView::None || is_reflection_view ||
                       self.debug_view == GPU::DebugView::TransparencyCoverage ||
                       self.debug_view == GPU::DebugView::ReactiveMask;
   // without surfaces there is still a sky, but no debug view of it
@@ -1713,7 +1771,7 @@ auto RendererInstance::draw_scene(
   const auto extent = module.image_info(visbuffer.depth).extent;
   const auto is_counting_overdraw = self.debug_view == GPU::DebugView::Overdraw;
   const auto has_volumetric_fog = camera.fog.volumetric_distance > 0.0f;
-  const auto gbuffer = create_gbuffer(module, extent);
+  const auto gbuffer = create_gbuffer(module, extent, self.lighting.has_reflections);
 
   const auto lights = upload_lights(module, render_context, self.lighting.lights, glm::vec3(camera.position));
 
@@ -1922,6 +1980,54 @@ auto RendererInstance::draw_scene(
     gbuffer,
     ambient_occlusion
   );
+  // the one of the last frame, until this one is finished and gets its own
+  auto exposure = gir::ValueId::Invalid;
+  if (self.eye_adaptation) {
+    exposure = module.import_buffer(self.exposure_buffer, gir::Access::FragmentUniformRead);
+  } else {
+    const auto fixed = GPU::HistogramLuminance{.exposure = self.post_process.exposure};
+    exposure = filled_buffer(module, gir::BufferUsage::Uniform, fixed, "fixed exposure");
+  }
+
+  auto refractor_reflections = gir::ValueId::Invalid;
+  if (self.lighting.has_reflections) {
+    const auto inputs = ReflectionInputs{
+      .color = scene_color.color,
+      .depth = visbuffer.depth,
+      .ambient_occlusion = ambient_occlusion,
+      .exposure = exposure,
+    };
+    const auto reflections = trace_reflections(
+      module,
+      render_context,
+      self.reflection_history,
+      *self.reflections,
+      App::mod<Renderer>().blue_noise_texture,
+      camera_buffer,
+      gbuffer,
+      lighting.sky,
+      self.lighting.atmosphere.has_value(),
+      inputs
+    );
+    if (is_reflection_view) {
+      draw_reflection_view(module, render_context, reflections, target, self.debug_view);
+      return;
+    }
+
+    draw_reflections(module, render_context, reflections, camera_buffer, gbuffer, inputs);
+    if (refractors) {
+      refractor_reflections = trace_refractor_reflections(
+        module,
+        render_context,
+        reflections,
+        scene,
+        *refractors,
+        visbuffer.depth,
+        gbuffer.normal,
+        lighting.settings
+      );
+    }
+  }
   if (has_volumetric_fog || camera.fog.density > 0.0f) {
     draw_fog(module, render_context, lighting, camera_buffer, visbuffer.depth, scene_color.color);
   }
@@ -1954,7 +2060,16 @@ auto RendererInstance::draw_scene(
     resolve_blended_surfaces(module, render_context, blended.back, scene_color);
   }
   if (refractors) {
-    draw_refractors(module, render_context, scene, lighting, *refractors, visbuffer.depth, scene_color);
+    draw_refractors(
+      module,
+      render_context,
+      scene,
+      lighting,
+      *refractors,
+      refractor_reflections,
+      visbuffer.depth,
+      scene_color
+    );
     if (blend) {
       resolve_blended_surfaces(module, render_context, blended.front, scene_color);
     }
@@ -1995,7 +2110,6 @@ auto RendererInstance::draw_scene(
     return;
   }
 
-  auto exposure = gir::ValueId::Invalid;
   if (self.eye_adaptation) {
     // a cut opens at the exposure it needs, easing over from the last shot would start it too dark or too bright
     const auto delta_time = static_cast<f32>(App::get_timestep().get_seconds());
@@ -2003,9 +2117,6 @@ auto RendererInstance::draw_scene(
                                                : 1.0f - std::exp(-self.eye_adaptation->adaptation_speed * delta_time);
     exposure =
       adapt_exposure(module, render_context, scene_color.color, self.exposure_buffer, *self.eye_adaptation, adaptation);
-  } else {
-    const auto fixed = GPU::HistogramLuminance{.exposure = self.post_process.exposure};
-    exposure = filled_buffer(module, gir::BufferUsage::Uniform, fixed, "fixed exposure");
   }
 
   // what follows is about the finished picture

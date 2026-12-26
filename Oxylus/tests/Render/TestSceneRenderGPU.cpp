@@ -3765,4 +3765,279 @@ TEST_F(SceneTerrainGPU, EveryViewAndEffectTakesTerrain) {
     }
   }
 }
+
+// a floor under the camera in front of a glowing wall, red below and blue above
+class SceneReflectionsGPU : public SceneLightingGPU {
+protected:
+  // where the floor mirrors the lower and the upper half of the wall
+  constexpr static auto RED_ROW = 43_u32;
+  constexpr static auto BLUE_ROW = 56_u32;
+
+  void SetUp() override {
+    SceneLightingGPU::SetUp();
+    if (IsSkipped() || HasFatalFailure()) {
+      return;
+    }
+
+    scene->renderer_cvar.cvar_sssr_enable.set(1);
+  }
+
+  static auto polished(f32 roughness) -> Material {
+    return {.albedo_color = {1.0f, 1.0f, 1.0f, 1.0f}, .roughness_factor = roughness, .metallic_factor = 1.0f};
+  }
+
+  auto add_floor(const Material& surface) -> flecs::entity {
+    auto floor = add_square("floor", {0.0f, -1.0f, 0.0f}, 20.0f, surface);
+    floor.set<TransformComponent>({
+      .position = {0.0f, -1.0f, 0.0f},
+      .rotation = glm::angleAxis(glm::radians(-90.0f), glm::vec3(1.0f, 0.0f, 0.0f)),
+    });
+
+    return floor;
+  }
+
+  auto add_wall() -> std::array<flecs::entity, 2> {
+    return {
+      add_square("red", {0.0f, -9.0f, -6.0f}, 10.0f, glowing({1.0f, 0.0f, 0.0f}, 1.0f)),
+      add_square("blue", {0.0f, 11.0f, -6.0f}, 10.0f, glowing({0.0f, 0.0f, 1.0f}, 1.0f)),
+    };
+  }
+
+  auto draw_frames(i32 count) -> Frame {
+    for (auto i = 1; i < count; i++) {
+      submit_frame(App::get_timestep(), false);
+    }
+
+    return draw_frame();
+  }
+};
+
+TEST_F(SceneReflectionsGPU, AMirrorShowsWhatIsOnScreen) {
+  add_sky({}, {});
+  auto [red, blue] = add_wall();
+  add_floor(polished(0.0f));
+
+  auto& cvar = scene->renderer_cvar;
+  const auto is_red = [](Pixel pixel) -> bool {
+    return pixel[0] > 235 && pixel[1] < 5 && pixel[2] < 60;
+  };
+  const auto is_blue = [](Pixel pixel) -> bool {
+    return pixel[0] < 20 && pixel[1] < 5 && pixel[2] > 245;
+  };
+  // the first frame has no others to go on from, and the ones after it have to agree
+  for (auto i = 0; i < 3; i++) {
+    SCOPED_TRACE(i);
+    const auto frame = draw_frame();
+    EXPECT_TRUE(is_red(frame.at(32, RED_ROW)));
+    EXPECT_TRUE(is_blue(frame.at(32, BLUE_ROW)));
+    // the wall itself is what it was
+    EXPECT_TRUE(is_near(frame.at(32, 32), RED));
+  }
+
+  // what is gone is gone from the mirror too
+  blue.destruct();
+  draw_frame();
+  auto frame = draw_frame();
+  EXPECT_TRUE(is_red(frame.at(32, RED_ROW)));
+  EXPECT_LT(frame.at(32, BLUE_ROW)[2], 60);
+
+  // the sky is black, and nothing else is left without rays
+  cvar.cvar_sssr_enable.set(0);
+  frame = draw_frame();
+  EXPECT_TRUE(is_near(frame.at(32, RED_ROW), BLACK));
+  EXPECT_TRUE(is_near(frame.at(32, BLUE_ROW), BLACK));
+  cvar.cvar_sssr_enable.set(1);
+  EXPECT_TRUE(is_red(draw_frame().at(32, RED_ROW)));
+}
+
+// so turning rays on only changes what they hit
+TEST_F(SceneReflectionsGPU, WithoutAHitSurfacesMirrorTheSky) {
+  auto& cvar = scene->renderer_cvar;
+  auto sky = add_sky({0.1f, 0.2f, 0.3f}, {0.2f, 0.4f, 0.6f});
+  for (const auto has_atmosphere : {false, true}) {
+    SCOPED_TRACE(has_atmosphere);
+    if (has_atmosphere) {
+      sky.destruct();
+      add_sun({0.0f, 1.0f, 1.0f}, 2.0f);
+      scene->create_entity("atmosphere").set<AtmosphereComponent>({});
+    }
+    // a smooth surface shows the sky itself, which the cubemap that stands in for it otherwise only has blurred
+    for (const auto roughness : {0.0f, 0.3f, 0.9f}) {
+      SCOPED_TRACE(roughness);
+      if (has_atmosphere && roughness < 0.5f) {
+        continue;
+      }
+
+      auto floor = add_floor(polished(roughness));
+      cvar.cvar_sssr_enable.set(0);
+      const auto plain = draw_frames(40);
+      cvar.cvar_sssr_enable.set(1);
+      const auto traced = draw_frames(3);
+      EXPECT_GT(plain.at(32, 50)[2], 20);
+      for (const auto y : {40_u32, 50_u32, 60_u32}) {
+        EXPECT_TRUE(is_near(traced.at(32, y), plain.at(32, y), 6));
+      }
+      floor.destruct();
+    }
+  }
+}
+
+TEST_F(SceneReflectionsGPU, GlossyReflectionsSettle) {
+  constexpr auto FIRST_ROW = 42_u32;
+  constexpr auto LAST_ROW = 60_u32;
+
+  auto& cvar = scene->renderer_cvar;
+  add_sky({}, {});
+  add_wall();
+  add_floor(polished(0.3f));
+  cvar.cvar_debug_view.set(std::to_underlying(GPU::DebugView::SSSRSampleCount));
+  EXPECT_LT(draw_frame().at(32, 50)[0], 60);
+  EXPECT_GT(draw_frames(40).at(32, 50)[0], 250);
+
+  cvar.cvar_debug_view.set(std::to_underlying(GPU::DebugView::None));
+  const auto frame = draw_frame();
+  const auto next = draw_frame();
+  auto deviation = 0.0f;
+  auto change = 0.0f;
+  for (auto y = FIRST_ROW; y < LAST_ROW; y++) {
+    // everything in a row mirrors the same, away from the border where hits fade out
+    auto sum = 0.0f;
+    auto square = 0.0f;
+    for (auto x = 12_u32; x < 52; x++) {
+      const auto value = to_linear(frame.at(x, y)[0]);
+      sum += value / 40.0f;
+      square += value * value / 40.0f;
+      change += std::abs(value - to_linear(next.at(x, y)[0])) / 40.0f;
+    }
+    deviation += std::sqrt(std::max(square - sum * sum, 0.0f));
+  }
+  EXPECT_LT(deviation / (LAST_ROW - FIRST_ROW), 0.02f);
+  EXPECT_LT(change / (LAST_ROW - FIRST_ROW), 0.01f);
+
+  // still the same colors in the same places, only blurred
+  EXPECT_GT(frame.at(32, RED_ROW)[0], 200);
+  EXPECT_GT(frame.at(32, BLUE_ROW)[2], 220);
+  EXPECT_LT(frame.at(32, BLUE_ROW)[0], 60);
+}
+
+TEST_F(SceneReflectionsGPU, OnlySmoothSurfacesGetRays) {
+  scene->renderer_cvar.cvar_debug_view.set(std::to_underlying(GPU::DebugView::SSSRConfidence));
+  add_sky({}, {});
+  add_wall();
+  auto floor = add_floor(polished(0.0f));
+  auto frame = draw_frame();
+  EXPECT_GT(frame.at(32, RED_ROW)[0], 250);
+  // the wall is as rough as it gets
+  EXPECT_TRUE(is_near(frame.at(32, 20), BLACK));
+
+  // an alpha of 0.25, right above what still gets one
+  floor.destruct();
+  add_floor(polished(0.5f));
+  EXPECT_TRUE(is_near(draw_frame().at(32, RED_ROW), BLACK));
+}
+
+TEST_F(SceneReflectionsGPU, MirrorsKeepUpWithTheCamera) {
+  scene->renderer_cvar.cvar_debug_view.set(std::to_underlying(GPU::DebugView::None));
+  add_sky({}, {});
+  add_square("left", {-10.0f, 0.0f, -6.0f}, 10.0f, glowing({1.0f, 0.0f, 0.0f}, 1.0f));
+  add_square("right", {10.0f, 0.0f, -6.0f}, 10.0f, glowing({0.0f, 0.0f, 1.0f}, 1.0f));
+  add_floor(polished(0.0f));
+
+  // the edge in the mirror is right below the real one
+  const auto edge_of = [](const Frame& frame, u32 y) -> i32 {
+    auto x = 0_u32;
+    while (x < SIZE && frame.at(x, y)[0] > frame.at(x, y)[2]) {
+      x++;
+    }
+
+    return static_cast<i32>(x);
+  };
+  for (auto step = 0; step < 24; step++) {
+    SCOPED_TRACE(step);
+    camera.set<TransformComponent>({.position = {-1.2f + 0.1f * static_cast<f32>(step), 0.0f, 0.0f}});
+    const auto frame = draw_frame();
+    EXPECT_NEAR(edge_of(frame, 45), edge_of(frame, 30), 1);
+    EXPECT_NEAR(edge_of(frame, 58), edge_of(frame, 30), 1);
+  }
+}
+
+TEST_F(SceneReflectionsGPU, GlassMirrorsWhatIsOnScreen) {
+  constexpr auto GRAZING_ROW = 41_u32;
+
+  auto& cvar = scene->renderer_cvar;
+  add_sky({}, {});
+  add_wall();
+  add_floor(clear_glass({1.0f, 1.0f, 1.0f}));
+  // rough and black below, so all of it is on the glass
+  auto ground = add_square("ground", {}, 20.0f, {0.0f, 0.0f, 0.0f});
+  ground.set<TransformComponent>({
+    .position = {0.0f, -1.01f, 0.0f},
+    .rotation = glm::angleAxis(glm::radians(-90.0f), glm::vec3(1.0f, 0.0f, 0.0f)),
+  });
+
+  const auto traced = draw_frames(2).at(32, GRAZING_ROW);
+  cvar.cvar_sssr_enable.set(0);
+  const auto plain = draw_frame().at(32, GRAZING_ROW);
+  EXPECT_GT(traced[0], plain[0] + 40);
+  EXPECT_LT(traced[1], 10);
+}
+
+TEST_F(SceneReflectionsGPU, MirrorsWorkAtAnySize) {
+  auto& cvar = scene->renderer_cvar;
+  add_sky({}, {});
+  add_square("wall", {0.0f, 0.0f, -6.0f}, 30.0f, glowing({1.0f, 0.0f, 0.0f}, 1.0f));
+  add_floor(polished(0.2f));
+  camera.set<TransformComponent>({.rotation = facing({0.0f, -0.4f, -1.0f})});
+  for (const auto size : ODD_SIZES) {
+    SCOPED_TRACE(fmt::format("{}x{}", size.x, size.y));
+    const auto pixel = draw_middle(size);
+    // a single pixel can't tell a hit from the surface its ray starts at
+    EXPECT_TRUE(std::min(size.x, size.y) < 16 || pixel[0] > 150);
+    EXPECT_LT(pixel[1], 5);
+  }
+
+  // smaller than the target, and with a camera that moves a little every frame
+  camera.set<TransformComponent>({});
+  cvar.cvar_upscaler_backend.set(1);
+  for (const auto quality : {0, 1, 4}) {
+    SCOPED_TRACE(quality);
+    cvar.cvar_upscaler_quality.set(quality);
+    EXPECT_GT(draw_frames(8).at(32, BLUE_ROW)[0], 200);
+  }
+}
+
+TEST_F(SceneReflectionsGPU, ReflectionsWorkWithEverythingElse) {
+  auto& cvar = scene->renderer_cvar;
+  // no pixel is checked here, a frame that is dropped or logs an error fails on its own
+  add_sun({0.3f, 1.0f, 0.5f}, 2.0f);
+  scene->create_entity("atmosphere").set<AtmosphereComponent>({});
+  add_fog({.volumetric = true});
+  add_wall();
+  add_floor(polished(0.2f));
+  add_square("glass", {1.0f, 0.0f, -3.0f}, 0.5f, clear_glass({1.0f, 1.0f, 1.0f}));
+  add_square("pane", {-1.0f, 0.0f, -3.0f}, 0.5f, glowing({0.0f, 1.0f, 0.0f}, 0.5f));
+  camera.set<AutoExposureComponent>({});
+  draw_frames(3);
+
+  for (const auto samples : {1, 2, 4}) {
+    cvar.cvar_sssr_samples_per_quad.set(samples);
+    draw_frames(2);
+  }
+  for (auto view = 0; view < std::to_underlying(GPU::DebugView::Count); view++) {
+    cvar.cvar_debug_view.set(view);
+    draw_frame();
+  }
+  cvar.cvar_debug_view.set(std::to_underlying(GPU::DebugView::None));
+  draw_upload();
+  draw_frames(4);
+
+  // it needs the perspective, and a surface
+  camera.set<CameraComponent>({.projection = CameraComponent::Orthographic, .zoom = 5.0f});
+  draw_frames(2);
+  camera.set<CameraComponent>({.fov = 90.0f});
+  for (const auto* name : {"red", "blue", "floor", "glass", "pane"}) {
+    scene->world.lookup(name).destruct();
+  }
+  draw_frames(2);
+}
 } // namespace ox

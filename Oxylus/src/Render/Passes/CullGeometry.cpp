@@ -290,20 +290,21 @@ auto generate_hiz(gir::Module& module, RenderContext& render_context, gir::Value
   const auto groups_x = (extent.width + 63) / 64;
   const auto groups_y = (extent.height + 63) / 64;
 
-  auto pass = module
-                .begin_compute({
-                  {finished_groups, gir::Access::ComputeRW},
-                  {depth, gir::Access::ComputeSampled},
-                  {levels, gir::Access::ComputeRW},
-                })
-                .with_name("generate hiz")
-                .bind_compute_pipeline(render_context.pipeline("hiz"))
-                .specialize_constant(1, extent.width)
-                .specialize_constant(2, extent.height)
-                .bind_buffer(0, 0, finished_groups)
-                .bind_sampler(0, 1, render_context.sampler_handle(MinReductionSamplerClamped))
-                .bind_image(0, 2, depth)
-                .push_constants(PushConstants(level_count, groups_x * groups_y, glm::mat2(1.0f)));
+  auto pass = //
+    module
+      .begin_compute({
+        {finished_groups, gir::Access::ComputeRW},
+        {depth, gir::Access::ComputeSampled},
+        {levels, gir::Access::ComputeRW},
+      })
+      .with_name("generate hiz")
+      .bind_compute_pipeline(render_context.pipeline("hiz"))
+      .specialize_constant(1, extent.width)
+      .specialize_constant(2, extent.height)
+      .bind_buffer(0, 0, finished_groups)
+      .bind_sampler(0, 1, render_context.sampler_handle(MinReductionSamplerClamped))
+      .bind_image(0, 2, depth)
+      .push_constants(PushConstants(level_count, groups_x * groups_y, glm::mat2(1.0f)));
   // the last level fills in for the ones that don't exist
   for (auto level = 0_u32; level < MAX_HIZ_LEVELS; level++) {
     pass.bind_image(0, 3 + level, module.mip(levels, std::min(level, level_count - 1)));

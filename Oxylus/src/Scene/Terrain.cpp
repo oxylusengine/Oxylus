@@ -411,9 +411,11 @@ auto Terrain::bake(this Terrain& self, RenderContext& render_context) -> void {
     texture.access = rests_at;
   };
   // painting it again has to wait for every stage of a frame that reads it
-  constexpr auto HEIGHTMAP_ACCESS = gir::Access::ComputeSampled | gir::Access::VertexSampled |
-                                    gir::Access::TessellationEvaluationSampled;
-  leave_at(self.heightmap, maps.heightmap, HEIGHTMAP_ACCESS);
+  leave_at(
+    self.heightmap,
+    maps.heightmap,
+    gir::Access::ComputeSampled | gir::Access::VertexSampled | gir::Access::TessellationEvaluationSampled
+  );
   leave_at(self.ridgemap, maps.ridgemap, gir::Access::FragmentSampled);
   leave_at(self.normalmap, maps.normalmap, gir::Access::FragmentSampled);
   leave_at(self.splatmap, maps.splatmap, gir::Access::FragmentSampled);

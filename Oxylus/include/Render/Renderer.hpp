@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "Asset/Texture.hpp"
 #include "Render/Fwd.hpp"
 #include "Render/GPU/Shared.hpp"
 #include "Utils/Timestep.hpp"
@@ -27,6 +28,8 @@ public:
 
   // every material the scenes draw with, resting at `gir::Access::MemoryRead`
   gir::Buffer materials_buffer = {};
+  // `blue_noise`, resting at `gir::Access::MemoryRead`
+  Texture blue_noise_texture = {};
 
   auto sync_materials(this Renderer& self) -> void;
 

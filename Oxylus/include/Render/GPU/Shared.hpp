@@ -586,11 +586,9 @@ struct SSSRSettings {
   f32 temporal_stability = 0.7f;
   u32 frame_index = 0;
   f32 horizon_darkening = 1.0f;
-  f32x3 sky_ambient_color = {};
-  f32x3 base_ambient_color = {};
+  // what a ray finds without an atmosphere
+  f32x3 ambient_color = {};
   f32x3 sun_direction = {};
-  u32 is_eye_adapted = 0;
-  f32 fixed_exposure = 1.0f;
 };
 
 struct PostProcessSettings {

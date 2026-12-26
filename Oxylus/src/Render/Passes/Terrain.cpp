@@ -264,16 +264,18 @@ auto draw_terrain(
 ) -> void {
   ZoneScoped;
 
-  constexpr auto UNIFORM_ACCESS = gir::Access::VertexUniformRead | gir::Access::TessellationControlUniformRead |
-                                  gir::Access::TessellationEvaluationUniformRead;
   module //
     .begin_rendering(
       {{visbuffer.ids, gir::Access::ColorRW},
        {visbuffer.depth, gir::Access::DepthStencilRW},
        {visible.draw_command, gir::Access::IndirectRead},
        {visible.patches, gir::Access::VertexRead},
-       {camera_buffer, UNIFORM_ACCESS},
-       {terrain.data, UNIFORM_ACCESS},
+       {camera_buffer,
+        gir::Access::VertexUniformRead | gir::Access::TessellationControlUniformRead |
+          gir::Access::TessellationEvaluationUniformRead},
+       {terrain.data,
+        gir::Access::VertexUniformRead | gir::Access::TessellationControlUniformRead |
+          gir::Access::TessellationEvaluationUniformRead},
        {terrain.maps.heightmap, gir::Access::VertexSampled | gir::Access::TessellationEvaluationSampled}}
     )
     .with_name("visbuffer encode terrain")

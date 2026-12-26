@@ -16,6 +16,7 @@
 #include "Render/Passes/Lighting.hpp"
 #include "Render/Passes/Particles.hpp"
 #include "Render/Passes/PostProcess.hpp"
+#include "Render/Passes/Reflections.hpp"
 #include "Render/Passes/Shadows.hpp"
 #include "Render/Passes/Skinning.hpp"
 #include "Render/Passes/Sprites.hpp"
@@ -160,6 +161,10 @@ private:
   // empty while nothing is occluded
   option<GPU::VBGTAOSettings> ambient_occlusion = nullopt;
 
+  // empty while surfaces only mirror the sky
+  option<GPU::SSSRSettings> reflections = nullopt;
+  ReflectionHistory reflection_history = {};
+
   // the ones in view, a later one draws over an earlier one
   std::vector<GPU::Decal> decals = {};
   bool has_warned_decal_limit = false;
@@ -187,6 +192,8 @@ private:
   auto update_lighting(this RendererInstance& self, const RendererCVar& cvar) -> void;
   auto update_fog(this RendererInstance& self) -> void;
   auto update_ambient_occlusion(this RendererInstance& self, const RendererCVar& cvar) -> void;
+  // has to be behind `update_lighting`, whose sky is what most rays end up in
+  auto update_reflections(this RendererInstance& self, const RendererCVar& cvar) -> void;
   auto update_upscaler(this RendererInstance& self, const RendererCVar& cvar) -> void;
   auto update_post_process(this RendererInstance& self, const RendererCVar& cvar) -> void;
   auto update_lens_effects(this RendererInstance& self) -> void;

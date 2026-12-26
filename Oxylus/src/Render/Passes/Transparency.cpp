@@ -108,17 +108,17 @@ auto accumulate_blended_surfaces(
     accesses.push_back({refractor_depth, gir::Access::FragmentSampled});
   }
 
-  auto pass = module //
-                .begin_rendering(accesses)
-                .with_name("accumulate blended surfaces")
-                .bind_graphics_pipeline(
-                  render_context.pipeline(has_refractors ? "transparent_forward_split" : "transparent_forward")
-                )
-                .set_depth(BLEND_DEPTH)
-                .set_color_blend(0, ACCUMULATION_BLEND)
-                .set_color_blend(1, REVEALAGE_BLEND)
-                .set_viewport(0, gir::Rect2DSpec::framebuffer())
-                .set_scissor(0, gir::Rect2DSpec::framebuffer());
+  auto pass = //
+    module.begin_rendering(accesses)
+      .with_name("accumulate blended surfaces")
+      .bind_graphics_pipeline(
+        render_context.pipeline(has_refractors ? "transparent_forward_split" : "transparent_forward")
+      )
+      .set_depth(BLEND_DEPTH)
+      .set_color_blend(0, ACCUMULATION_BLEND)
+      .set_color_blend(1, REVEALAGE_BLEND)
+      .set_viewport(0, gir::Rect2DSpec::framebuffer())
+      .set_scissor(0, gir::Rect2DSpec::framebuffer());
   // the other pipeline has neither
   if (has_refractors) {
     pass.set_color_blend(2, ACCUMULATION_BLEND).set_color_blend(3, REVEALAGE_BLEND).bind_image(0, 20, refractor_depth);
@@ -223,6 +223,7 @@ auto draw_refractors(
   const SceneValues& scene,
   const LightingValues& lighting,
   const VisBuffer& refractors,
+  gir::ValueId reflections,
   gir::ValueId depth,
   const SceneColor& scene_color
 ) -> void {
@@ -231,14 +232,16 @@ auto draw_refractors(
   const auto transmission_source = create_transmission_source(module, render_context, scene_color.color);
 
   const auto& [flags, settings, lights, shadows, sky, froxels] = lighting;
-  // there are no traced reflections yet, and nothing else has the right format to stand in for them
-  const auto no_reflections = module.transient_image({
-    .extent = {1, 1, 1},
-    .format = gir::Format::RGBA32Uint,
-    .usage = gir::ImageUsage::Sampled | gir::ImageUsage::TransferDst,
-    .name = "no reflections",
-  });
-  module.clear(no_reflections, gir::ClearValue::color_u32({0, 0, 0, 0}));
+  if (reflections == gir::ValueId::Invalid) {
+    // nothing else has the right format to stand in for them
+    reflections = module.transient_image({
+      .extent = {1, 1, 1},
+      .format = gir::Format::RGBA16Uint,
+      .usage = gir::ImageUsage::Sampled | gir::ImageUsage::TransferDst,
+      .name = "no reflections",
+    });
+    module.clear(reflections, gir::ClearValue::color_u32({0, 0, 0, 0}));
+  }
 
   module //
     .begin_rendering(
@@ -249,7 +252,7 @@ auto draw_refractors(
        {refractors.depth, gir::Access::FragmentSampled},
        {refractors.meshlet_instances, gir::Access::FragmentRead},
        {transmission_source, gir::Access::FragmentSampled},
-       {no_reflections, gir::Access::FragmentSampled},
+       {reflections, gir::Access::FragmentSampled},
        {scene.camera, gir::Access::FragmentUniformRead},
        {scene.meshes, gir::Access::FragmentRead},
        {scene.skinned_vertices, gir::Access::FragmentRead},
@@ -292,7 +295,7 @@ auto draw_refractors(
     .bind_image(0, 18, refractors.ids)
     .bind_image(0, 20, refractors.depth)
     .bind_image(0, 21, transmission_source)
-    .bind_image(0, 22, no_reflections)
+    .bind_image(0, 22, reflections)
     .bind_image(0, 23, depth)
     .bind_image(0, 24, froxels)
     .specialize_constant(0, std::to_underlying(flags))

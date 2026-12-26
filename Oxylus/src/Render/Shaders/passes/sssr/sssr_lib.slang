@@ -136,6 +136,13 @@ public func sssr_sample_ggx_vndf_hemisphere(f32x3 Ve, f32 alpha, f32 U1, f32 U2)
     return sssr_sample_ggx_vndf_ellipsoid(Ve, alpha, alpha, U1, U2);
 }
 
+// noise has to look different every frame to average out. These steps stay spread over the whole unit square however many
+// of them there are, http://extremelearning.com.au/unreasonable-effectiveness-of-quasirandom-sequences/
+public func sssr_animate_noise(f32x2 noise, u32 frame_index) -> f32x2 {
+    static const f32x2 STEP = f32x2(0.7548776662, 0.5698402910);
+    return frac(noise + f32(frame_index & 0xFF) * STEP);
+}
+
 public func sssr_sample_reflection_vector(f32x3 view_direction, f32x3 normal, f32 alpha, f32x2 u) -> f32x3 {
     f32x3 U;
     let N = normal;
@@ -383,8 +390,7 @@ public func sssr_dnsr_samples_for_roughness(f32 r) -> f32 {
 }
 
 // the radiance the denoiser sees is radiance * exposure, its constants are tuned for display range values
-public func sssr_current_exposure(in SSSRSettings settings, f32 buffered_exposure) -> f32 {
-    let exposure = settings.is_eye_adapted != 0 ? buffered_exposure : settings.fixed_exposure;
+public func sssr_current_exposure(f32 exposure) -> f32 {
     return (isfinite(exposure) && exposure > 0.0) ? exposure : 1.0;
 }
 

@@ -173,7 +173,7 @@ func cs_main(u32x3 group_id : SV_GroupID, uniform SSSRSettings settings) -> void
     }
 
     if (is_in_bounds) {
-        let exposure = sssr_current_exposure(settings, exposure_buffer.exposure);
+        let exposure = sssr_current_exposure(exposure_buffer.exposure);
         intersection_radiance_image[texel] = f32x4(exposure * intersection_output.xyz, intersection_output.w);
         confidence_image[texel] = 0.0;
         roughness_image[texel] = is_reflective_surface ? perceptual_roughness : 1.0;

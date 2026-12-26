@@ -15,7 +15,7 @@ import refractor;
 [[vk::binding(17, 0)]] StructuredBuffer<TransformWorld> transforms;
 [[vk::binding(18, 0)]] Texture2D<u32> refractor_visbuffer;
 [[vk::binding(21, 0)]] Texture2D<f32x4> transmission_source;
-[[vk::binding(22, 0)]] Texture2D<u32x4> refractor_reflection;
+[[vk::image_format("rgba16ui")]] [[vk::binding(22, 0)]] Texture2D<u32x4> refractor_reflection;
 
 [[vk::push_constant]] ForwardPush push;
 

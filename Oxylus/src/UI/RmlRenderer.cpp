@@ -418,12 +418,13 @@ auto RmlRenderer::draw_plan(this RmlRenderer& self, gir::Module& module, gir::Va
           accesses.push_back({saved[static_cast<usize>(slot)], gir::Access::FragmentSampled});
         }
 
-        auto rendering = module.begin_rendering(accesses)
-                           .with_name("rmlui")
-                           .bind_graphics_pipeline(context.pipeline("rmlui"))
-                           .set_color_blend(0, gir::BlendPreset::PremultipliedAlphaBlend)
-                           .set_viewport(0, gir::Rect2DSpec::framebuffer())
-                           .set_scissor(0, gir::Rect2DSpec::framebuffer());
+        auto rendering = //
+          module.begin_rendering(accesses)
+            .with_name("rmlui")
+            .bind_graphics_pipeline(context.pipeline("rmlui"))
+            .set_color_blend(0, gir::BlendPreset::PremultipliedAlphaBlend)
+            .set_viewport(0, gir::Rect2DSpec::framebuffer())
+            .set_scissor(0, gir::Rect2DSpec::framebuffer());
         if (pass.stencil != 0) {
           rendering.set_stencil(stencil_test_state(pass.stencil));
         }
@@ -620,18 +621,19 @@ auto RmlRenderer::draw_plan(this RmlRenderer& self, gir::Module& module, gir::Va
           accesses.push_back({stencil, gir::Access::DepthStencilRead});
         }
 
-        auto rendering = module.begin_rendering(accesses)
-                           .with_name("rmlui composite layers")
-                           .bind_graphics_pipeline(context.pipeline("rmlui_passthrough"))
-                           .set_color_blend(
-                             0,
-                             pass.blend_mode == Rml::BlendMode::Replace ? gir::BlendPreset::Off
-                                                                        : gir::BlendPreset::PremultipliedAlphaBlend
-                           )
-                           .set_viewport(0, gir::Rect2DSpec::framebuffer())
-                           .set_scissor(0, scissor)
-                           .bind_image(0, 0, current)
-                           .bind_sampler(0, 1, linear_sampler);
+        auto rendering = //
+          module.begin_rendering(accesses)
+            .with_name("rmlui composite layers")
+            .bind_graphics_pipeline(context.pipeline("rmlui_passthrough"))
+            .set_color_blend(
+              0,
+              pass.blend_mode == Rml::BlendMode::Replace ? gir::BlendPreset::Off
+                                                         : gir::BlendPreset::PremultipliedAlphaBlend
+            )
+            .set_viewport(0, gir::Rect2DSpec::framebuffer())
+            .set_scissor(0, scissor)
+            .bind_image(0, 0, current)
+            .bind_sampler(0, 1, linear_sampler);
         if (pass.stencil != 0) {
           rendering.set_stencil(stencil_test_state(pass.stencil));
         }

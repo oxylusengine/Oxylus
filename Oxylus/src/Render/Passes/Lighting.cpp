@@ -451,6 +451,9 @@ auto prepare_lighting(
   if (lighting.is_upscaled) {
     flags |= GPU::SceneFlags::HasTemporalUpscaler;
   }
+  if (lighting.has_reflections) {
+    flags |= GPU::SceneFlags::HasSSSR;
+  }
 
   const auto sun = sun_of(lighting);
   const auto sky = lighting.atmosphere
@@ -536,37 +539,36 @@ auto draw_lighting(
     .name = "lit color",
   });
 
-  auto pass = module
-                .begin_rendering(
-                  {{color, gir::Access::ColorWrite},
-                   {depth, gir::Access::FragmentSampled},
-                   {gbuffer.albedo, gir::Access::FragmentSampled},
-                   {gbuffer.normal, gir::Access::FragmentSampled},
-                   {gbuffer.emissive, gir::Access::FragmentSampled},
-                   {gbuffer.metallic_roughness, gir::Access::FragmentSampled},
-                   {ambient_occlusion, gir::Access::FragmentSampled},
-                   {contact_visibility, gir::Access::FragmentSampled},
-                   {camera_buffer, gir::Access::FragmentUniformRead},
-                   {settings, gir::Access::FragmentRead},
-                   {lights.lights, gir::Access::FragmentRead},
-                   {lights.grid, gir::Access::FragmentRead},
-                   {shadows.sun_pages, gir::Access::FragmentSampled},
-                   {shadows.pointspot_pages, gir::Access::FragmentSampled},
-                   {shadows.physical_pages, gir::Access::FragmentSampled},
-                   {shadows.clipmaps, gir::Access::FragmentRead},
-                   {shadows.pointspot_views, gir::Access::FragmentRead},
-                   {sky.environment, gir::Access::FragmentRead},
-                   {sky.transmittance, gir::Access::FragmentSampled},
-                   {sky.aerial_perspective, gir::Access::FragmentSampled},
-                   {sky.cubemap, gir::Access::FragmentSampled},
-                   {sky.view, gir::Access::FragmentSampled}}
-                )
-                .with_name("lighting")
-                .bind_graphics_pipeline(
-                  render_context.pipeline(lighting.atmosphere ? "pbr_apply" : "pbr_apply_no_atmos")
-                )
-                .set_viewport(0, gir::Rect2DSpec::framebuffer())
-                .set_scissor(0, gir::Rect2DSpec::framebuffer());
+  auto pass = //
+    module
+      .begin_rendering(
+        {{color, gir::Access::ColorWrite},
+         {depth, gir::Access::FragmentSampled},
+         {gbuffer.albedo, gir::Access::FragmentSampled},
+         {gbuffer.normal, gir::Access::FragmentSampled},
+         {gbuffer.emissive, gir::Access::FragmentSampled},
+         {gbuffer.metallic_roughness, gir::Access::FragmentSampled},
+         {ambient_occlusion, gir::Access::FragmentSampled},
+         {contact_visibility, gir::Access::FragmentSampled},
+         {camera_buffer, gir::Access::FragmentUniformRead},
+         {settings, gir::Access::FragmentRead},
+         {lights.lights, gir::Access::FragmentRead},
+         {lights.grid, gir::Access::FragmentRead},
+         {shadows.sun_pages, gir::Access::FragmentSampled},
+         {shadows.pointspot_pages, gir::Access::FragmentSampled},
+         {shadows.physical_pages, gir::Access::FragmentSampled},
+         {shadows.clipmaps, gir::Access::FragmentRead},
+         {shadows.pointspot_views, gir::Access::FragmentRead},
+         {sky.environment, gir::Access::FragmentRead},
+         {sky.transmittance, gir::Access::FragmentSampled},
+         {sky.aerial_perspective, gir::Access::FragmentSampled},
+         {sky.cubemap, gir::Access::FragmentSampled},
+         {sky.view, gir::Access::FragmentSampled}}
+      )
+      .with_name("lighting")
+      .bind_graphics_pipeline(render_context.pipeline(lighting.atmosphere ? "pbr_apply" : "pbr_apply_no_atmos"))
+      .set_viewport(0, gir::Rect2DSpec::framebuffer())
+      .set_scissor(0, gir::Rect2DSpec::framebuffer());
   // the other pipeline has no bindings for these
   if (lighting.atmosphere) {
     pass.bind_sampler(0, 0, render_context.sampler_handle(LinearSamplerClamped))

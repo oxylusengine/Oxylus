@@ -165,7 +165,6 @@ auto ShadowMaps::create(this ShadowMaps& self) -> bool {
   self.destroy();
 
   constexpr auto USAGE = gir::ImageUsage::Sampled | gir::ImageUsage::Storage;
-  constexpr auto RESTS_AT = gir::Access::ComputeSampled | gir::Access::FragmentSampled;
   self.sun_pages = Texture::create({
     .format = gir::Format::R32Uint,
     .extent = {SUN_TABLE_SIZE, SUN_TABLE_SIZE, 1},
@@ -204,9 +203,18 @@ auto ShadowMaps::create(this ShadowMaps& self) -> bool {
   }
 
   self.page_owners = *owners;
-  self.sun_pages.clear(gir::ClearValue::color_u32({0, 0, 0, 0}), RESTS_AT);
-  self.pointspot_pages.clear(gir::ClearValue::color_u32({0, 0, 0, 0}), RESTS_AT);
-  self.physical_pages.clear(gir::ClearValue::color(1.0f, 1.0f, 1.0f, 1.0f), RESTS_AT);
+  self.sun_pages.clear(
+    gir::ClearValue::color_u32({0, 0, 0, 0}),
+    gir::Access::ComputeSampled | gir::Access::FragmentSampled
+  );
+  self.pointspot_pages.clear(
+    gir::ClearValue::color_u32({0, 0, 0, 0}),
+    gir::Access::ComputeSampled | gir::Access::FragmentSampled
+  );
+  self.physical_pages.clear(
+    gir::ClearValue::color(1.0f, 1.0f, 1.0f, 1.0f),
+    gir::Access::ComputeSampled | gir::Access::FragmentSampled
+  );
 
   return true;
 }

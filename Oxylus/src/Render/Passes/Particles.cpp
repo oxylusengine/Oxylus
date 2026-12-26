@@ -388,24 +388,24 @@ static auto draw_meshes(
     accesses.push_back({index_buffer, gir::Access::IndexRead | gir::Access::VertexRead});
   }
 
-  auto pass = module //
-                .begin_rendering(accesses)
-                .with_name("particle meshes")
-                .bind_graphics_pipeline(render_context.pipeline("particle_mesh"))
-                .set_depth(PARTICLE_DEPTH)
-                .set_rasterization({.cull_mode = gir::CullMode::Back})
-                .set_color_blend(0, gir::BlendPreset::PremultipliedAlphaBlend)
-                .set_color_blend(1, REACTIVE_BLEND)
-                .set_viewport(0, gir::Rect2DSpec::framebuffer())
-                .set_scissor(0, gir::Rect2DSpec::framebuffer())
-                .bind_buffer(0, 0, values.order)
-                .bind_buffer(0, 1, values.particles)
-                .bind_buffer(0, 2, values.emitters)
-                .bind_buffer(0, 3, camera_buffer)
-                .bind_image(0, 5, froxels)
-                .bind_sampler(0, 6, render_context.sampler_handle(LinearSamplerClamped))
-                .push_constant_address(0, materials)
-                .push_constant_address(8, meshes_buffer);
+  auto pass = //
+    module.begin_rendering(accesses)
+      .with_name("particle meshes")
+      .bind_graphics_pipeline(render_context.pipeline("particle_mesh"))
+      .set_depth(PARTICLE_DEPTH)
+      .set_rasterization({.cull_mode = gir::CullMode::Back})
+      .set_color_blend(0, gir::BlendPreset::PremultipliedAlphaBlend)
+      .set_color_blend(1, REACTIVE_BLEND)
+      .set_viewport(0, gir::Rect2DSpec::framebuffer())
+      .set_scissor(0, gir::Rect2DSpec::framebuffer())
+      .bind_buffer(0, 0, values.order)
+      .bind_buffer(0, 1, values.particles)
+      .bind_buffer(0, 2, values.emitters)
+      .bind_buffer(0, 3, camera_buffer)
+      .bind_image(0, 5, froxels)
+      .bind_sampler(0, 6, render_context.sampler_handle(LinearSamplerClamped))
+      .push_constant_address(0, materials)
+      .push_constant_address(8, meshes_buffer);
   for (auto i = 0_u32; i < meshes.size(); i++) {
     pass //
       .push_constants_at(16, PushConstants(i, meshes[i].emitter_index))

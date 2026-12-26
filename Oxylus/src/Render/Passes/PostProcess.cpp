@@ -46,24 +46,25 @@ auto adapt_exposure(
       .dispatch_invocations_per_pixel(color)
       .end_compute();
 
-  const auto [bins, exposure] = module
-                                  .begin_compute({
-                                    {histogram, gir::Access::ComputeRead},
-                                    {last_exposure, gir::Access::ComputeRW},
-                                  })
-                                  .with_name("adapt exposure")
-                                  .bind_compute_pipeline(render_context.pipeline("histogram_average"))
-                                  .bind_buffer(0, 0, histogram)
-                                  .bind_buffer(0, 1, last_exposure)
-                                  .push_constants(PushConstants(
-                                    static_cast<f32>(extent.width * extent.height),
-                                    settings.min_exposure,
-                                    settings.max_exposure - settings.min_exposure,
-                                    adaptation,
-                                    settings.ev100_bias
-                                  ))
-                                  .dispatch(1)
-                                  .end_compute();
+  const auto [bins, exposure] = //
+    module
+      .begin_compute({
+        {histogram, gir::Access::ComputeRead},
+        {last_exposure, gir::Access::ComputeRW},
+      })
+      .with_name("adapt exposure")
+      .bind_compute_pipeline(render_context.pipeline("histogram_average"))
+      .bind_buffer(0, 0, histogram)
+      .bind_buffer(0, 1, last_exposure)
+      .push_constants(PushConstants(
+        static_cast<f32>(extent.width * extent.height),
+        settings.min_exposure,
+        settings.max_exposure - settings.min_exposure,
+        adaptation,
+        settings.ev100_bias
+      ))
+      .dispatch(1)
+      .end_compute();
 
   return exposure;
 }

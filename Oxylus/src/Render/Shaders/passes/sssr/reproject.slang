@@ -338,7 +338,7 @@ func pick_reprojection(
 [[numthreads(8, 8, 1)]]
 func cs_main(u32x3 group_id : SV_GroupID, u32 group_index : SV_GroupIndex, uniform SSSRSettings settings) -> void {
     g_render_size = settings.render_size;
-    g_exposure = sssr_current_exposure(settings, exposure_buffer.exposure);
+    g_exposure = sssr_current_exposure(exposure_buffer.exposure);
 
     let packed_coords = tile_list[group_id.x];
     let tile_origin = i32x2(i32(packed_coords & 0xffffu), i32((packed_coords >> 16) & 0xffffu));

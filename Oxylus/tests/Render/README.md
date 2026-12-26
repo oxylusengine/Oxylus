@@ -8,14 +8,15 @@ cover what the engine builds on it.
 - `TestRenderContextGPU` creates every pipeline of the shader packs, records an engine pass over more frames than are in
   flight, and checks that queued uploads and upload modules work while a frame records.
 - `TestGameFrameGPU` runs a scene through `App::render_scene`, the frame a shipped game draws.
-- `TestSceneRenderGPU` draws small scenes and reads the pixels back: depth, culling, every debug view, that edits to
-  the scene reach the GPU, what the sun, lights, sky, atmosphere, ambient occlusion, eye adaptation, bloom, color
-  grading, lens effects and FXAA do to it, what debug shapes look like in front of and behind a mesh, how glass and
-  water tint, blur and bend what is behind them, that what blends needs no order, that both are lit like what is
-  opaque, that cached shadows look the same as freshly drawn ones, that contact shadows find what those miss, that
-  occlusion culling leaves out what is hidden without changing a pixel, what order sprites and particles are drawn in,
-  how particles are born, move, age and die, that skinned meshes and their shadows follow the pose, that a target may
-  have any size, and that the image the editor picks and outlines entities by agrees with the picture.
+- `TestSceneRenderGPU` draws small scenes and reads the pixels back: depth, culling, every debug view, that edits to the
+  scene reach the GPU, what the sun, lights, sky, atmosphere, ambient occlusion, eye adaptation, bloom, color grading,
+  lens effects and FXAA do to it, what debug shapes look like in front of and behind a mesh, how glass and water tint,
+  blur and bend what is behind them, that what blends needs no order, that both are lit like what is opaque, that cached
+  shadows look the same as freshly drawn ones, that contact shadows find what those miss, that occlusion culling leaves
+  out what is hidden without changing a pixel, what order sprites and particles are drawn in, how particles are born,
+  move, age and die, that skinned meshes and their shadows follow the pose, that mirrors, glossy surfaces and glass show
+  what is on screen and the sky where that ends, that a target may have any size, and that the image the editor picks
+  and outlines entities by agrees with the picture.
 - `TestHiZGPU` checks every level of the depth hierarchy that culls against the CPU, at sizes that aren't powers of two,
   tiny or much wider than high.
 - `TestRmlRenderGPU` (`tests/UI`) and `TestModelLoadGPU` (`tests/Asset`) read back what the UI draws and what the model

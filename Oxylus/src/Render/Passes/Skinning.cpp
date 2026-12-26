@@ -14,9 +14,6 @@ namespace ox {
 constexpr static auto RANGE_ALIGNMENT = 256_u64;
 // the least any device allows
 constexpr static auto MAX_GROUPS_X = 65535_u32;
-// everything the last frame may have used it for
-constexpr static auto VERTICES_ACCESS = gir::Access::ComputeWrite | gir::Access::ComputeRead | gir::Access::VertexRead |
-                                        gir::Access::FragmentRead;
 
 auto Skinning::normals_offset(this const Skinning& self) -> u64 {
   return ox::align_up(self.vertex_count * sizeof(glm::u16vec4), RANGE_ALIGNMENT);
@@ -61,7 +58,11 @@ auto skin_vertices(
 ) -> gir::ValueId {
   ZoneScoped;
 
-  const auto vertices = module.import_buffer(skinning.vertices, VERTICES_ACCESS);
+  // everything the last frame may have used it for
+  const auto vertices = module.import_buffer(
+    skinning.vertices,
+    gir::Access::ComputeWrite | gir::Access::ComputeRead | gir::Access::VertexRead | gir::Access::FragmentRead
+  );
   if (skinning.jobs.empty()) {
     return vertices;
   }
