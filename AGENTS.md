@@ -96,6 +96,8 @@ shadows, glass, water, fog, sprites and particles so far, old passes are in git 
 - Passes that draw over a scene or ask what is in it take the `RenderedView` that `Scene::render` returns. The UI is a
   call of its own after them, `Scene::render_ui`.
 - A pass that traces rays declares what `TracedScene::to_accesses` returns.
+- Meshes, terrain and shadows are drawn by mesh shaders where the device has them and by vertex shaders elsewhere.
+  Change both, and run the GPU tests with `OX_MESH_SHADERS=0` too.
 - gir aligns the offset of a transient buffer, not its address. What needs an aligned address, like `ScratchBuffer`,
   takes care of it itself.
 - `record` callbacks run inside the submit, so capture values, not references that may be gone by then.

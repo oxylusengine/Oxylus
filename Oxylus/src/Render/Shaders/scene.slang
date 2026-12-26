@@ -300,15 +300,6 @@ public extension Camera {
   }
 };
 
-public extension CullCamera {
-
-    // see Camera::jitter_clip, same convention
-    public func jitter_clip(f32x4 clip_pos) -> f32x4 {
-        clip_pos.xy += (2.0 * this.jitter / this.resolution) * clip_pos.w;
-        return clip_pos;
-    }
-};
-
 public extension Atmosphere {
 
     public func get_eye_pos(f32x3 position) -> f32x3 {

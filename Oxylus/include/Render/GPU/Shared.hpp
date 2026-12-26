@@ -424,9 +424,6 @@ struct CullCamera {
   f32x2 resolution = {};
   f32 near_clip = {};
   u32 mesh_instance_count = {};
-  // only the main geometry pass sets this, culling and shadow users leave it zero
-  f32x2 jitter = {};
-  f32 texture_mip_bias = {};
   u32 meshlet_instance_capacity = {};
 };
 

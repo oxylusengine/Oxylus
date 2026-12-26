@@ -3,6 +3,7 @@
 #include <gir/types.hpp>
 #include <string_view>
 
+#include "Core/Option.hpp"
 #include "Render/Fwd.hpp"
 #include "Render/GPU/Shared.hpp"
 
@@ -45,6 +46,7 @@ struct VisibleMeshes {
   gir::ValueId meshlet_instances = gir::ValueId::Invalid;
   // a GPU::MeshletInstanceVisibility
   gir::ValueId counts = gir::ValueId::Invalid;
+  // a group for every 64 of them, of a compute shader or of a task shader
   gir::ValueId cull_meshlets_command = gir::ValueId::Invalid;
   // the ones that aren't opaque share a list, what blends fills it from the front and what refracts from the back.
   // All three are Invalid when their kind isn't kept apart
@@ -53,19 +55,34 @@ struct VisibleMeshes {
   gir::ValueId cull_refractor_meshlets_command = gir::ValueId::Invalid;
 };
 
-// the ones of those that survived on their own
+// the ones of those that survived on their own, Invalid when task shaders cull them
 struct VisibleMeshlets {
   // into `VisibleMeshes::meshlet_instances`
   gir::ValueId indices = gir::ValueId::Invalid;
   gir::ValueId cull_triangles_command = gir::ValueId::Invalid;
 };
 
+// what the task shader of a draw culls meshlets with, its mesh shader does the triangles
+struct MeshTasks {
+  // `VisibleMeshes::counts`
+  gir::ValueId counts = gir::ValueId::Invalid;
+  // a bit for every meshlet that was visible in the last frame, which the draw updates. Only there to be bound without
+  // `GPU::CullFlag::TestOcclusion`
+  gir::ValueId visibility = gir::ValueId::Invalid;
+  gir::ValueId hiz = gir::ValueId::Invalid;
+  GPU::CullCamera cull_camera = {};
+  GPU::CullFlag flags = GPU::CullFlag::None;
+};
+
 // what survived culling
 struct VisibleGeometry {
   gir::ValueId meshlet_instances = gir::ValueId::Invalid;
-  // a visbuffer texel per corner, which the vertex shader pulls the vertex from
+  // a visbuffer texel per corner, which the vertex shader pulls the vertex from. Invalid with `tasks`
   gir::ValueId indices = gir::ValueId::Invalid;
+  // draws the indices, or runs `tasks`
   gir::ValueId draw_command = gir::ValueId::Invalid;
+  // there when mesh shaders are used, then only whole meshes are culled so far
+  option<MeshTasks> tasks = nullopt;
 };
 
 // what survived for a camera, with what the draws after it need to go on from there
@@ -79,12 +96,14 @@ struct CameraGeometry {
 // is in, so it may hold anything
 struct VisibilityBits {
   gir::Buffer buffer = {};
+  // what culled last, a compute shader or a task shader
+  gir::Access access = gir::Access::ComputeRW;
   bool is_cleared = false;
 
   // makes room for `count` of them. False when out of memory, which is logged
   auto create(this VisibilityBits& self, u64 count, std::string_view name) -> bool;
   auto destroy(this VisibilityBits& self) -> void;
-  // only passes write it, so every module finds it the way culling leaves it
+  // only culling writes it, so every module finds it the way that left it. Whoever imports it has to cull with it
   auto import(this VisibilityBits& self, gir::Module& module) -> gir::ValueId;
 };
 
@@ -111,7 +130,8 @@ auto cull_triangles(
   GPU::CullFlag flags
 ) -> VisibleGeometry;
 
-// all three steps for a camera, which picks the LODs too
+// all three steps for a camera, which picks the LODs too. With mesh shaders the last two are up to the draw, here and
+// in everything below that culls
 auto cull_geometry(
   gir::Module& module, const RenderContext& render_context, const SceneValues& scene, const GPU::CullCamera& cull_camera
 ) -> CameraGeometry;
@@ -123,7 +143,7 @@ auto generate_hiz(gir::Module& module, RenderContext& render_context, gir::Value
 auto create_empty_hiz(gir::Module& module) -> gir::ValueId;
 
 // what was visible last frame. Drawing it first gives a depth that hides most of the rest. `visibility` has a bit for
-// every meshlet. The shader wants an image to test against, but doesn't at this point, so `depth` is only there to be
+// every meshlet. The shader wants an image to test against, but doesn't at this point, so `hiz` is only there to be
 // bound
 auto cull_early_geometry(
   gir::Module& module,
@@ -131,7 +151,7 @@ auto cull_early_geometry(
   const SceneValues& scene,
   const GPU::CullCamera& cull_camera,
   gir::ValueId visibility,
-  gir::ValueId depth
+  gir::ValueId hiz
 ) -> CameraGeometry;
 
 // what wasn't in `early` and isn't hidden behind it, so nothing shows up a frame late. Updates `visibility` for the

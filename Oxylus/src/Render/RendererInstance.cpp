@@ -413,15 +413,71 @@ static auto copy_mesh_instances(gir::Module& module, gir::ValueId mesh_instances
   return copy;
 }
 
-static auto draw_visbuffer(
+static auto draw_visbuffer_tasks(
   gir::Module& module,
-  const RenderContext& render_context,
+  RenderContext& render_context,
   const SceneValues& scene,
   const VisibleGeometry& visible,
   const VisBuffer& visbuffer,
   bool is_counting_overdraw
 ) -> void {
   ZoneScoped;
+
+  const auto& tasks = *visible.tasks;
+  module //
+    .begin_rendering(
+      {{visbuffer.ids, gir::Access::ColorRW},
+       {visbuffer.depth, gir::Access::DepthStencilRW},
+       {visbuffer.overdraw, gir::Access::FragmentRW},
+       {visible.draw_command, gir::Access::IndirectRead},
+       {visible.meshlet_instances, gir::Access::TaskRead | gir::Access::MeshRead},
+       {tasks.counts, gir::Access::TaskRead},
+       {tasks.visibility, gir::Access::TaskRW},
+       {tasks.hiz, gir::Access::TaskSampled},
+       {scene.camera, gir::Access::MeshUniformRead | gir::Access::FragmentUniformRead},
+       {scene.meshes, gir::Access::TaskRead | gir::Access::MeshRead},
+       {scene.skinned_vertices, gir::Access::MeshRead},
+       {scene.mesh_instances, gir::Access::TaskRead | gir::Access::MeshRead},
+       {scene.transforms, gir::Access::TaskRead | gir::Access::MeshRead},
+       {scene.materials, gir::Access::TaskRead | gir::Access::MeshRead | gir::Access::FragmentRead}}
+    )
+    .with_name("visbuffer encode")
+    .bind_graphics_pipeline(render_context.pipeline("visbuffer_encode_ms"))
+    .set_depth(gir::DepthState::testing(gir::CompareOp::GreaterOrEqual))
+    .set_viewport(0, gir::Rect2DSpec::framebuffer())
+    .set_scissor(0, gir::Rect2DSpec::framebuffer())
+    .bind_image(0, 0, tasks.hiz)
+    .bind_buffer(0, 1, scene.meshes)
+    .bind_buffer(0, 2, scene.mesh_instances)
+    .bind_buffer(0, 3, visible.meshlet_instances)
+    .bind_buffer(0, 4, scene.transforms)
+    .bind_buffer(0, 5, tasks.counts)
+    .bind_buffer(0, 6, tasks.visibility)
+    .bind_buffer(0, 7, scene.materials)
+    .bind_image(0, 8, visbuffer.overdraw)
+    .bind_sampler(0, 9, render_context.sampler_handle(MinReductionSamplerClamped))
+    .bind_buffer(0, 10, scene.camera)
+    .specialize_constant(0, std::to_underlying(tasks.flags))
+    .specialize_constant(1, is_counting_overdraw)
+    .push_constants(tasks.cull_camera)
+    .draw_mesh_tasks_indirect(visible.draw_command, 1)
+    .end_rendering();
+}
+
+static auto draw_visbuffer(
+  gir::Module& module,
+  RenderContext& render_context,
+  const SceneValues& scene,
+  const VisibleGeometry& visible,
+  const VisBuffer& visbuffer,
+  bool is_counting_overdraw
+) -> void {
+  ZoneScoped;
+
+  if (visible.tasks) {
+    draw_visbuffer_tasks(module, render_context, scene, visible, visbuffer, is_counting_overdraw);
+    return;
+  }
 
   module //
     .begin_rendering(
@@ -459,7 +515,7 @@ static auto draw_visbuffer(
 // the nearest of the surfaces that aren't opaque, where that isn't behind one that is
 static auto draw_transparent_visbuffer(
   gir::Module& module,
-  const RenderContext& render_context,
+  RenderContext& render_context,
   const SceneValues& scene,
   const VisibleGeometry& visible,
   const VisBuffer& opaque
@@ -520,13 +576,14 @@ static auto draw_opaque_geometry(
     return opaque;
   }
 
+  // there is nothing to test against yet
+  const auto no_hiz = create_empty_hiz(module);
   if (has_meshes) {
-    opaque
-      .meshes = cull_early_geometry(module, render_context, scene, cull_camera, meshlet_visibility, visbuffer.depth);
+    opaque.meshes = cull_early_geometry(module, render_context, scene, cull_camera, meshlet_visibility, no_hiz);
     draw_visbuffer(module, render_context, scene, opaque.meshes.visible, visbuffer, is_counting_overdraw);
   }
   if (terrain) {
-    const auto visible = cull_early_terrain(module, render_context, *terrain, cull_camera, visbuffer.depth);
+    const auto visible = cull_early_terrain(module, render_context, *terrain, cull_camera, no_hiz);
     draw_terrain(module, render_context, *terrain, visible, scene.camera, visbuffer);
   }
 
@@ -1785,8 +1842,6 @@ auto RendererInstance::draw_scene(
     scene = self.prepare_scene(module, camera_buffer);
     auto cull_camera = self.cull_camera;
     cull_camera.resolution = camera.resolution;
-    cull_camera.jitter = camera.temporalaa_jitter;
-    cull_camera.texture_mip_bias = camera.texture_mip_bias;
     cull_camera.mesh_instance_count = scene.mesh_instance_count;
     cull_camera.meshlet_instance_capacity = scene.max_meshlet_instance_count;
 

@@ -151,6 +151,12 @@ static auto cull_terrain(
 ) -> VisiblePatches {
   ZoneScoped;
 
+  // amd on windows drops every tessellated draw but the first in a frame that has mesh shaders too, so nothing falls
+  // back to tessellation while they are used
+  if (render_context.use_mesh_shaders()) {
+    return {.tasks = PatchTasks{.hiz = hiz, .cull_camera = cull_camera, .flags = flags}};
+  }
+
   const auto visible = VisiblePatches{
     .patches = module.transient_buffer({
       .size = static_cast<u64>(terrain.patch_count) * sizeof(u32),
@@ -254,6 +260,47 @@ auto cull_late_terrain(
   return cull_terrain(module, render_context, terrain, cull_camera, hiz, CULL_FLAGS, "cull late terrain");
 }
 
+static auto draw_terrain_tasks(
+  gir::Module& module,
+  RenderContext& render_context,
+  const TerrainValues& terrain,
+  const PatchTasks& tasks,
+  gir::ValueId camera_buffer,
+  const VisBuffer& visbuffer
+) -> void {
+  ZoneScoped;
+
+  module //
+    .begin_rendering(
+      {{visbuffer.ids, gir::Access::ColorRW},
+       {visbuffer.depth, gir::Access::DepthStencilRW},
+       {camera_buffer, gir::Access::TaskUniformRead | gir::Access::MeshUniformRead},
+       {terrain.data, gir::Access::TaskUniformRead | gir::Access::MeshUniformRead},
+       {terrain.maps.patch_minmax, gir::Access::TaskSampled},
+       {tasks.hiz, gir::Access::TaskSampled},
+       {terrain.patch_visibility, gir::Access::TaskRW},
+       {terrain.maps.heightmap, gir::Access::TaskSampled | gir::Access::MeshSampled}}
+    )
+    .with_name("visbuffer encode terrain")
+    .bind_graphics_pipeline(render_context.pipeline("terrain_visbuffer_ms"))
+    .set_rasterization({.cull_mode = gir::CullMode::Back})
+    .set_depth(gir::DepthState::testing(gir::CompareOp::GreaterOrEqual))
+    .set_viewport(0, gir::Rect2DSpec::framebuffer())
+    .set_scissor(0, gir::Rect2DSpec::framebuffer())
+    .bind_buffer(0, 0, camera_buffer)
+    .bind_buffer(0, 1, terrain.data)
+    .bind_image(0, 2, terrain.maps.patch_minmax)
+    .bind_image(0, 3, tasks.hiz)
+    .bind_buffer(0, 4, terrain.patch_visibility)
+    .bind_image(0, 5, terrain.maps.heightmap)
+    .bind_sampler(0, 6, render_context.sampler_handle(LinearSamplerClamped))
+    .bind_sampler(0, 7, render_context.sampler_handle(MinReductionSamplerClamped))
+    .specialize_constant(0, std::to_underlying(tasks.flags))
+    .push_constants(tasks.cull_camera)
+    .draw_mesh_tasks((terrain.patch_count + GPU::TERRAIN_PATCHES_PER_TASK - 1) / GPU::TERRAIN_PATCHES_PER_TASK, 1, 1)
+    .end_rendering();
+}
+
 auto draw_terrain(
   gir::Module& module,
   RenderContext& render_context,
@@ -263,6 +310,11 @@ auto draw_terrain(
   const VisBuffer& visbuffer
 ) -> void {
   ZoneScoped;
+
+  if (visible.tasks) {
+    draw_terrain_tasks(module, render_context, terrain, *visible.tasks, camera_buffer, visbuffer);
+    return;
+  }
 
   module //
     .begin_rendering(

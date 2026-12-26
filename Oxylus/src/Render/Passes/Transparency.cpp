@@ -10,6 +10,7 @@
 #include "Render/Passes/Lighting.hpp"
 #include "Render/Passes/Upscale.hpp"
 #include "Render/RenderContext.hpp"
+#include "Render/Utils/FilledBuffer.hpp"
 #include "Render/Utils/PushConstants.hpp"
 #include "Render/Utils/Samplers.hpp"
 
@@ -74,18 +75,12 @@ auto accumulate_blended_surfaces(
   auto layers = BlendedLayers{.back = create_blended_surfaces(module, extent)};
 
   const auto& [flags, settings, lights, shadows, sky, froxels] = lighting;
-  auto accesses = ankerl::svector<gir::ResourceAccess, 28>{
+  auto accesses = ankerl::svector<gir::ResourceAccess, 32>{
     {layers.back.accumulation, gir::Access::ColorRW},
     {layers.back.revealage, gir::Access::ColorRW},
     {depth, gir::Access::DepthStencilRead | gir::Access::FragmentSampled},
     {visible.draw_command, gir::Access::IndirectRead},
-    {visible.indices, gir::Access::IndexRead},
-    {visible.meshlet_instances, gir::Access::VertexRead},
-    {scene.camera, gir::Access::VertexUniformRead | gir::Access::FragmentUniformRead},
-    {scene.meshes, gir::Access::VertexRead},
-    {scene.skinned_vertices, gir::Access::VertexRead},
-    {scene.mesh_instances, gir::Access::VertexRead},
-    {scene.transforms, gir::Access::VertexRead},
+    {scene.camera, gir::Access::FragmentUniformRead},
     {scene.materials, gir::Access::FragmentRead},
     {settings, gir::Access::FragmentRead},
     {lights.lights, gir::Access::FragmentRead},
@@ -108,12 +103,42 @@ auto accumulate_blended_surfaces(
     accesses.push_back({refractor_depth, gir::Access::FragmentSampled});
   }
 
+  auto pipeline = has_refractors ? "transparent_forward_split" : "transparent_forward";
+  auto cull_camera = gir::ValueId::Invalid;
+  if (visible.tasks) {
+    pipeline = has_refractors ? "transparent_forward_split_ms" : "transparent_forward_ms";
+    // the lighting leaves no room for it in the push constants
+    cull_camera = filled_buffer(module, gir::BufferUsage::Storage, visible.tasks->cull_camera, "blend cull camera");
+    accesses.insert(
+      accesses.end(),
+      {{cull_camera, gir::Access::TaskRead},
+       {visible.tasks->counts, gir::Access::TaskRead},
+       {visible.tasks->hiz, gir::Access::TaskSampled},
+       {visible.meshlet_instances, gir::Access::TaskRead | gir::Access::MeshRead},
+       {scene.camera, gir::Access::MeshUniformRead},
+       {scene.meshes, gir::Access::TaskRead | gir::Access::MeshRead},
+       {scene.skinned_vertices, gir::Access::MeshRead},
+       {scene.mesh_instances, gir::Access::TaskRead | gir::Access::MeshRead},
+       {scene.transforms, gir::Access::TaskRead | gir::Access::MeshRead},
+       {scene.materials, gir::Access::TaskRead | gir::Access::MeshRead}}
+    );
+  } else {
+    accesses.insert(
+      accesses.end(),
+      {{visible.indices, gir::Access::IndexRead},
+       {visible.meshlet_instances, gir::Access::VertexRead},
+       {scene.camera, gir::Access::VertexUniformRead},
+       {scene.meshes, gir::Access::VertexRead},
+       {scene.skinned_vertices, gir::Access::VertexRead},
+       {scene.mesh_instances, gir::Access::VertexRead},
+       {scene.transforms, gir::Access::VertexRead}}
+    );
+  }
+
   auto pass = //
     module.begin_rendering(accesses)
       .with_name("accumulate blended surfaces")
-      .bind_graphics_pipeline(
-        render_context.pipeline(has_refractors ? "transparent_forward_split" : "transparent_forward")
-      )
+      .bind_graphics_pipeline(render_context.pipeline(pipeline))
       .set_depth(BLEND_DEPTH)
       .set_color_blend(0, ACCUMULATION_BLEND)
       .set_color_blend(1, REVEALAGE_BLEND)
@@ -124,6 +149,8 @@ auto accumulate_blended_surfaces(
     pass.set_color_blend(2, ACCUMULATION_BLEND).set_color_blend(3, REVEALAGE_BLEND).bind_image(0, 20, refractor_depth);
   }
 
+  // the address of the cull camera goes in front of the others
+  const auto addresses = visible.tasks ? 8_u32 : 0_u32;
   pass.bind_sampler(0, 0, render_context.sampler_handle(LinearSamplerClamped))
     .bind_sampler(0, 1, render_context.sampler_handle(NearestSamplerClamped))
     .bind_buffer(0, 2, scene.camera)
@@ -142,15 +169,23 @@ auto accumulate_blended_surfaces(
     .bind_image(0, 24, froxels)
     .specialize_constant(0, std::to_underlying(flags))
     .specialize_constant(1, shadows.has_sun ? 1_u32 : 0_u32)
-    .push_constant_address(0, sky.environment)
-    .push_constant_address(8, settings)
-    .push_constant_address(16, lights.lights)
-    .push_constant_address(24, lights.grid)
-    .push_constant_address(32, shadows.pointspot_views)
-    .push_constant_address(40, shadows.clipmaps)
-    .bind_index_buffer(visible.indices, gir::IndexType::U32)
-    .draw_indexed_indirect(visible.draw_command, 1)
-    .end_rendering();
+    .push_constant_address(addresses, sky.environment)
+    .push_constant_address(addresses + 8, settings)
+    .push_constant_address(addresses + 16, lights.lights)
+    .push_constant_address(addresses + 24, lights.grid)
+    .push_constant_address(addresses + 32, shadows.pointspot_views)
+    .push_constant_address(addresses + 40, shadows.clipmaps);
+  if (visible.tasks) {
+    pass.bind_image(0, 18, visible.tasks->hiz)
+      .bind_buffer(0, 19, visible.tasks->counts)
+      .bind_sampler(0, 25, render_context.sampler_handle(MinReductionSamplerClamped))
+      .specialize_constant(2, std::to_underlying(visible.tasks->flags))
+      .push_constant_address(0, cull_camera)
+      .draw_mesh_tasks_indirect(visible.draw_command, 1);
+  } else {
+    pass.bind_index_buffer(visible.indices, gir::IndexType::U32).draw_indexed_indirect(visible.draw_command, 1);
+  }
+  pass.end_rendering();
 
   return layers;
 }

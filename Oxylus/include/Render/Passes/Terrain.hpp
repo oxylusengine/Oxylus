@@ -2,6 +2,7 @@
 
 #include <gir/types.hpp>
 
+#include "Core/Option.hpp"
 #include "Render/Fwd.hpp"
 #include "Render/GPU/Shared.hpp"
 #include "Scene/Terrain.hpp"
@@ -24,9 +25,19 @@ struct TerrainValues {
   u32 patch_count = 0;
 };
 
+// what the task shader of a draw culls patches with
+struct PatchTasks {
+  gir::ValueId hiz = gir::ValueId::Invalid;
+  GPU::CullCamera cull_camera = {};
+  GPU::CullFlag flags = GPU::CullFlag::None;
+};
+
 struct VisiblePatches {
+  // both Invalid with `tasks`
   gir::ValueId patches = gir::ValueId::Invalid;
   gir::ValueId draw_command = gir::ValueId::Invalid;
+  // there when mesh shaders are used, then nothing is culled before the draw
+  option<PatchTasks> tasks = nullopt;
 };
 
 // traces the brush, paints with it for `delta_time` seconds and takes it off again. `layer_mask` is what decals see of

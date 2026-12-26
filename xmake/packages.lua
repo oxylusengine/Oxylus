@@ -23,7 +23,7 @@ package("gir")
   set_description("Graphics Intermediate Representation, a render graph recorded every frame")
 
   add_urls("https://github.com/exdal/gir.git")
-  add_versions("2026.12.23.3", "f47ec2cc97055a7c8b8541ee18d74e5b6410d327")
+  add_versions("2026.12.26", "782d22bd3583c2117f248489e19b16dd2891a591")
 
   add_deps("vulkan-headers")
   add_links("gir_vulkan", "gir")
@@ -72,7 +72,7 @@ packages = {
   },
   ["vk-bootstrap v1.4.354"] = { system = false, debug = is_mode("debug") },
   ["vulkan-headers " .. vulkan_headers_version] = { system = false },
-  ["gir 2026.12.23.3"] = { debug = is_mode("debug"), system = false },
+  ["gir 2026.12.26"] = { debug = is_mode("debug"), system = false },
   ["toml++ v3.4.0"] = {
     configs = {
       header_only = true,

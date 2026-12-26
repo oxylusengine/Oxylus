@@ -1073,6 +1073,111 @@ static auto build_sun_hpb(gir::Module& module, const RenderContext& render_conte
   return hpb;
 }
 
+// a task shader finds the clipmaps every meshlet is in, so each of them only draws what it has dirty pages for
+static auto draw_sun_page_tasks(
+  gir::Module& module,
+  RenderContext& render_context,
+  const SunValues& sun,
+  const SceneValues& scene,
+  gir::ValueId hpb,
+  gir::ValueId physical_pages
+) -> void {
+  ZoneScoped;
+
+  const auto meshlet_instances = module.transient_buffer({
+    .size = static_cast<u64>(scene.max_meshlet_instance_count) * sizeof(GPU::MeshletInstance),
+    .usage = gir::BufferUsage::Storage,
+    .location = gir::MemoryLocation::GpuOnly,
+    .name = "sun meshlet instances",
+  });
+  // a bit per clipmap an instance is in, and its LOD above those
+  const auto clipmap_masks = module.transient_buffer({
+    .size = static_cast<u64>(scene.mesh_instance_count) * sizeof(u32),
+    .usage = gir::BufferUsage::Storage,
+    .location = gir::MemoryLocation::GpuOnly,
+    .name = "sun clipmap masks",
+  });
+  const auto
+    counts = filled_buffer(module, gir::BufferUsage::Storage, GPU::MeshletInstanceVisibility{}, "sun meshlet counts");
+  const auto draw_command = filled_buffer(
+    module,
+    gir::BufferUsage::Storage | gir::BufferUsage::Indirect,
+    GPU::DispatchIndirectCommand{.x = 0, .y = 1, .z = 1},
+    "draw sun pages command"
+  );
+
+  module //
+    .begin_compute(
+      {{scene.meshes, gir::Access::ComputeRead},
+       {scene.transforms, gir::Access::ComputeRead},
+       {scene.mesh_instances, gir::Access::ComputeRead},
+       {meshlet_instances, gir::Access::ComputeWrite},
+       {counts, gir::Access::ComputeRW},
+       {draw_command, gir::Access::ComputeRW},
+       {scene.materials, gir::Access::ComputeRead},
+       {hpb, gir::Access::ComputeSampled},
+       {sun.clipmaps, gir::Access::ComputeRead},
+       {sun.dirty_clipmaps, gir::Access::ComputeRead},
+       {clipmap_masks, gir::Access::ComputeWrite}}
+    )
+    .with_name("cull sun meshes")
+    .bind_compute_pipeline(render_context.pipeline("rmvsm_cull_meshes"))
+    .bind_buffer(0, 0, scene.meshes)
+    .bind_buffer(0, 1, scene.transforms)
+    .bind_buffer(0, 2, scene.mesh_instances)
+    .bind_buffer(0, 3, meshlet_instances)
+    .bind_buffer(0, 4, counts)
+    .bind_buffer(0, 5, draw_command)
+    .bind_buffer(0, 6, scene.materials)
+    .bind_image(0, 7, hpb)
+    .bind_sampler(0, 8, render_context.sampler_handle(NearestSamplerClamped))
+    .bind_buffer(0, 9, sun.clipmaps)
+    .bind_buffer(0, 10, sun.dirty_clipmaps)
+    .bind_buffer(0, 11, clipmap_masks)
+    .push_constants(PushConstants(sun.cull_camera, CLIPMAP_COUNT))
+    .dispatch_invocations(scene.mesh_instance_count)
+    .end_compute();
+
+  module //
+    .begin_rendering_area(
+      {{draw_command, gir::Access::IndirectRead},
+       {scene.meshes, gir::Access::TaskRead | gir::Access::MeshRead},
+       {scene.skinned_vertices, gir::Access::MeshRead},
+       {scene.mesh_instances, gir::Access::TaskRead | gir::Access::MeshRead},
+       {meshlet_instances, gir::Access::TaskRead | gir::Access::MeshRead},
+       {scene.transforms, gir::Access::TaskRead | gir::Access::MeshRead},
+       {scene.materials, gir::Access::TaskRead | gir::Access::MeshRead | gir::Access::FragmentRead},
+       {sun.clipmaps, gir::Access::TaskRead | gir::Access::MeshRead | gir::Access::FragmentRead},
+       {sun.pages, gir::Access::FragmentSampled},
+       {physical_pages, gir::Access::FragmentRW},
+       {counts, gir::Access::TaskRead},
+       {hpb, gir::Access::TaskSampled},
+       {clipmap_masks, gir::Access::TaskRead | gir::Access::MeshRead},
+       {sun.dirty_tiles, gir::Access::TaskRead | gir::Access::MeshRead}},
+      {SUN_VIRTUAL_SIZE, SUN_VIRTUAL_SIZE}
+    )
+    .with_name("draw sun pages")
+    .bind_graphics_pipeline(render_context.pipeline("rmvsm_draw_physical_pages_ms"))
+    .set_viewport(0, gir::Rect2DSpec::framebuffer())
+    .set_scissor(0, gir::Rect2DSpec::framebuffer())
+    .bind_buffer(0, 0, scene.meshes)
+    .bind_buffer(0, 1, scene.mesh_instances)
+    .bind_buffer(0, 2, meshlet_instances)
+    .bind_buffer(0, 3, scene.transforms)
+    .bind_buffer(0, 4, scene.materials)
+    .bind_buffer(0, 5, sun.clipmaps)
+    .bind_image(0, 6, sun.pages)
+    .bind_image(0, 7, physical_pages, gir::Format::R32Uint)
+    .bind_buffer(0, 8, counts)
+    .bind_image(0, 9, hpb)
+    .bind_sampler(0, 10, render_context.sampler_handle(NearestSamplerClamped))
+    .bind_buffer(0, 11, clipmap_masks)
+    .bind_buffer(0, 12, sun.dirty_tiles)
+    .push_constants(sun.context)
+    .draw_mesh_tasks_indirect(draw_command, 1)
+    .end_rendering();
+}
+
 static auto draw_sun_pages(
   gir::Module& module,
   RenderContext& render_context,
@@ -1085,6 +1190,11 @@ static auto draw_sun_pages(
   constexpr auto CULL_FLAGS = GPU::CullFlag::TestFrustum | GPU::CullFlag::ShadowCastersOnly;
 
   const auto hpb = build_sun_hpb(module, render_context, sun);
+  if (render_context.use_mesh_shaders()) {
+    draw_sun_page_tasks(module, render_context, sun, scene, hpb, physical_pages);
+    return;
+  }
+
   const auto meshes = cull_meshes(module, render_context, scene, sun.cull_camera, CULL_FLAGS);
   const auto meshlets = create_visible_meshlets(module, scene);
 
@@ -1194,6 +1304,184 @@ static auto draw_sun_pages(
     .end_rendering();
 }
 
+// the meshlets of everything that casts a shadow into the dirty pages of a mip of the point and spot lights
+struct PointSpotCasters {
+  // a GPU::VSMMeshletInstance each
+  gir::ValueId meshlet_instances = gir::ValueId::Invalid;
+  gir::ValueId meshlet_count = gir::ValueId::Invalid;
+  // a group for every 64 of them, of a compute shader or of a task shader
+  gir::ValueId cull_meshlets_command = gir::ValueId::Invalid;
+  gir::ValueId hpb = gir::ValueId::Invalid;
+  // room for what is left of them after culling, Invalid with mesh shaders
+  gir::ValueId visible_meshlets = gir::ValueId::Invalid;
+  gir::ValueId indices = gir::ValueId::Invalid;
+};
+
+static auto draw_pointspot_mip(
+  gir::Module& module,
+  const RenderContext& render_context,
+  const PointSpotValues& pointspot,
+  const GPU::VSMPointSpotContext& context,
+  const SceneValues& scene,
+  const PointSpotCasters& casters,
+  gir::ValueId physical_pages
+) -> void {
+  ZoneScoped;
+
+  const auto cull_triangles_command = filled_buffer(
+    module,
+    gir::BufferUsage::Storage | gir::BufferUsage::Indirect,
+    GPU::DispatchIndirectCommand{.x = 0, .y = 1, .z = 1},
+    "cull point and spot triangles command"
+  );
+  const auto draw_command = filled_buffer(
+    module,
+    gir::BufferUsage::Storage | gir::BufferUsage::Indirect,
+    GPU::DrawIndexedIndirectCommand{.instance_count = 1},
+    "draw point and spot pages command"
+  );
+
+  module //
+    .begin_compute(
+      {{casters.cull_meshlets_command, gir::Access::IndirectRead},
+       {scene.meshes, gir::Access::ComputeRead},
+       {scene.mesh_instances, gir::Access::ComputeRead},
+       {scene.transforms, gir::Access::ComputeRead},
+       {pointspot.views, gir::Access::ComputeRead},
+       {casters.meshlet_instances, gir::Access::ComputeRead},
+       {casters.meshlet_count, gir::Access::ComputeRead},
+       {casters.hpb, gir::Access::ComputeSampled},
+       {casters.visible_meshlets, gir::Access::ComputeWrite},
+       {cull_triangles_command, gir::Access::ComputeRW},
+       {scene.materials, gir::Access::ComputeRead}}
+    )
+    .with_name("cull point and spot meshlets")
+    .bind_compute_pipeline(render_context.pipeline("rmvsm_pointspot_cull_meshlets"))
+    .bind_buffer(0, 0, scene.meshes)
+    .bind_buffer(0, 1, scene.mesh_instances)
+    .bind_buffer(0, 2, scene.transforms)
+    .bind_buffer(0, 3, pointspot.views)
+    .bind_buffer(0, 4, casters.meshlet_instances)
+    .bind_buffer(0, 5, casters.meshlet_count)
+    .bind_image(0, 6, casters.hpb)
+    .bind_buffer(0, 7, casters.visible_meshlets)
+    .bind_buffer(0, 8, cull_triangles_command)
+    .bind_buffer(0, 9, scene.materials)
+    .push_constants(context)
+    .dispatch_indirect(casters.cull_meshlets_command)
+    .end_compute();
+
+  module //
+    .begin_compute(
+      {{cull_triangles_command, gir::Access::IndirectRead},
+       {scene.meshes, gir::Access::ComputeRead},
+       {scene.skinned_vertices, gir::Access::ComputeRead},
+       {scene.mesh_instances, gir::Access::ComputeRead},
+       {scene.transforms, gir::Access::ComputeRead},
+       {pointspot.views, gir::Access::ComputeRead},
+       {casters.meshlet_instances, gir::Access::ComputeRead},
+       {casters.visible_meshlets, gir::Access::ComputeRead},
+       {casters.indices, gir::Access::ComputeWrite},
+       {draw_command, gir::Access::ComputeRW},
+       {scene.materials, gir::Access::ComputeRead}}
+    )
+    .with_name("cull point and spot triangles")
+    .bind_compute_pipeline(render_context.pipeline("rmvsm_pointspot_cull_triangles"))
+    .bind_buffer(0, 0, scene.meshes)
+    .bind_buffer(0, 1, scene.mesh_instances)
+    .bind_buffer(0, 2, scene.transforms)
+    .bind_buffer(0, 3, pointspot.views)
+    .bind_buffer(0, 4, casters.meshlet_instances)
+    .bind_buffer(0, 5, casters.visible_meshlets)
+    .bind_buffer(0, 6, casters.indices)
+    .bind_buffer(0, 7, draw_command)
+    .bind_buffer(0, 8, scene.materials)
+    .push_constants(context)
+    .dispatch_indirect(cull_triangles_command)
+    .end_compute();
+
+  const auto virtual_size = static_cast<u32>(GPU::VSM_POINT_SPOT_VIRTUAL_SIZE) >> context.curr_mip;
+  module //
+    .begin_rendering_area(
+      {{draw_command, gir::Access::IndirectRead},
+       {casters.indices, gir::Access::IndexRead},
+       {scene.meshes, gir::Access::VertexRead},
+       {scene.skinned_vertices, gir::Access::VertexRead},
+       {scene.mesh_instances, gir::Access::VertexRead},
+       {scene.transforms, gir::Access::VertexRead},
+       {scene.materials, gir::Access::FragmentRead},
+       {pointspot.views, gir::Access::VertexRead},
+       {casters.meshlet_instances, gir::Access::VertexRead},
+       {pointspot.pages, gir::Access::FragmentSampled},
+       {physical_pages, gir::Access::FragmentRW}},
+      {virtual_size, virtual_size}
+    )
+    .with_name("draw point and spot pages")
+    .bind_graphics_pipeline(render_context.pipeline("rmvsm_pointspot_draw_pages"))
+    .set_viewport(0, gir::Rect2DSpec::framebuffer())
+    .set_scissor(0, gir::Rect2DSpec::framebuffer())
+    .bind_buffer(0, 0, scene.meshes)
+    .bind_buffer(0, 1, scene.mesh_instances)
+    .bind_buffer(0, 2, scene.transforms)
+    .bind_buffer(0, 3, scene.materials)
+    .bind_buffer(0, 4, pointspot.views)
+    .bind_buffer(0, 5, casters.meshlet_instances)
+    .bind_image(0, 6, pointspot.pages)
+    .bind_image(0, 7, physical_pages, gir::Format::R32Uint)
+    .push_constants(context)
+    .bind_index_buffer(casters.indices, gir::IndexType::U32)
+    .draw_indexed_indirect(draw_command, 1)
+    .end_rendering();
+}
+
+// the same with the meshlets and triangles culled by the draw itself
+static auto draw_pointspot_mip_tasks(
+  gir::Module& module,
+  const RenderContext& render_context,
+  const PointSpotValues& pointspot,
+  const GPU::VSMPointSpotContext& context,
+  const SceneValues& scene,
+  const PointSpotCasters& casters,
+  gir::ValueId physical_pages
+) -> void {
+  ZoneScoped;
+
+  const auto virtual_size = static_cast<u32>(GPU::VSM_POINT_SPOT_VIRTUAL_SIZE) >> context.curr_mip;
+  module //
+    .begin_rendering_area(
+      {{casters.cull_meshlets_command, gir::Access::IndirectRead},
+       {casters.meshlet_count, gir::Access::TaskRead},
+       {casters.meshlet_instances, gir::Access::TaskRead | gir::Access::MeshRead},
+       {casters.hpb, gir::Access::TaskSampled},
+       {scene.meshes, gir::Access::TaskRead | gir::Access::MeshRead},
+       {scene.skinned_vertices, gir::Access::MeshRead},
+       {scene.mesh_instances, gir::Access::TaskRead | gir::Access::MeshRead},
+       {scene.transforms, gir::Access::TaskRead | gir::Access::MeshRead},
+       {scene.materials, gir::Access::TaskRead | gir::Access::MeshRead | gir::Access::FragmentRead},
+       {pointspot.views, gir::Access::TaskRead | gir::Access::MeshRead},
+       {pointspot.pages, gir::Access::FragmentSampled},
+       {physical_pages, gir::Access::FragmentRW}},
+      {virtual_size, virtual_size}
+    )
+    .with_name("draw point and spot pages")
+    .bind_graphics_pipeline(render_context.pipeline("rmvsm_pointspot_draw_pages_ms"))
+    .set_viewport(0, gir::Rect2DSpec::framebuffer())
+    .set_scissor(0, gir::Rect2DSpec::framebuffer())
+    .bind_buffer(0, 0, scene.meshes)
+    .bind_buffer(0, 1, scene.mesh_instances)
+    .bind_buffer(0, 2, scene.transforms)
+    .bind_buffer(0, 3, scene.materials)
+    .bind_buffer(0, 4, pointspot.views)
+    .bind_buffer(0, 5, casters.meshlet_instances)
+    .bind_buffer(0, 6, casters.meshlet_count)
+    .bind_image(0, 7, casters.hpb)
+    .bind_image(0, 8, pointspot.pages)
+    .bind_image(0, 9, physical_pages, gir::Format::R32Uint)
+    .push_constants(context)
+    .draw_mesh_tasks_indirect(casters.cull_meshlets_command, 1)
+    .end_rendering();
+}
+
 // draws the dirty pages of every point and spot light, one mip at a time because each has its own resolution
 static auto draw_pointspot_pages(
   gir::Module& module,
@@ -1212,18 +1500,22 @@ static auto draw_pointspot_pages(
     .location = gir::MemoryLocation::GpuOnly,
     .name = "point and spot meshlet instances",
   });
-  const auto visible_meshlets = module.transient_buffer({
-    .size = GPU::VSM_POINT_SPOT_MAX_MESHLET_INSTANCES * sizeof(u32),
-    .usage = gir::BufferUsage::Storage,
-    .location = gir::MemoryLocation::GpuOnly,
-    .name = "visible point and spot meshlets",
-  });
-  const auto indices = module.transient_buffer({
-    .size = GPU::VSM_POINT_SPOT_MAX_INDEX_COUNT * sizeof(u32),
-    .usage = gir::BufferUsage::Storage | gir::BufferUsage::Index,
-    .location = gir::MemoryLocation::GpuOnly,
-    .name = "visible point and spot indices",
-  });
+  auto visible_meshlets = gir::ValueId::Invalid;
+  auto indices = gir::ValueId::Invalid;
+  if (!render_context.use_mesh_shaders()) {
+    visible_meshlets = module.transient_buffer({
+      .size = GPU::VSM_POINT_SPOT_MAX_MESHLET_INSTANCES * sizeof(u32),
+      .usage = gir::BufferUsage::Storage,
+      .location = gir::MemoryLocation::GpuOnly,
+      .name = "visible point and spot meshlets",
+    });
+    indices = module.transient_buffer({
+      .size = GPU::VSM_POINT_SPOT_MAX_INDEX_COUNT * sizeof(u32),
+      .usage = gir::BufferUsage::Storage | gir::BufferUsage::Index,
+      .location = gir::MemoryLocation::GpuOnly,
+      .name = "visible point and spot indices",
+    });
+  }
   const auto active_layers = module.transient_buffer({
     .size = LAYER_COUNT * sizeof(u32),
     .usage = gir::BufferUsage::Storage,
@@ -1265,18 +1557,6 @@ static auto draw_pointspot_pages(
       COMMAND_USAGE,
       GPU::DispatchIndirectCommand{.x = 0, .y = 1, .z = 1},
       "cull point and spot meshlets command"
-    );
-    const auto cull_triangles_command = filled_buffer(
-      module,
-      COMMAND_USAGE,
-      GPU::DispatchIndirectCommand{.x = 0, .y = 1, .z = 1},
-      "cull point and spot triangles command"
-    );
-    const auto draw_command = filled_buffer(
-      module,
-      COMMAND_USAGE,
-      GPU::DrawIndexedIndirectCommand{.instance_count = 1},
-      "draw point and spot pages command"
     );
 
     module //
@@ -1346,97 +1626,19 @@ static auto draw_pointspot_pages(
         .end_compute();
     }
 
-    module //
-      .begin_compute(
-        {{cull_meshlets_command, gir::Access::IndirectRead},
-         {scene.meshes, gir::Access::ComputeRead},
-         {scene.mesh_instances, gir::Access::ComputeRead},
-         {scene.transforms, gir::Access::ComputeRead},
-         {pointspot.views, gir::Access::ComputeRead},
-         {meshlet_instances, gir::Access::ComputeRead},
-         {meshlet_count, gir::Access::ComputeRead},
-         {hpb, gir::Access::ComputeSampled},
-         {visible_meshlets, gir::Access::ComputeWrite},
-         {cull_triangles_command, gir::Access::ComputeRW},
-         {scene.materials, gir::Access::ComputeRead}}
-      )
-      .with_name("cull point and spot meshlets")
-      .bind_compute_pipeline(render_context.pipeline("rmvsm_pointspot_cull_meshlets"))
-      .bind_buffer(0, 0, scene.meshes)
-      .bind_buffer(0, 1, scene.mesh_instances)
-      .bind_buffer(0, 2, scene.transforms)
-      .bind_buffer(0, 3, pointspot.views)
-      .bind_buffer(0, 4, meshlet_instances)
-      .bind_buffer(0, 5, meshlet_count)
-      .bind_image(0, 6, hpb)
-      .bind_buffer(0, 7, visible_meshlets)
-      .bind_buffer(0, 8, cull_triangles_command)
-      .bind_buffer(0, 9, scene.materials)
-      .push_constants(context)
-      .dispatch_indirect(cull_meshlets_command)
-      .end_compute();
-
-    module //
-      .begin_compute(
-        {{cull_triangles_command, gir::Access::IndirectRead},
-         {scene.meshes, gir::Access::ComputeRead},
-         {scene.skinned_vertices, gir::Access::ComputeRead},
-         {scene.mesh_instances, gir::Access::ComputeRead},
-         {scene.transforms, gir::Access::ComputeRead},
-         {pointspot.views, gir::Access::ComputeRead},
-         {meshlet_instances, gir::Access::ComputeRead},
-         {visible_meshlets, gir::Access::ComputeRead},
-         {indices, gir::Access::ComputeWrite},
-         {draw_command, gir::Access::ComputeRW},
-         {scene.materials, gir::Access::ComputeRead}}
-      )
-      .with_name("cull point and spot triangles")
-      .bind_compute_pipeline(render_context.pipeline("rmvsm_pointspot_cull_triangles"))
-      .bind_buffer(0, 0, scene.meshes)
-      .bind_buffer(0, 1, scene.mesh_instances)
-      .bind_buffer(0, 2, scene.transforms)
-      .bind_buffer(0, 3, pointspot.views)
-      .bind_buffer(0, 4, meshlet_instances)
-      .bind_buffer(0, 5, visible_meshlets)
-      .bind_buffer(0, 6, indices)
-      .bind_buffer(0, 7, draw_command)
-      .bind_buffer(0, 8, scene.materials)
-      .push_constants(context)
-      .dispatch_indirect(cull_triangles_command)
-      .end_compute();
-
-    const auto virtual_size = static_cast<u32>(GPU::VSM_POINT_SPOT_VIRTUAL_SIZE) >> mip;
-    module //
-      .begin_rendering_area(
-        {{draw_command, gir::Access::IndirectRead},
-         {indices, gir::Access::IndexRead},
-         {scene.meshes, gir::Access::VertexRead},
-         {scene.skinned_vertices, gir::Access::VertexRead},
-         {scene.mesh_instances, gir::Access::VertexRead},
-         {scene.transforms, gir::Access::VertexRead},
-         {scene.materials, gir::Access::FragmentRead},
-         {pointspot.views, gir::Access::VertexRead},
-         {meshlet_instances, gir::Access::VertexRead},
-         {pointspot.pages, gir::Access::FragmentSampled},
-         {physical_pages, gir::Access::FragmentRW}},
-        {virtual_size, virtual_size}
-      )
-      .with_name("draw point and spot pages")
-      .bind_graphics_pipeline(render_context.pipeline("rmvsm_pointspot_draw_pages"))
-      .set_viewport(0, gir::Rect2DSpec::framebuffer())
-      .set_scissor(0, gir::Rect2DSpec::framebuffer())
-      .bind_buffer(0, 0, scene.meshes)
-      .bind_buffer(0, 1, scene.mesh_instances)
-      .bind_buffer(0, 2, scene.transforms)
-      .bind_buffer(0, 3, scene.materials)
-      .bind_buffer(0, 4, pointspot.views)
-      .bind_buffer(0, 5, meshlet_instances)
-      .bind_image(0, 6, pointspot.pages)
-      .bind_image(0, 7, physical_pages, gir::Format::R32Uint)
-      .push_constants(context)
-      .bind_index_buffer(indices, gir::IndexType::U32)
-      .draw_indexed_indirect(draw_command, 1)
-      .end_rendering();
+    const auto casters = PointSpotCasters{
+      .meshlet_instances = meshlet_instances,
+      .meshlet_count = meshlet_count,
+      .cull_meshlets_command = cull_meshlets_command,
+      .hpb = hpb,
+      .visible_meshlets = visible_meshlets,
+      .indices = indices,
+    };
+    if (render_context.use_mesh_shaders()) {
+      draw_pointspot_mip_tasks(module, render_context, pointspot, context, scene, casters, physical_pages);
+    } else {
+      draw_pointspot_mip(module, render_context, pointspot, context, scene, casters, physical_pages);
+    }
   }
 }
 

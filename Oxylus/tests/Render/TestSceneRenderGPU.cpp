@@ -416,7 +416,8 @@ TEST_F(SceneRenderGPU, OcclusionCullingNeverShows) {
           .position = {
             4.0f * std::sin(seed * 1.7f + time * 0.11f * static_cast<f32>(i % 3)),
             4.0f * std::cos(seed * 2.3f + time * 0.07f * static_cast<f32>(i % 4)),
-            -3.0f - static_cast<f32>(i * 37 % 100) * 0.1f,
+            // no two are equally far, mesh shaders may draw those in any order
+            -3.0f - static_cast<f32>(i * 37 % SQUARE_COUNT) * 0.066f,
           },
         });
       }
@@ -3668,7 +3669,7 @@ TEST_F(SceneTerrainGPU, ABrushShapesTheGround) {
   show(GPU::DebugView::Albedo);
   camera.set<TransformComponent>({.position = {0.0f, 2.0f, 0.0f}});
   // there is no terrain before the first frame
-  EXPECT_EQ(draw_frame().at(32, 26), BLACK);
+  EXPECT_EQ(draw_frame().at(32, 29), BLACK);
   EXPECT_FALSE(scene->terrain->edits_dirty);
 
   const auto raise = TerrainBrush{.radius_world = 6.0f, .height_rate = 40.0f};
@@ -3676,9 +3677,10 @@ TEST_F(SceneTerrainGPU, ABrushShapesTheGround) {
   EXPECT_TRUE(scene->terrain->edits_dirty);
   EXPECT_FALSE(scene->terrain->brush.active);
   auto frame = draw_frame();
-  EXPECT_TRUE(is_grass(frame.at(32, 26)));
-  EXPECT_EQ(frame.at(4, 26), BLACK);
-  EXPECT_EQ(frame.at(60, 26), BLACK);
+  // the tip of it gets lost where the ground is drawn coarsely
+  EXPECT_TRUE(is_grass(frame.at(32, 29)));
+  EXPECT_EQ(frame.at(4, 29), BLACK);
+  EXPECT_EQ(frame.at(60, 29), BLACK);
 
   // only what a bake makes out of the edits is there afterwards, and it's the same
   scene->terrain->bake(App::get_rendercontext());
@@ -3687,7 +3689,7 @@ TEST_F(SceneTerrainGPU, ABrushShapesTheGround) {
   auto lower = raise;
   lower.invert = true;
   paint(lower, {0.0f, -10.0f});
-  EXPECT_EQ(draw_frame().at(32, 26), BLACK);
+  EXPECT_EQ(draw_frame().at(32, 29), BLACK);
 
   // beside the terrain
   paint(raise, {0.0f, -10.0f});
@@ -3764,6 +3766,311 @@ TEST_F(SceneTerrainGPU, EveryViewAndEffectTakesTerrain) {
       EXPECT_EQ(draw_entities(Timestep(16.0)).at(32, 60), terrain);
     }
   }
+}
+
+// where a device has mesh shaders they draw what vertex shaders draw elsewhere, and both show the same. The other tests
+// use the ones they get
+class SceneMeshShadersGPU : public SceneTerrainGPU {
+protected:
+  AssetHandle<Texture> holes = {};
+
+  void SetUp() override {
+    SceneTerrainGPU::SetUp();
+    if (IsSkipped() || HasFatalFailure()) {
+      return;
+    }
+    if (!(App::get_rendercontext().features & RenderContext::Feature::MeshShaders)) {
+      GTEST_SKIP() << "the device has no mesh shaders";
+    }
+
+    holes = create_texture(VK_FORMAT_R8G8B8A8_UNORM, 8, 8, [](u32 x, u32 y) -> Pixel {
+      return {255, 255, 255, static_cast<u8>((x / 2 + y / 2) % 2 == 0 ? 255 : 0)};
+    });
+  }
+
+  void TearDown() override {
+    holes = {};
+    SceneTerrainGPU::TearDown();
+  }
+
+  static auto use_mesh_shaders(bool is_used) -> void {
+    App::get_rendercontext().context_cvar.cvar_mesh_shaders.set(is_used ? 1 : 0);
+  }
+
+  // what both show once the frames before stop to matter
+  auto draw_both() -> std::array<Frame, 2> {
+    auto frames = std::array<Frame, 2>{};
+    for (const auto is_mesh : {false, true}) {
+      use_mesh_shaders(is_mesh);
+      for (auto i = 0; i < 4; i++) {
+        frames[is_mesh] = draw_frame();
+      }
+    }
+
+    return frames;
+  }
+
+  // hundreds of meshlets, so that a mesh takes more than one task
+  auto add_ball(std::string_view name, glm::vec3 position, glm::vec3 scale, const Material& surface) -> flecs::entity {
+    constexpr auto RINGS = 96_u32;
+    auto positions = std::vector<glm::vec3>();
+    auto texcoords = std::vector<glm::vec2>();
+    auto indices = std::vector<u32>();
+    for (auto y = 0_u32; y <= RINGS; y++) {
+      for (auto x = 0_u32; x <= RINGS; x++) {
+        const auto uv = glm::vec2(x, y) / static_cast<f32>(RINGS);
+        const auto around = uv.x * glm::two_pi<f32>();
+        const auto down = uv.y * glm::pi<f32>();
+        positions.push_back({std::sin(down) * std::cos(around), std::cos(down), -std::sin(down) * std::sin(around)});
+        texcoords.push_back(uv * 8.0f);
+        if (x < RINGS && y < RINGS) {
+          const auto corner = y * (RINGS + 1) + x;
+          const auto below = corner + RINGS + 1;
+          for (const auto index : {corner, below, corner + 1, corner + 1, below, below + 1}) {
+            indices.push_back(index);
+          }
+        }
+      }
+    }
+
+    auto material = create_material(surface);
+    auto data = build_runtime_model(
+      std::array{RuntimeMeshSource{
+        .positions = positions,
+        .normals = positions,
+        .texcoords = texcoords,
+        .indices = indices,
+        .material = material.uuid(),
+      }}
+    );
+    EXPECT_TRUE(data.has_value());
+    auto& asset_man = App::mod<AssetManager>();
+    const auto uuid = asset_man.create_asset(AssetType::Model);
+    EXPECT_TRUE(asset_man.load_asset(uuid, std::move(*data)));
+    auto model = AssetHandle<Model>();
+    model.take_over(uuid);
+
+    auto ball = scene->create_entity(std::string(name));
+    ball.set<TransformComponent>({.position = position, .scale = scale});
+    ball.set<MeshComponent>({.model_uuid = std::move(model), .mesh_index = 0, .material_uuid = std::move(material)});
+
+    return ball;
+  }
+
+  // one of every kind of mesh in front of a wall, some of it hidden
+  auto add_meshes() -> void {
+    const auto gray = Material{.albedo_color = {0.5f, 0.5f, 0.5f, 1.0f}};
+    const auto lattice = Material{
+      .albedo_color = {0.2f, 0.8f, 0.2f, 1.0f},
+      .alpha_mode = AlphaMode::Mask,
+      .alpha_cutoff = 0.5f,
+      .double_sided = true,
+      .albedo_texture = holes.uuid(),
+    };
+    add_square("wall", {0.0f, 0.0f, -8.0f}, 12.0f, gray);
+    add_ball("ball", {-1.5f, 1.0f, -4.0f}, glm::vec3(1.0f), {.albedo_color = {0.9f, 0.3f, 0.1f, 1.0f}});
+    add_ball("mirrored ball", {1.5f, 1.0f, -5.0f}, {-1.2f, 0.7f, 1.0f}, {.albedo_color = {0.1f, 0.3f, 0.9f, 1.0f}});
+    add_ball("hidden ball", {-2.0f, 1.3f, -6.0f}, glm::vec3(0.5f), gray);
+    add_ball("lattice ball", {0.0f, -1.2f, -4.0f}, glm::vec3(1.1f), lattice);
+    add_square("lattice", {-2.0f, -1.5f, -3.5f}, 0.7f, lattice);
+    // more meshes than a task takes
+    for (auto i = 0; i < 100; i++) {
+      const auto place = glm::vec3(static_cast<f32>(i % 10) * 0.3f + 1.0f, static_cast<f32>(i / 10) * -0.3f, -5.5f);
+      add_square(fmt::format("square {}", i), place, 0.1f, {.albedo_color = {0.9f, 0.9f, 0.1f, 1.0f}});
+    }
+    const auto clip = create_clip(at(RIGHT), at({2.0f, 2.0f, 0.0f}));
+    add_puppet({0.0f, 2.5f, -5.0f}, clip, {.albedo_color = {0.7f, 0.2f, 0.7f, 1.0f}});
+  }
+
+  auto add_lights() -> void {
+    add_sky({0.1f, 0.2f, 0.3f}, {0.05f, 0.05f, 0.05f});
+    add_sun({0.4f, 0.6f, 1.0f}, 2.0f);
+    const auto light = LightComponent{
+      .type = LightComponent::LightType::Point,
+      .color = {1.0f, 0.6f, 0.3f},
+      .intensity = 60.0f,
+      .radius = 20.0f,
+    };
+    add_light(light, {2.5f, 2.0f, -2.0f});
+    auto spot = light;
+    spot.type = LightComponent::LightType::Spot;
+    spot.outer_cone_angle = glm::radians(50.0f);
+    spot.inner_cone_angle = glm::radians(40.0f);
+    add_light(spot, {-3.0f, -2.0f, -1.0f}, {3.0f, 1.0f, -4.0f});
+  }
+
+  auto add_blending(bool has_glass) -> void {
+    add_ball(
+      "mist",
+      {-0.8f, 0.4f, -2.8f},
+      glm::vec3(0.6f),
+      {
+        .albedo_color = {0.2f, 0.9f, 0.9f, 0.4f},
+        .alpha_mode = AlphaMode::Blend,
+      }
+    );
+    add_square(
+      "pane",
+      {0.5f, -0.5f, -3.0f},
+      0.8f,
+      {
+        .albedo_color = {0.9f, 0.2f, 0.2f, 0.5f},
+        .alpha_mode = AlphaMode::Blend,
+        .double_sided = true,
+      }
+    );
+    if (has_glass) {
+      add_ball("glass", {0.9f, 0.8f, -2.5f}, glm::vec3(0.5f), clear_glass({0.8f, 1.0f, 0.8f}));
+    }
+  }
+};
+
+TEST_F(SceneMeshShadersGPU, EveryViewLooksTheSame) {
+  add_meshes();
+  add_lights();
+  add_blending(true);
+  for (const auto is_culling : {0, 1}) {
+    scene->renderer_cvar.cvar_culling_occlusion.set(is_culling);
+    for (auto view = 0; view < std::to_underlying(GPU::DebugView::Count); view++) {
+      // colored by where they end up in the list of what is visible, which is different every time
+      if (view == std::to_underlying(GPU::DebugView::Meshlets)) {
+        continue;
+      }
+      SCOPED_TRACE(fmt::format("view {}, occlusion culling {}", view, is_culling));
+      show(static_cast<GPU::DebugView>(view));
+      const auto [vertex, mesh] = draw_both();
+      EXPECT_EQ(count_different(vertex, mesh), 0);
+    }
+  }
+}
+
+TEST_F(SceneMeshShadersGPU, BlendingLooksTheSame) {
+  add_meshes();
+  add_lights();
+  show(GPU::DebugView::None);
+  const auto opaque = draw_frame();
+  for (const auto has_glass : {false, true}) {
+    SCOPED_TRACE(has_glass);
+    add_blending(has_glass);
+    const auto [vertex, mesh] = draw_both();
+    EXPECT_EQ(count_different(vertex, mesh), 0);
+    EXPECT_GT(count_different(vertex, opaque), 200);
+  }
+}
+
+// what is new in a frame shows up in that frame, whichever way the one before it was drawn
+TEST_F(SceneMeshShadersGPU, NothingIsMissingWhileTheCameraMoves) {
+  add_meshes();
+  auto ball = scene->world.lookup("ball");
+  auto& cvar = scene->renderer_cvar;
+  show(GPU::DebugView::MeshInstances);
+  const auto run = [&](bool is_culling, auto is_mesh) -> std::vector<Frame> {
+    cvar.cvar_culling_occlusion.set(is_culling ? 1 : 0);
+    auto frames = std::vector<Frame>();
+    for (auto i = 0; i < 24; i++) {
+      const auto time = static_cast<f32>(i);
+      const auto shift = i % 8 == 7 ? 4.0f : std::sin(time * 0.5f);
+      camera.set<TransformComponent>({
+        .position = {shift, 0.3f * std::cos(time * 0.7f), 0.0f},
+        .rotation = glm::angleAxis(0.4f * std::sin(time * 0.4f), glm::vec3(0.0f, 1.0f, 0.0f)),
+      });
+      ball.set<TransformComponent>({.position = {std::cos(time * 0.3f) * 2.0f, 1.0f, -4.0f}});
+      use_mesh_shaders(is_mesh(i));
+      frames.push_back(draw_frame());
+    }
+
+    return frames;
+  };
+
+  const auto all = run(false, [](i32) -> bool { return false; });
+  const auto culled = run(true, [](i32) -> bool { return true; });
+  const auto mixed = run(true, [](i32 frame) -> bool { return frame / 2 % 2 == 0; });
+  for (auto i = 0_sz; i < all.size(); i++) {
+    EXPECT_EQ(count_different(all[i], culled[i]), 0) << "in frame " << i;
+    EXPECT_EQ(count_different(all[i], mixed[i]), 0) << "in frame " << i;
+  }
+}
+
+TEST_F(SceneMeshShadersGPU, ShadowsLookTheSame) {
+  add_meshes();
+  add_lights();
+  show(GPU::DebugView::None);
+  auto ball = scene->world.lookup("ball");
+  auto puppet = scene->world.lookup("puppet");
+  const auto clip = puppet.get<AnimatorComponent>().clip_uuid;
+  const auto run = [&](auto is_mesh) -> std::vector<Frame> {
+    // or it would blend with the pose of the run before
+    puppet.remove<AnimatorComponent>();
+    draw_frame();
+    puppet.set<AnimatorComponent>({.clip_uuid = clip, .loop = false});
+    auto frames = std::vector<Frame>();
+    for (auto i = 0; i < 12; i++) {
+      // only what moves is drawn into the pages again
+      ball.set<TransformComponent>({.position = {static_cast<f32>(i / 3) * 0.8f - 1.5f, 1.0f, -4.0f}});
+      use_mesh_shaders(is_mesh(i));
+      frames.push_back(draw_frame(Timestep(i % 4 == 0 ? 200.0 : 0.0)));
+    }
+
+    return frames;
+  };
+
+  run([](i32) -> bool { return false; });
+  const auto vertex = run([](i32) -> bool { return false; });
+  const auto mesh = run([](i32) -> bool { return true; });
+  const auto mixed = run([](i32 frame) -> bool { return frame % 2 == 0; });
+  for (auto i = 0_sz; i < vertex.size(); i++) {
+    EXPECT_EQ(count_different(vertex[i], mesh[i]), 0) << "in frame " << i;
+    EXPECT_EQ(count_different(vertex[i], mixed[i]), 0) << "in frame " << i;
+  }
+}
+
+TEST_F(SceneMeshShadersGPU, EveryPixelIsOfTheSameEntity) {
+  add_meshes();
+  add_blending(true);
+  show(GPU::DebugView::None);
+  use_mesh_shaders(false);
+  const auto vertex = draw_entities();
+  use_mesh_shaders(true);
+  const auto mesh = draw_entities();
+  EXPECT_EQ(vertex.entities, mesh.entities);
+  EXPECT_NE(std::ranges::find(mesh.entities, scene->world.lookup("glass")), mesh.entities.end());
+  EXPECT_NE(std::ranges::find(mesh.entities, scene->world.lookup("pane")), mesh.entities.end());
+}
+
+// they cut the ground into triangles differently, which only shows where those are large
+TEST_F(SceneMeshShadersGPU, TheGroundLooksTheSame) {
+  auto component = hills();
+  component.patch_count = 16;
+  component.target_edge_pixels = 0.5f;
+  add_terrain(component);
+  add_ball("ball", {0.0f, 6.0f, -2.0f}, glm::vec3(2.0f), {.albedo_color = OPAQUE_BLUE});
+  add_sun({0.3f, 1.0f, 0.3f}, 2.0f);
+  for (const auto view : {GPU::DebugView::GeometricNormal, GPU::DebugView::Albedo, GPU::DebugView::None}) {
+    show(view);
+    for (const auto angle : {0.0f, 1.3f, 3.0f}) {
+      SCOPED_TRACE(fmt::format("view {}, angle {}", std::to_underlying(view), angle));
+      camera.set<TransformComponent>({
+        .position = {std::sin(angle) * 8.0f, 9.0f, std::cos(angle) * 8.0f},
+        .rotation = facing({-std::sin(angle), -0.5f, -std::cos(angle)}),
+      });
+      const auto [vertex, mesh] = draw_both();
+      EXPECT_LT(count_different(vertex, mesh), SIZE * SIZE / 50);
+    }
+  }
+}
+
+TEST_F(SceneMeshShadersGPU, UploadModulesLookTheSame) {
+  add_meshes();
+  add_lights();
+  add_blending(true);
+  add_terrain(flat_ground(), {0.0f, -4.0f, 0.0f});
+  show(GPU::DebugView::None);
+  draw_frame();
+  use_mesh_shaders(false);
+  const auto vertex = draw_upload();
+  use_mesh_shaders(true);
+  const auto mesh = draw_upload();
+  EXPECT_EQ(count_different(vertex, mesh), 0);
 }
 
 // a floor under the camera in front of a glowing wall, red below and blue above

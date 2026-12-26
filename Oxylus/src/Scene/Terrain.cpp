@@ -410,16 +410,13 @@ auto Terrain::bake(this Terrain& self, RenderContext& render_context) -> void {
     module->export_to(map, rests_at);
     texture.access = rests_at;
   };
-  // painting it again has to wait for every stage of a frame that reads it
-  leave_at(
-    self.heightmap,
-    maps.heightmap,
-    gir::Access::ComputeSampled | gir::Access::VertexSampled | gir::Access::TessellationEvaluationSampled
-  );
+  // painting them again has to wait for every stage of a frame that reads them, which aren't the same ones for these
+  // two with and without mesh shaders
+  leave_at(self.heightmap, maps.heightmap, gir::Access::MemoryRead);
+  leave_at(self.patch_minmax, maps.patch_minmax, gir::Access::MemoryRead);
   leave_at(self.ridgemap, maps.ridgemap, gir::Access::FragmentSampled);
   leave_at(self.normalmap, maps.normalmap, gir::Access::FragmentSampled);
   leave_at(self.splatmap, maps.splatmap, gir::Access::FragmentSampled);
-  leave_at(self.patch_minmax, maps.patch_minmax, gir::Access::ComputeSampled);
   leave_at(self.height_edit, maps.height_edit, gir::Access::ComputeRW);
   leave_at(self.splat_edit, maps.splat_edit, gir::Access::ComputeRW);
   if (!render_context.end_upload(std::move(*module))) {

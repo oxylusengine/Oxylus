@@ -48,7 +48,8 @@ auto VisibilityBits::create(this VisibilityBits& self, u64 count, std::string_vi
 auto VisibilityBits::destroy(this VisibilityBits& self) -> void { App::get_rendercontext().free(self.buffer); }
 
 auto VisibilityBits::import(this VisibilityBits& self, gir::Module& module) -> gir::ValueId {
-  const auto bits = module.import_buffer(self.buffer, gir::Access::ComputeRW);
+  const auto bits = module.import_buffer(self.buffer, self.access);
+  self.access = App::get_rendercontext().use_mesh_shaders() ? gir::Access::TaskRW : gir::Access::ComputeRW;
   if (!self.is_cleared) {
     module.fill_buffer(bits, 0);
     self.is_cleared = true;
@@ -134,6 +135,27 @@ auto cull_meshes(
     .end_compute();
 
   return visible;
+}
+
+// leaves the meshlets to whoever draws them
+static auto to_mesh_tasks(
+  const VisibleMeshes& meshes,
+  const GPU::CullCamera& cull_camera,
+  gir::ValueId visibility,
+  gir::ValueId hiz,
+  GPU::CullFlag flags
+) -> VisibleGeometry {
+  return {
+    .meshlet_instances = meshes.meshlet_instances,
+    .draw_command = meshes.cull_meshlets_command,
+    .tasks = MeshTasks{
+      .counts = meshes.counts,
+      .visibility = visibility,
+      .hiz = hiz,
+      .cull_camera = cull_camera,
+      .flags = flags,
+    },
+  };
 }
 
 // a camera's flags for `cull_meshes`
@@ -229,6 +251,15 @@ auto cull_geometry(
   ZoneScoped;
 
   const auto meshes = cull_meshes(module, render_context, scene, cull_camera, with_routes(CAMERA_CULL_FLAGS, scene));
+  if (render_context.use_mesh_shaders()) {
+    // nothing remembers what was visible, so the counts are only there to be bound
+    const auto hiz = create_empty_hiz(module);
+    return {
+      .meshes = meshes,
+      .visible = to_mesh_tasks(meshes, cull_camera, meshes.counts, hiz, CAMERA_CULL_FLAGS),
+    };
+  }
+
   const auto meshlets = create_visible_meshlets(module, scene);
 
   module //
@@ -381,13 +412,17 @@ auto cull_early_geometry(
   const SceneValues& scene,
   const GPU::CullCamera& cull_camera,
   gir::ValueId visibility,
-  gir::ValueId depth
+  gir::ValueId hiz
 ) -> CameraGeometry {
   ZoneScoped;
 
   constexpr auto CULL_FLAGS = CAMERA_CULL_FLAGS | GPU::CullFlag::TestOcclusion;
 
   const auto meshes = cull_meshes(module, render_context, scene, cull_camera, with_routes(CULL_FLAGS, scene));
+  if (render_context.use_mesh_shaders()) {
+    return {.meshes = meshes, .visible = to_mesh_tasks(meshes, cull_camera, visibility, hiz, CULL_FLAGS)};
+  }
+
   const auto meshlets = create_visible_meshlets(module, scene);
   cull_meshlets_by_occlusion(
     module,
@@ -397,7 +432,7 @@ auto cull_early_geometry(
     meshlets,
     cull_camera,
     visibility,
-    depth,
+    hiz,
     CULL_FLAGS,
     "cull early meshlets"
   );
@@ -422,6 +457,10 @@ auto cull_late_geometry(
   ZoneScoped;
 
   constexpr auto CULL_FLAGS = CAMERA_CULL_FLAGS | GPU::CullFlag::TestOcclusion | GPU::CullFlag::LatePass;
+
+  if (render_context.use_mesh_shaders()) {
+    return to_mesh_tasks(early.meshes, cull_camera, visibility, hiz, CULL_FLAGS);
+  }
 
   // they go behind the early ones in the same list, but are counted on their own
   const auto meshlets = VisibleMeshlets{
@@ -478,11 +517,16 @@ auto cull_transparent_geometry(
     .cull_meshlets_command = is_refractor ? opaque.meshes.cull_refractor_meshlets_command
                                           : opaque.meshes.cull_blend_meshlets_command,
   };
+  // it has no visibility from the last frame, so the counts are only there to be bound
+  const auto visibility = meshes.counts;
+  if (render_context.use_mesh_shaders()) {
+    return to_mesh_tasks(meshes, cull_camera, visibility, hiz, cull_flags);
+  }
+
   const auto meshlets = VisibleMeshlets{
     .indices = opaque.meshlets.indices,
     .cull_triangles_command = create_dispatch_command(module, "cull transparent triangles command"),
   };
-  // it has no visibility from the last frame, so the counts are only there to be bound
   cull_meshlets_by_occlusion(
     module,
     render_context,
@@ -490,7 +534,7 @@ auto cull_transparent_geometry(
     meshes,
     meshlets,
     cull_camera,
-    meshes.counts,
+    visibility,
     hiz,
     cull_flags,
     is_refractor ? "cull refractor meshlets" : "cull blend meshlets"

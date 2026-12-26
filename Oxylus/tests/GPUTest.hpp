@@ -27,6 +27,7 @@
 namespace ox {
 // the device the engine itself creates, on a window of SDL's offscreen driver. Skips without a Vulkan device, and an
 // error in the log fails the test, which `OX_GPU_VALIDATION=1` adds Vulkan's own validation to
+// `OX_MESH_SHADERS=0` draws like a device without mesh shaders does
 class GPUTest : public ::testing::Test {
 protected:
   std::unique_ptr<App> app = {};
@@ -67,6 +68,9 @@ protected:
     auto context = std::make_unique<RenderContext>();
     context->create_context(*window, std::getenv("OX_GPU_VALIDATION") != nullptr);
     ASSERT_TRUE(context->vulkan);
+    if (const auto* mesh_shaders = std::getenv("OX_MESH_SHADERS")) {
+      context->context_cvar.cvar_mesh_shaders.set(std::atoi(mesh_shaders));
+    }
     app->with_render_context(std::move(context));
   }
 
