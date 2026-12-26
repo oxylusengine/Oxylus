@@ -9,7 +9,6 @@ struct ShaderParameters {
     Texture2D<f32x4> dilated_reactive_masks;
     Texture2D<f32> current_luma;
     Texture2D<f32x4> luma_history_prev;
-    Texture2D<f32> farthest_depth_mip1;
     ConstantBuffer<HistogramLuminance> exposure;
     Sampler sampler_linear_clamp;
 

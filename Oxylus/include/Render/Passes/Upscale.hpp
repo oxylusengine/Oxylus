@@ -1,12 +1,14 @@
 #pragma once
 
 #include <array>
+#include <gir/pipeline.hpp>
 #include <gir/types.hpp>
 #include <glm/ext/vector_float2.hpp>
 #include <glm/ext/vector_uint2.hpp>
 
 #include "Asset/Texture.hpp"
 #include "Render/Fwd.hpp"
+#include "Render/GPU/Shared.hpp"
 #include "Render/Upscaler.hpp"
 
 namespace ox {

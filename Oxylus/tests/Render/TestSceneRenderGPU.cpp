@@ -3431,8 +3431,9 @@ TEST_F(SceneEntityIdsGPU, ADebugViewHasWhatItShows) {
     const auto frame = draw_entities();
     const auto left = frame.at(12, 32);
     EXPECT_TRUE(left == square || left == glass);
-    // only the lit scene has sprites
-    EXPECT_EQ(frame.at(48, 32), is_near(frame.picture.at(48, 32), RED) ? sprite : flecs::entity());
+    // only the lit scene has sprites, and the mask of what blends in it, which is 0.9 at most and 243 in sRGB
+    const auto shown = view == std::to_underlying(GPU::DebugView::ReactiveMask) ? Pixel{243, 243, 243, 255} : RED;
+    EXPECT_EQ(frame.at(48, 32), is_near(frame.picture.at(48, 32), shown) ? sprite : flecs::entity());
   }
 
   scene->renderer_cvar.cvar_debug_view.set(std::to_underlying(GPU::DebugView::Refractors));

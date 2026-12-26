@@ -365,8 +365,7 @@ static auto find_luma_instability(
   const UpscalerHistoryValues& current,
   const UpscalerHistoryValues& previous,
   gir::ValueId constants,
-  gir::ValueId reactive_masks,
-  gir::ValueId farthest_depth
+  gir::ValueId reactive_masks
 ) -> gir::ValueId {
   ZoneScoped;
 
@@ -383,7 +382,6 @@ static auto find_luma_instability(
        {reactive_masks, gir::Access::ComputeSampled},
        {current.luma, gir::Access::ComputeSampled},
        {previous.luma_history, gir::Access::ComputeSampled},
-       {farthest_depth, gir::Access::ComputeSampled},
        {inputs.exposure, gir::Access::ComputeUniformRead},
        {current.luma_history, gir::Access::ComputeWrite},
        {instability, gir::Access::ComputeWrite}}
@@ -395,11 +393,10 @@ static auto find_luma_instability(
     .bind_image(0, 2, reactive_masks)
     .bind_image(0, 3, current.luma)
     .bind_image(0, 4, previous.luma_history)
-    .bind_image(0, 5, farthest_depth)
-    .bind_buffer(0, 6, inputs.exposure)
-    .bind_sampler(0, 7, render_context.sampler_handle(LinearSamplerClamped))
-    .bind_image(0, 8, current.luma_history)
-    .bind_image(0, 9, instability)
+    .bind_buffer(0, 5, inputs.exposure)
+    .bind_sampler(0, 6, render_context.sampler_handle(LinearSamplerClamped))
+    .bind_image(0, 7, current.luma_history)
+    .bind_image(0, 8, instability)
     .dispatch_invocations_per_pixel(instability)
     .end_compute();
 
@@ -513,17 +510,8 @@ auto upscale(
   );
   const auto [masks, new_locks] =
     prepare_reactivity(module, render_context, inputs, prepared, current, previous, constants, shading_change);
-  const auto instability = find_luma_instability(
-    module,
-    render_context,
-    inputs,
-    prepared,
-    current,
-    previous,
-    constants,
-    masks,
-    farthest_depth
-  );
+  const auto
+    instability = find_luma_instability(module, render_context, inputs, prepared, current, previous, constants, masks);
 
   const auto is_sharpening = settings.sharpness > 0.0f;
   const auto output = create_image(module, gir::Format::RGBA16Float, display_extent, "upscaled");
