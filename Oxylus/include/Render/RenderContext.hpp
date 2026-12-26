@@ -5,6 +5,7 @@
 #include <gir/types.hpp>
 #include <memory>
 #include <shared_mutex>
+#include <span>
 #include <string>
 #include <string_view>
 #include <variant>
@@ -13,6 +14,7 @@
 
 #include "Core/Option.hpp"
 #include "Memory/SlotMap.hpp"
+#include "Render/AccelerationStructure.hpp"
 #include "Render/ContextCVar.hpp"
 #include "Render/Fwd.hpp"
 #include "Render/Utils/Samplers.hpp"
@@ -62,6 +64,12 @@ struct PendingUpload {
 struct RetiredImageView {
   ImageViewID id = ImageViewID::Invalid;
   // unset until the frame that may still name the view is submitted
+  option<gir::SyncPoint> last_use = nullopt;
+};
+
+struct RetiredStructure {
+  AccelerationStructure structure = {};
+  // the same as for a view
   option<gir::SyncPoint> last_use = nullopt;
 };
 
@@ -145,11 +153,28 @@ public:
   // for anything `allocator` made, right after its last use. Frames in flight keep it until they are done
   auto free(this RenderContext& self, const gir::Buffer& buffer) -> void;
   auto free(this RenderContext& self, const gir::Image& image) -> void;
+  auto free(this RenderContext& self, const AccelerationStructure& structure) -> void;
   auto device_address(this const RenderContext& self, const gir::Buffer& buffer) -> u64;
   // the target holds the data in every frame that ends after this. A frame recording right now sees it too, its
   // uploads are submitted ahead of it. A module of `begin_upload` only sees what was queued before it began
   auto queue_upload(this RenderContext& self, PendingUpload&& upload) -> void;
   auto flush_uploads(this RenderContext& self) -> void;
+
+  // these need `use_ray_tracing`. The addresses in `build` don't matter for how much memory it takes
+  auto acceleration_structure_sizes(
+    this const RenderContext& self, const gir::vulkan::AccelerationStructureBuild& build
+  ) -> VkAccelerationStructureBuildSizesInfoKHR;
+  // empty when out of memory
+  auto create_acceleration_structure(
+    this const RenderContext& self, VkAccelerationStructureTypeKHR type, u64 size, std::string_view name
+  ) -> option<AccelerationStructure>;
+
+  // for results the CPU reads, null when out of memory
+  auto create_query_pool(this const RenderContext& self, VkQueryType type, u32 count) -> VkQueryPool;
+  // what the first queries wrote, which has to be done by now. False when it is gone
+  auto read_query_pool(this const RenderContext& self, VkQueryPool pool, std::span<u64> results) -> bool;
+  // no frame may use it anymore
+  auto destroy_query_pool(this const RenderContext& self, VkQueryPool pool) -> void;
 
   // a view and its bindless descriptors, whose index is the id's slot
   auto create_image_view(this RenderContext& self, const gir::Image& image, const ImageViewInfo& info) -> ImageViewID;
@@ -176,6 +201,7 @@ private:
 
   SlotMap<VkImageView, ImageViewID> image_views = {};
   std::vector<RetiredImageView> retired_image_views = {};
+  std::vector<RetiredStructure> retired_structures = {};
   mutable std::shared_mutex retired_mutex = {};
 
   SlotMap<VkSampler, SamplerID> samplers = {};
@@ -199,9 +225,10 @@ private:
   auto write_descriptor(
     this RenderContext& self, u32 binding, u32 index, VkDescriptorType type, const VkDescriptorImageInfo& info
   ) -> void;
-  // gives every view retired so far the point after which nothing uses it
-  auto seal_retired_views(this RenderContext& self, gir::SyncPoint last_use) -> void;
-  auto collect_retired_views(this RenderContext& self) -> void;
+  // gives everything retired so far the point after which nothing uses it
+  auto seal_retired(this RenderContext& self, gir::SyncPoint last_use) -> void;
+  auto collect_retired(this RenderContext& self) -> void;
+  auto destroy_structure(this const RenderContext& self, const AccelerationStructure& structure) -> void;
 };
 
 consteval auto enable_bitmask(RenderContext::Feature) -> void;

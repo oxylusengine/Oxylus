@@ -171,6 +171,9 @@ auto Model::destroy_gpu_resources(this const Model& self, RenderContext& render_
   for (const auto& buffer : self.gpu_mesh_buffers) {
     render_context.free(buffer);
   }
+  for (const auto& structure : self.mesh_structures) {
+    render_context.free(structure);
+  }
 }
 
 auto Model::is_fully_loaded(this const Model& self) -> bool {

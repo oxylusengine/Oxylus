@@ -22,6 +22,7 @@
 #include "Core/Input.hpp"
 #include "Core/VFS.hpp"
 #include "Physics/Physics.hpp"
+#include "Render/Passes/AccelerationStructures.hpp"
 #include "Render/Renderer.hpp"
 #include "Render/RendererInstance.hpp"
 #include "Scene/Components.hpp"
@@ -571,6 +572,46 @@ TEST_F(SceneRenderGPU, DebugTextFacesTheCamera) {
   camera.set<TransformComponent>({.rotation = glm::angleAxis(glm::half_pi<f32>(), glm::vec3(0.0f, 1.0f, 0.0f))});
   scene->debug_renderer.draw_text({-5.0f, 0.0f, 0.0f}, "-", 6.0f, OPAQUE_RED);
   EXPECT_GT(draw_frame().count(RED), 10);
+}
+
+TEST_F(SceneRenderGPU, MeshStructuresAreBuiltWithinABudget) {
+  if (!App::get_rendercontext().use_ray_tracing()) {
+    GTEST_SKIP() << "the device doesn't trace rays";
+  }
+
+  const auto count = [this](TriangleBudget budget) -> i64 {
+    const auto structures = find_mesh_structures(*scene, budget);
+    EXPECT_TRUE(structures);
+    EXPECT_EQ(structures->size(), scene->gpu_meshes.size());
+
+    return std::ranges::count_if(*structures, [](u64 address) -> bool { return address != 0; });
+  };
+  const auto add = [this](i32 index) -> flecs::entity {
+    return add_square("square " + std::to_string(index), {0.0f, 0.0f, -5.0f - index}, 1.0f, {1.0f, 0.0f, 0.0f});
+  };
+
+  // two triangles each. The first one of a frame always gets built
+  for (auto index = 0; index < 5; index++) {
+    add(index);
+  }
+  draw_frame();
+  EXPECT_EQ(count({.limit = 1}), 1);
+  EXPECT_EQ(count({.limit = 1}), 2);
+  EXPECT_EQ(count({.limit = 4}), 4);
+  const auto built = find_mesh_structures(*scene, {});
+  EXPECT_EQ(std::ranges::count(*built, 0_u64), 0);
+  // and they stay for as long as their mesh does
+  EXPECT_EQ(find_mesh_structures(*scene, {}), built);
+
+  // they come and go while frames are on their way
+  for (auto index = 5; index < 30; index++) {
+    auto square = add(index);
+    submit_frame(App::get_timestep(), false);
+    EXPECT_EQ(count({}), 6);
+    square.destruct();
+  }
+  draw_frame();
+  EXPECT_EQ(count({}), 5);
 }
 
 TEST_F(SceneRenderGPU, DrawsInAnUploadModule) {

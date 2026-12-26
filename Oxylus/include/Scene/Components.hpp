@@ -232,15 +232,6 @@ struct ContactShadowsComponent {
   f32 strength = 1.0f;
 };
 
-OX_COMPONENT()
-struct ProbeVolumeComponent {
-  glm::uvec3 probe_counts = {32, 32, 32};
-  glm::vec3 probe_range = {64.0f, 64.0f, 64.0f};
-  u32 cascade_count = 6;
-  f32 cascade_blend = 0.3f;
-  bool follow_camera = true;
-};
-
 // projects `material` along the entity's -Z through a unit box scaled by its transform
 OX_COMPONENT()
 struct DecalComponent {

@@ -1134,20 +1134,9 @@ auto ViewportPanel::draw_render_settings(this ViewportPanel& self, SettingsUI& u
     return;
   }
 
-  auto& render_context = App::get_rendercontext();
   auto& cvar_sys = self.editor_scene->get_scene()->renderer_cvar;
 
   const auto upscaling_active = cvar_sys.cvar_upscaler_backend.get() != 0;
-  const auto rtao_active = render_context.use_ray_tracing() && cvar_sys.cvar_rtao_enable.as_bool();
-
-  const c8* ray_tracing_reason = nullptr;
-  if (!render_context.use_ray_tracing())
-    ray_tracing_reason = render_context.features & RenderContext::Feature::RayTracing
-                           ? "Ray tracing is turned off (rr.ray_tracing)"
-                           : "This device does not support ray queries";
-  auto* ddgi_reason = ray_tracing_reason;
-  if (!ddgi_reason && !render_context.use_ray_tracing_pipeline())
-    ddgi_reason = "This device does not support ray tracing pipelines";
 
   ui.section(
     {.name = "Debug",
@@ -1174,7 +1163,6 @@ auto ViewportPanel::draw_render_settings(this ViewportPanel& self, SettingsUI& u
         "Geometric Normal",
         "Virtual Shadowmaps",
         "Virtual Shadowmaps (Point/Spot)",
-        "DDGI Probes",
         "SSSR Reflection",
         "SSSR Confidence",
         "SSSR Variance",
@@ -1384,31 +1372,13 @@ auto ViewportPanel::draw_render_settings(this ViewportPanel& self, SettingsUI& u
   });
 
   ui.section(
-    {.name = "GTAO",
-     .toggle = &cvar_sys.cvar_vbgtao_enable,
-     .toggle_tooltip = "Screen space ambient occlusion",
-     .locked_reason = rtao_active ? "RTAO is enabled and replaces GTAO" : nullptr},
+    {.name = "GTAO", .toggle = &cvar_sys.cvar_vbgtao_enable, .toggle_tooltip = "Screen space ambient occlusion"},
     [&] {
       const c8* quality_levels[] = {"Low", "Medium", "High", "Ultra"};
       ui.combo("Quality", cvar_sys.cvar_vbgtao_quality_level, quality_levels);
       ui.drag("Radius", cvar_sys.cvar_vbgtao_radius, 0.1f, 5.0f);
       ui.drag("Thickness", cvar_sys.cvar_vbgtao_thickness, 0.0f, 5.0f);
       ui.drag("Final Power", cvar_sys.cvar_vbgtao_final_power, 0.0f, 10.0f);
-    }
-  );
-
-  ui.section(
-    {.name = "RTAO",
-     .toggle = &cvar_sys.cvar_rtao_enable,
-     .toggle_tooltip = "Trace occlusion rays against the scene TLAS instead of running GTAO",
-     .locked_reason = ray_tracing_reason,
-     .unsupported = ray_tracing_reason != nullptr,
-     .tag = "Experimental",
-     .tag_tooltip = "Testing only, not ready for regular use"},
-    [&] {
-      ui.drag("Ray Count", cvar_sys.cvar_rtao_ray_count, 1, 32);
-      ui.drag("Radius", cvar_sys.cvar_rtao_radius, 0.05f, 20.0f);
-      ui.drag("Power", cvar_sys.cvar_rtao_power, 0.0f, 10.0f);
     }
   );
 
@@ -1440,114 +1410,6 @@ auto ViewportPanel::draw_render_settings(this ViewportPanel& self, SettingsUI& u
       ui.checkbox("Temporal Variance Guided", cvar_sys.cvar_sssr_temporal_variance_guided);
       ui.drag("Variance Threshold", cvar_sys.cvar_sssr_variance_threshold, 0.0f, 1.0f);
       ui.drag("Temporal Stability", cvar_sys.cvar_sssr_temporal_stability, 0.0f, 1.0f);
-    }
-  );
-
-  ui.section(
-    {.name = "DDGI",
-     .toggle = &cvar_sys.cvar_ddgi_enable,
-     .toggle_tooltip = "Light probe volumes gather indirect diffuse by tracing the scene TLAS",
-     .locked_reason = ddgi_reason,
-     .unsupported = ddgi_reason != nullptr},
-    [&] {
-      ui.drag(
-        "Rays Per Probe",
-        cvar_sys.cvar_ddgi_rays_per_probe,
-        8,
-        512,
-        "More rays converge faster and flicker less, at a linear cost"
-      );
-      ui.drag(
-        "Max Ray Distance",
-        cvar_sys.cvar_ddgi_max_ray_distance,
-        1.0f,
-        500.0f,
-        "World space length of a cascade 0 probe ray, doubled per cascade"
-      );
-      ui.drag(
-        "Hysteresis",
-        cvar_sys.cvar_ddgi_hysteresis,
-        0.0f,
-        0.99f,
-        "How much of a probe's history survives each update"
-      );
-      ui.drag("Intensity", cvar_sys.cvar_ddgi_intensity, 0.0f, 10.0f);
-
-      ui.begin_advanced();
-      ui.drag(
-        "Max Ray Radiance",
-        cvar_sys.cvar_ddgi_max_ray_radiance,
-        0.1f,
-        100.0f,
-        "Luminance cap per probe ray. Lower it to stop a bright emitter from making probes flicker"
-      );
-      ui.drag(
-        "Max Update Interval",
-        cvar_sys.cvar_ddgi_update_max_interval,
-        1,
-        64,
-        "Most frames a probe may go without being retraced. 1 retraces every probe every frame"
-      );
-      ui.drag(
-        "Full Rate Distance",
-        cvar_sys.cvar_ddgi_update_full_rate_distance,
-        1.0f,
-        200.0f,
-        "Probes within this distance of the camera retrace every frame"
-      );
-      ui.checkbox(
-        "Distance Culling",
-        cvar_sys.cvar_ddgi_distance_culling,
-        "Trace mesh-distant probes only for staggered rechecks and reuse cached probe radiance for far ray hits"
-      );
-      ui.checkbox(
-        "Probe Relocation",
-        cvar_sys.cvar_ddgi_probe_relocation,
-        "Move probes out of geometry they are buried in, and drop the ones that stay stuck"
-      );
-      ui.drag(
-        "Min Frontface Distance",
-        cvar_sys.cvar_ddgi_min_frontface_distance,
-        0.0f,
-        5.0f,
-        "How far relocation keeps a probe off a surface, in world units"
-      );
-      ui.drag(
-        "Shadow Bias",
-        cvar_sys.cvar_ddgi_shadow_ray_offset,
-        0.0f,
-        1.0f,
-        "Offsets a probe ray hit for ray-traced and virtual-shadow-map visibility tests, in world units"
-      );
-      ui.drag(
-        "Normal Bias",
-        cvar_sys.cvar_ddgi_normal_bias,
-        0.0f,
-        1.0f,
-        "Offsets the probe lookup along the surface normal, in probe spacings"
-      );
-      ui.drag(
-        "View Bias",
-        cvar_sys.cvar_ddgi_view_bias,
-        0.0f,
-        1.0f,
-        "Offsets the probe lookup toward the camera, in probe spacings"
-      );
-      ui.drag(
-        "Max Brightness Step",
-        cvar_sys.cvar_ddgi_max_brightness_step,
-        0.0f,
-        2.0f,
-        "How far a probe may brighten in one update before the step is quartered, tames emissive flicker"
-      );
-      ui.drag(
-        "Debug Probe Radius",
-        cvar_sys.cvar_ddgi_probe_debug_radius,
-        0.01f,
-        2.0f,
-        "Size of the spheres drawn by the DDGI Probes debug view"
-      );
-      ui.end_advanced();
     }
   );
 
@@ -1857,7 +1719,6 @@ void ViewportPanel::draw_gizmos(this ViewportPanel& self) {
       AudioListenerComponent,
       CameraComponent,
       ParticleSystemComponent,
-      ProbeVolumeComponent,
       DecalComponent>(gizmo_info, *self.editor_scene->get_scene(), editor);
   }
 

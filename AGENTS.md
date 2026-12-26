@@ -95,6 +95,9 @@ shadows, glass, water, fog, sprites and particles so far, old passes are in git 
 - Bind only what the shader declares. gir drops the whole frame over an extra binding, without a message.
 - Passes that draw over a scene or ask what is in it take the `RenderedView` that `Scene::render` returns. The UI is a
   call of its own after them, `Scene::render_ui`.
+- A pass that traces rays declares what `TracedScene::to_accesses` returns.
+- gir aligns the offset of a transient buffer, not its address. What needs an aligned address, like `ScratchBuffer`,
+  takes care of it itself.
 - `record` callbacks run inside the submit, so capture values, not references that may be gone by then.
 - gir prints its errors to stderr, not to the log.
 - Record on the main thread. Jobs may only allocate, free and `queue_upload`.

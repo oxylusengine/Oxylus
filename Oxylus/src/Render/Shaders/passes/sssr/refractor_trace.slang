@@ -59,7 +59,6 @@ func cs_main(u32x3 thread_id : SV_DispatchThreadID, uniform PBRLighting *lightin
     );
 
     bool valid_hit = false;
-    f32 last_surface_z = 1.0;
     let hit = sssr_hierarchical_raymarch(
         depth_hierarchy,
         f32x3(uv, z),
@@ -69,8 +68,7 @@ func cs_main(u32x3 thread_id : SV_DispatchThreadID, uniform PBRLighting *lightin
         0,
         settings.min_traversal_occupancy,
         settings.max_traversal_intersections,
-        valid_hit,
-        last_surface_z
+        valid_hit
     );
     if (!valid_hit) {
         return;

@@ -8,6 +8,7 @@
 
 #include "Animation/Fwd.hpp"
 #include "Core/UUID.hpp"
+#include "Render/AccelerationStructure.hpp"
 #include "Render/Fwd.hpp"
 #include "Scene/SceneGPU.hpp"
 
@@ -85,6 +86,9 @@ struct Model {
   mutable std::vector<gir::Buffer> gpu_mesh_buffers = {};
   // device address of each mesh's snorm to mesh space affine for its BLAS build, zero on a skinned mesh
   mutable std::vector<u64> blas_transforms = {};
+  // what rays are traced against, null until something traces any. Only the main thread touches these, and they may
+  // come long after a mesh is ready
+  mutable std::vector<AccelerationStructure> mesh_structures = {};
   // set up before the model is published, see `use_in_memory_collision` and `use_pack_collision`
   std::shared_ptr<CollisionCache> collision = {};
   mutable std::vector<std::atomic_flag> mesh_ready = {};

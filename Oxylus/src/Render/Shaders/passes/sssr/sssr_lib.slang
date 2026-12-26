@@ -254,8 +254,7 @@ public func sssr_hierarchical_raymarch(
     i32 most_detailed_mip,
     u32 min_traversal_occupancy,
     u32 max_traversal_intersections,
-    out bool valid_hit,
-    out f32 last_surface_z
+    out bool valid_hit
 ) -> f32x3 {
     let inv_direction = select(direction != f32x3(0.0), f32x3(1.0) / direction, f32x3(SSSR_FLOAT_MAX));
 
@@ -305,17 +304,6 @@ public func sssr_hierarchical_raymarch(
     }
 
     valid_hit = (u32(i) <= max_traversal_intersections) && is_on_screen;
-
-    // coarse cells can still hold geometry and the last step can be far from the edge, so look at the finest mip where
-    // the ray actually leaves the screen
-    var exit_position = position.xy;
-    if (!is_on_screen) {
-        let exit_t = (floor_offset - origin.xy) * inv_direction.xy;
-        exit_position = origin.xy + direction.xy * min(exit_t.x, exit_t.y);
-    }
-
-    let exit_texel = clamp(i32x2(screen_size * exit_position), i32x2(0), i32x2(screen_size) - 1);
-    last_surface_z = depth_hierarchy.Load(i32x3(exit_texel, 0));
 
     return position;
 }

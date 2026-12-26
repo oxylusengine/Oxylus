@@ -74,10 +74,6 @@ auto accumulate_blended_surfaces(
   auto layers = BlendedLayers{.back = create_blended_surfaces(module, extent)};
 
   const auto& [flags, settings, lights, shadows, sky, froxels] = lighting;
-  // there are no probes yet, so something of the right kind stands in for them
-  const auto no_probes = scene.materials;
-  const auto no_atlas = sky.transmittance;
-
   auto accesses = ankerl::svector<gir::ResourceAccess, 28>{
     {layers.back.accumulation, gir::Access::ColorRW},
     {layers.back.revealage, gir::Access::ColorRW},
@@ -138,10 +134,6 @@ auto accumulate_blended_surfaces(
     .bind_image(0, 7, sky.transmittance)
     .bind_image(0, 8, sky.aerial_perspective)
     .bind_image(0, 9, sky.cubemap)
-    .bind_buffer(0, 10, no_probes)
-    .bind_buffer(0, 11, no_probes)
-    .bind_image(0, 12, no_atlas)
-    .bind_image(0, 13, no_atlas)
     .bind_buffer(0, 14, scene.meshes)
     .bind_buffer(0, 15, scene.mesh_instances)
     .bind_buffer(0, 16, visible.meshlet_instances)
@@ -156,8 +148,6 @@ auto accumulate_blended_surfaces(
     .push_constant_address(24, lights.grid)
     .push_constant_address(32, shadows.pointspot_views)
     .push_constant_address(40, shadows.clipmaps)
-    // the probe volumes, how many there are and how to sample them
-    .push_constants_at(48, PushConstants(0_u32, 0.0f, 0.0f, 0.0f, glm::vec3(0.0f)))
     .bind_index_buffer(visible.indices, gir::IndexType::U32)
     .draw_indexed_indirect(visible.draw_command, 1)
     .end_rendering();
@@ -241,10 +231,7 @@ auto draw_refractors(
   const auto transmission_source = create_transmission_source(module, render_context, scene_color.color);
 
   const auto& [flags, settings, lights, shadows, sky, froxels] = lighting;
-  // there are no probes yet, so something of the right kind stands in for them
-  const auto no_probes = scene.materials;
-  const auto no_atlas = sky.transmittance;
-  // or traced reflections, for which there is nothing with the right format
+  // there are no traced reflections yet, and nothing else has the right format to stand in for them
   const auto no_reflections = module.transient_image({
     .extent = {1, 1, 1},
     .format = gir::Format::RGBA32Uint,
@@ -298,10 +285,6 @@ auto draw_refractors(
     .bind_image(0, 7, sky.transmittance)
     .bind_image(0, 8, sky.aerial_perspective)
     .bind_image(0, 9, sky.cubemap)
-    .bind_buffer(0, 10, no_probes)
-    .bind_buffer(0, 11, no_probes)
-    .bind_image(0, 12, no_atlas)
-    .bind_image(0, 13, no_atlas)
     .bind_buffer(0, 14, scene.meshes)
     .bind_buffer(0, 15, scene.mesh_instances)
     .bind_buffer(0, 16, refractors.meshlet_instances)
@@ -320,8 +303,6 @@ auto draw_refractors(
     .push_constant_address(24, lights.grid)
     .push_constant_address(32, shadows.pointspot_views)
     .push_constant_address(40, shadows.clipmaps)
-    // the probe volumes, how many there are and how to sample them
-    .push_constants_at(48, PushConstants(0_u32, 0.0f, 0.0f, 0.0f, glm::vec3(0.0f)))
     .draw(3, 1)
     .end_rendering();
 }

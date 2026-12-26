@@ -26,9 +26,6 @@ import pbr;
 import scene;
 import sky;
 import passes.sssr.sssr_lib;
-#if defined(SSSR_ENV_DDGI)
-import ddgi;
-#endif
 
 [[vk::binding(0, 0)]] ConstantBuffer<Camera> camera;
 [[vk::binding(1, 0)]] Texture2D<f32x4> lit_scene_image;
@@ -103,7 +100,6 @@ func cs_main(u32x3 thread_id : SV_DispatchThreadID, SSSR_ATMOSPHERE_PARAMETER un
 
     //====SSSR====
     bool valid_hit = false;
-    f32 last_surface_z = 1.0;
     let hit = sssr_hierarchical_raymarch(
         depth_hierarchy,
         screen_uv_space_ray_origin,
@@ -113,17 +109,13 @@ func cs_main(u32x3 thread_id : SV_DispatchThreadID, SSSR_ATMOSPHERE_PARAMETER un
         most_detailed_mip,
         settings.min_traversal_occupancy,
         settings.max_traversal_intersections,
-        valid_hit,
-        last_surface_z
+        valid_hit
     );
 
     // the hit stays in view space, where the precision is
     let view_space_hit = sssr_screen_to_view(camera, hit.xy, hit.z);
     let world_space_ray = mul(camera.inv_view, f32x4(view_space_hit - view_space_ray, 0.0)).xyz;
 
-    // a reflected ray's vanishing point is usually off screen, so a ray through open sky leaves the frame rather than
-    // stopping on a sky pixel, what it last crossed tells the two apart
-    let is_sky = last_surface_z == 0.0;
     f32 confidence = 0.0;
     if (valid_hit) {
         confidence = sssr_validate_hit(
@@ -150,17 +142,10 @@ func cs_main(u32x3 thread_id : SV_DispatchThreadID, SSSR_ATMOSPHERE_PARAMETER un
     // Sample environment map.
     if (confidence < 1.0) {
         let world_space_reflected_direction = mul(camera.inv_view, f32x4(view_space_reflected_direction, 0.0)).xyz;
-        let world_position = mul(camera.inv_view, f32x4(view_space_ray, 1.0)).xyz;
         let environment_lookup = sssr_ray_environment(
             settings,
             SSSR_ATMOSPHERE_ARGUMENT
-            world_position,
-            world_space_normal,
-            normalize(com::oct_to_vec3(packed_normal.zw)),
-            normalize(mul(camera.inv_view, f32x4(-view_space_ray, 0.0)).xyz),
-            length(view_space_ray),
             world_space_reflected_direction,
-            is_sky,
             texel
         );
         reflection_radiance = lerp(environment_lookup, reflection_radiance, confidence);

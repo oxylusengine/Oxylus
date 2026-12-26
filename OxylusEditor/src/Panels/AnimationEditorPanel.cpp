@@ -178,7 +178,6 @@ auto AnimationEditorPanel::ensure_preview_scene(this AnimationEditorPanel& self)
   scene.renderer_cvar.cvar_bloom_enable.set(false);
   scene.renderer_cvar.cvar_vbgtao_enable.set(false);
   scene.renderer_cvar.cvar_contact_shadows_enabled.set(false);
-  scene.renderer_cvar.cvar_ddgi_enable.set(false);
 
   // clips only advance while the scene runs, and this preview exists to show them running
   scene.runtime_start();

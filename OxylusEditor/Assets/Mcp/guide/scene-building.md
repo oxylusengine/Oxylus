@@ -10,7 +10,7 @@ Addressing
 Reading
 - `entity_tree` for the outline (`filter`, `depth`, `limit`, `offset`), `entity_find` by name or components, `entity_get` for full component values.
 
-Presets for `entity_create`: empty, sprite, camera, light, sun, terrain, probe_volume, decal, height_fog, fog_volume, audio_source, audio_listener, particle_system. A `components` map adds a missing component and sets the given fields. A `parent` may name an entity created earlier in the same call.
+Presets for `entity_create`: empty, sprite, camera, light, sun, terrain, decal, height_fog, fog_volume, audio_source, audio_listener, particle_system. A `components` map adds a missing component and sets the given fields. A `parent` may name an entity created earlier in the same call.
 
 A model or particle system is placed with `asset` instead of `preset`, never by writing `model_uuid`.
 

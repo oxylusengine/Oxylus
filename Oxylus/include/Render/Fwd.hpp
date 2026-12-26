@@ -18,6 +18,7 @@ class Module;
 } // namespace gir
 
 namespace gir::vulkan {
+struct AccelerationStructureBuild;
 class VulkanContext;
 } // namespace gir::vulkan
 
@@ -25,5 +26,6 @@ namespace ox {
 enum class ImageViewID : u64 { Invalid = ~0_u64 };
 enum class SamplerID : u64 { Invalid = ~0_u64 };
 class RenderContext;
+struct AccelerationStructure;
 struct SamplerInfo;
 } // namespace ox

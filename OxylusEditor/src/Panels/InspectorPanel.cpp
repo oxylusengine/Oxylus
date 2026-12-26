@@ -91,7 +91,6 @@ static constexpr auto COMPONENT_CATEGORY_ENTRIES = std::to_array<ComponentCatego
   {"ParticleSystemComponent", ComponentCategory::Rendering},
   {"LightComponent", ComponentCategory::Lighting},
   {"ContactShadows", ComponentCategory::Lighting},
-  {"ProbeVolumeComponent", ComponentCategory::Lighting},
   {"SkyComponent", ComponentCategory::Environment},
   {"AtmosphereComponent", ComponentCategory::Environment},
   {"TerrainComponent", ComponentCategory::Environment},

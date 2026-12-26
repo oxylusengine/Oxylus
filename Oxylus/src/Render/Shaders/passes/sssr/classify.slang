@@ -25,9 +25,6 @@ import gpu;
 import pbr;
 import scene;
 import passes.sssr.sssr_lib;
-#if defined(SSSR_ENV_DDGI)
-import ddgi;
-#endif
 
 #define SSSR_CLASSIFY
 
@@ -165,16 +162,10 @@ func cs_main(u32x3 group_id : SV_GroupID, uniform SSSRSettings settings) -> void
             let view_space_surface_normal = mul(camera.view, f32x4(world_space_normal, 0.0)).xyz;
             let view_space_reflected_direction = reflect(view_space_ray_direction, view_space_surface_normal);
             let world_space_reflected_direction = mul(camera.inv_view, f32x4(view_space_reflected_direction, 0.0)).xyz;
-            let world_position = mul(camera.inv_view, f32x4(view_space_ray, 1.0)).xyz;
-            let geometric_normal = normalize(com::oct_to_vec3(packed_normal.zw));
 
             intersection_output.xyz = specular_occlusion * sssr_rough_environment(
                 settings,
-                world_position,
                 world_space_normal,
-                geometric_normal,
-                view_direction,
-                length(view_space_ray),
                 world_space_reflected_direction,
                 clamped_roughness
             );

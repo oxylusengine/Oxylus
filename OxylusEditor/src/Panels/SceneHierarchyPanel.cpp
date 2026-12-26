@@ -1232,10 +1232,6 @@ auto SceneHierarchyPanel::draw_entities_context_menu(this SceneHierarchyPanel& s
       create(EntityPreset::Terrain);
     }
 
-    if (ImGui::MenuItem("Probe Volume")) {
-      create(EntityPreset::ProbeVolume);
-    }
-
     if (ImGui::MenuItem("Decal")) {
       create(EntityPreset::Decal);
     }

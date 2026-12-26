@@ -9,7 +9,6 @@
 #include "Render/Passes/Lighting.hpp"
 #include "Render/RenderContext.hpp"
 #include "Render/Utils/FilledBuffer.hpp"
-#include "Render/Utils/PushConstants.hpp"
 #include "Render/Utils/Samplers.hpp"
 
 namespace ox {
@@ -122,9 +121,6 @@ auto draw_volumetric_fog(
   const auto volumes = uploaded_buffer(module, std::span(fog.volumes), "fog volumes");
 
   const auto& [flags, settings, lights, shadows, sky, _] = lighting;
-  // there are no probes yet, so something of the right kind stands in for them
-  const auto no_probes = settings;
-  const auto no_atlas = sky.transmittance;
   module //
     .begin_compute(
       {{camera_buffer, gir::Access::ComputeUniformRead},
@@ -155,12 +151,8 @@ auto draw_volumetric_fog(
     .bind_image(0, 6, shadows.physical_pages)
     .bind_image(0, 7, previous)
     .bind_image(0, 8, current)
-    .bind_buffer(0, 9, no_probes)
-    .bind_buffer(0, 10, no_probes)
-    .bind_image(0, 11, no_atlas)
-    .bind_image(0, 12, no_atlas)
-    .bind_image(0, 13, sky.cubemap)
-    .bind_image(0, 14, froxel_depths)
+    .bind_image(0, 9, sky.cubemap)
+    .bind_image(0, 10, froxel_depths)
     .specialize_constant(0, std::to_underlying(flags))
     .specialize_constant(1, shadows.has_sun ? 1_u32 : 0_u32)
     .push_constant_address(0, settings)
@@ -169,8 +161,6 @@ auto draw_volumetric_fog(
     .push_constant_address(24, shadows.pointspot_views)
     .push_constant_address(32, shadows.clipmaps)
     .push_constant_address(40, volumes)
-    // the probe volumes, how many there are and how to sample them
-    .push_constants_at(48, PushConstants(0_u32, 0.0f, 0.0f, 0.0f, glm::vec3(0.0f)))
     .dispatch_invocations(extent.width, extent.height, GPU::FROXEL_DEPTH_SLICES)
     .end_compute();
 

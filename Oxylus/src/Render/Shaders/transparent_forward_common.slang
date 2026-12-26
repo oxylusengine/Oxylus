@@ -3,7 +3,6 @@ import common;
 import pbr;
 import sky;
 import scene;
-import ddgi;
 import hit;
 import lighting;
 import fog;
@@ -24,10 +23,6 @@ import fog;
 [[vk::binding(7, 0)]] Texture2D<f32x4> sky_transmittance_lut;
 [[vk::binding(8, 0)]] Texture3D<f32x4> sky_aerial_perspective_lut;
 [[vk::binding(9, 0)]] TextureCube<f32x4> sky_cubemap;
-[[vk::binding(10, 0)]] StructuredBuffer<ProbeVolume> probe_volumes;
-[[vk::binding(11, 0)]] StructuredBuffer<ProbeState> probe_states;
-[[vk::binding(12, 0)]] Texture2D<f32x4> irradiance_atlas;
-[[vk::binding(13, 0)]] Texture2D<f32x2> distance_atlas;
 [[vk::binding(20, 0)]] Texture2D<f32> refractor_depth;
 [[vk::binding(23, 0)]] Texture2D<f32> opaque_depth;
 
@@ -39,11 +34,6 @@ struct ForwardPush {
     LightGridCell *light_grid;
     VSMPointSpotView *vsm_pointspot_views;
     VirtualClipmap *vsm_clipmaps;
-    u32 probe_volume_count;
-    f32 ddgi_normal_bias;
-    f32 ddgi_view_bias;
-    f32 ddgi_intensity;
-    f32x3 ddgi_ambient_color;
 };
 
 struct ForwardVertex {
@@ -167,30 +157,7 @@ func light_surface(
 
     var diffuse_environment = f32x3(0.0);
     var specular_environment = f32x3(0.0);
-    if ((scene_flags & SceneFlags::HasDDGI) != 0) {
-        ProbeSampleParams params;
-        params.world_position = world_position;
-        params.normal = N;
-        params.geometric_normal = smooth_normal;
-        params.view_direction = V;
-        params.view_distance = length(camera.position.xyz - world_position);
-        params.specular_direction = normalize(lerp(N, R, 1.0 - roughness));
-        params.want_specular = true;
-        params.normal_bias = push.ddgi_normal_bias;
-        params.view_bias = push.ddgi_view_bias;
-
-        let probe_sample = sample_ddgi_irradiance(
-            probe_volumes,
-            probe_states,
-            push.probe_volume_count,
-            irradiance_atlas,
-            distance_atlas,
-            linear_clamp_sampler,
-            params
-        );
-        diffuse_environment = lerp(push.ddgi_ambient_color, probe_sample.irradiance * push.ddgi_intensity, probe_sample.coverage);
-        specular_environment = lerp(push.ddgi_ambient_color, probe_sample.specular * push.ddgi_intensity, probe_sample.coverage);
-    } else if (is_atmosphere) {
+    if (is_atmosphere) {
         let diffuse_sample = sky_cubemap.SampleLevel(linear_clamp_sampler, N, 0.0);
         diffuse_environment = diffuse_sample.rgb * diffuse_sample.a * horizon_darkening;
         specular_environment = sky_cubemap_specular(sky_cubemap, linear_clamp_sampler, N, R, roughness, horizon_darkening);

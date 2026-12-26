@@ -477,7 +477,6 @@ auto ParticleEditorPanel::ensure_preview_scene(this ParticleEditorPanel& self) -
   scene.renderer_cvar.cvar_bloom_enable.set(false);
   scene.renderer_cvar.cvar_vbgtao_enable.set(false);
   scene.renderer_cvar.cvar_contact_shadows_enabled.set(false);
-  scene.renderer_cvar.cvar_ddgi_enable.set(false);
 }
 
 auto ParticleEditorPanel::sync_preview_asset(this ParticleEditorPanel& self) -> void {

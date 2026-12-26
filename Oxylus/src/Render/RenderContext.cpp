@@ -19,6 +19,8 @@
 
 namespace ox {
 constexpr static auto BINDLESS_SET_INDEX = 1_u32;
+// where in a buffer Vulkan lets a structure start
+constexpr static auto STRUCTURE_ALIGNMENT = 256_u64;
 
 struct RenderDevice {
   const Window* window = nullptr;
@@ -881,6 +883,10 @@ auto RenderContext::destroy_context(this RenderContext& self) -> void {
   self.image_views.for_each_active([&table](usize, VkImageView view) { table.destroyImageView(view, nullptr); });
   self.image_views.reset();
   self.retired_image_views.clear();
+  for (const auto& retired : self.retired_structures) {
+    self.destroy_structure(retired.structure);
+  }
+  self.retired_structures.clear();
   self.samplers.for_each_active([&table](usize, VkSampler sampler) { table.destroySampler(sampler, nullptr); });
   self.samplers.reset();
   self.samplers_by_info.clear();
@@ -967,8 +973,8 @@ auto RenderContext::recreate_swapchain(this RenderContext& self) -> bool {
 auto RenderContext::begin_frame(this RenderContext& self) -> option<gir::Module> {
   ZoneScoped;
 
-  self.seal_retired_views(self.frame_context->last_sync_point().value_or(gir::SyncPoint{}));
-  self.collect_retired_views();
+  self.seal_retired(self.frame_context->last_sync_point().value_or(gir::SyncPoint{}));
+  self.collect_retired();
 
   const auto is_vsync_changed = self.is_vsync_active != self.context_cvar.cvar_vsync.as_bool();
   if ((self.is_swapchain_stale || is_vsync_changed) && !self.recreate_swapchain()) {
@@ -1127,6 +1133,15 @@ auto RenderContext::free(this RenderContext& self, const gir::Image& image) -> v
   self.allocator().free(image);
 }
 
+auto RenderContext::free(this RenderContext& self, const AccelerationStructure& structure) -> void {
+  if (structure.is_null()) {
+    return;
+  }
+
+  auto lock = std::unique_lock(self.retired_mutex);
+  self.retired_structures.push_back({.structure = structure});
+}
+
 auto RenderContext::device_address(this const RenderContext& self, const gir::Buffer& buffer) -> u64 {
   if (buffer.is_null()) {
     return 0;
@@ -1211,6 +1226,115 @@ auto RenderContext::write_descriptor(
   self.render_device->table.updateDescriptorSets(1, &write, 0, nullptr);
 }
 
+auto RenderContext::acceleration_structure_sizes(
+  this const RenderContext& self, const gir::vulkan::AccelerationStructureBuild& build
+) -> VkAccelerationStructureBuildSizesInfoKHR {
+  ZoneScoped;
+
+  auto counts = ankerl::svector<u32, 1>{};
+  for (const auto& range : build.ranges) {
+    counts.push_back(range.primitiveCount);
+  }
+
+  auto info = build.info;
+  info.geometryCount = static_cast<u32>(build.geometries.size());
+  info.pGeometries = build.geometries.data();
+  auto sizes = VkAccelerationStructureBuildSizesInfoKHR{};
+  sizes.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR;
+  self.render_device->table.getAccelerationStructureBuildSizesKHR(
+    VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
+    &info,
+    counts.data(),
+    &sizes
+  );
+
+  return sizes;
+}
+
+auto RenderContext::create_acceleration_structure(
+  this const RenderContext& self, VkAccelerationStructureTypeKHR type, u64 size, std::string_view name
+) -> option<AccelerationStructure> {
+  ZoneScoped;
+
+  const auto buffer = self.allocator().allocate_buffer({
+    .size = size,
+    .usage = gir::BufferUsage::Storage,
+    .location = gir::MemoryLocation::GpuOnly,
+    .alignment = STRUCTURE_ALIGNMENT,
+    .name = name,
+  });
+  if (!buffer) {
+    return nullopt;
+  }
+
+  const auto create_info = VkAccelerationStructureCreateInfoKHR{
+    .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR,
+    .pNext = nullptr,
+    .createFlags = 0,
+    .buffer = gir::vulkan::buffer_handle(*buffer),
+    .offset = buffer->offset,
+    .size = size,
+    .type = type,
+    .deviceAddress = 0,
+  };
+  const auto& table = self.render_device->table;
+  auto handle = VkAccelerationStructureKHR{VK_NULL_HANDLE};
+  if (table.createAccelerationStructureKHR(&create_info, nullptr, &handle) != VK_SUCCESS) {
+    self.allocator().free(*buffer);
+    return nullopt;
+  }
+
+  self.set_name(VK_OBJECT_TYPE_ACCELERATION_STRUCTURE_KHR, gir::vulkan::to_handle(handle), name);
+  const auto address_info = VkAccelerationStructureDeviceAddressInfoKHR{
+    .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR,
+    .pNext = nullptr,
+    .accelerationStructure = handle,
+  };
+
+  return AccelerationStructure{
+    .handle = gir::vulkan::acceleration_structure(handle),
+    .buffer = *buffer,
+    .device_address = table.getAccelerationStructureDeviceAddressKHR(&address_info),
+  };
+}
+
+auto RenderContext::destroy_structure(this const RenderContext& self, const AccelerationStructure& structure) -> void {
+  self.render_device->table.destroyAccelerationStructureKHR(
+    gir::vulkan::from_handle<VkAccelerationStructureKHR>(structure.handle.handle),
+    nullptr
+  );
+  self.allocator().free(structure.buffer);
+}
+
+auto RenderContext::create_query_pool(this const RenderContext& self, VkQueryType type, u32 count) -> VkQueryPool {
+  auto create_info = VkQueryPoolCreateInfo{};
+  create_info.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+  create_info.queryType = type;
+  create_info.queryCount = count;
+  auto pool = VkQueryPool{VK_NULL_HANDLE};
+  const auto result = self.render_device->table.createQueryPool(&create_info, nullptr, &pool);
+
+  return result == VK_SUCCESS ? pool : VK_NULL_HANDLE;
+}
+
+auto RenderContext::read_query_pool(this const RenderContext& self, VkQueryPool pool, std::span<u64> results) -> bool {
+  const auto result = self.render_device->table.getQueryPoolResults(
+    pool,
+    0,
+    static_cast<u32>(results.size()),
+    results.size_bytes(),
+    results.data(),
+    sizeof(u64),
+    VK_QUERY_RESULT_64_BIT
+  );
+
+  return result == VK_SUCCESS;
+}
+
+auto RenderContext::destroy_query_pool(this const RenderContext& self, VkQueryPool pool) -> void {
+  self.render_device->table.destroyQueryPool(pool, nullptr);
+}
+
 auto RenderContext::create_image_view(this RenderContext& self, const gir::Image& image, const ImageViewInfo& info)
   -> ImageViewID {
   ZoneScoped;
@@ -1281,16 +1405,21 @@ auto RenderContext::image_view(this const RenderContext& self, ImageViewID id) -
   return self.image_views.copy_slot(id).value_or(VkImageView{VK_NULL_HANDLE});
 }
 
-auto RenderContext::seal_retired_views(this RenderContext& self, gir::SyncPoint last_use) -> void {
+auto RenderContext::seal_retired(this RenderContext& self, gir::SyncPoint last_use) -> void {
   auto lock = std::unique_lock(self.retired_mutex);
   for (auto& retired : self.retired_image_views) {
     if (!retired.last_use) {
       retired.last_use = last_use;
     }
   }
+  for (auto& retired : self.retired_structures) {
+    if (!retired.last_use) {
+      retired.last_use = last_use;
+    }
+  }
 }
 
-auto RenderContext::collect_retired_views(this RenderContext& self) -> void {
+auto RenderContext::collect_retired(this RenderContext& self) -> void {
   ZoneScoped;
 
   auto lock = std::unique_lock(self.retired_mutex);
@@ -1301,6 +1430,14 @@ auto RenderContext::collect_retired_views(this RenderContext& self) -> void {
 
     self.render_device->table.destroyImageView(self.image_view(retired.id), nullptr);
     self.image_views.destroy_slot(retired.id);
+    return true;
+  });
+  std::erase_if(self.retired_structures, [&self](const RetiredStructure& retired) {
+    if (!retired.last_use || !self.is_reached(*retired.last_use)) {
+      return false;
+    }
+
+    self.destroy_structure(retired.structure);
     return true;
   });
 }

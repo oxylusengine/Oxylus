@@ -311,6 +311,7 @@ auto AssetManager::load_model(
   model.lod0_index_ranges.resize(mesh_count);
   model.gpu_mesh_buffers.resize(mesh_count);
   model.blas_transforms.assign(mesh_count, 0_u64);
+  model.mesh_structures.resize(mesh_count);
   // a pack's meshes decode their collision when something asks for it, the rest give it up as they upload
   if (reader) {
     model.use_pack_collision(*data, model_path, reader->header().source_hash);

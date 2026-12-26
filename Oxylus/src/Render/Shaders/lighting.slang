@@ -301,7 +301,7 @@ public func lighting_directional_volume_visibility(
 }
 
 // radiance point and spot lights scatter toward the eye from a point in the air, per unit of scattering coefficient.
-// Shadows come from the coarsest mip, which every active layer keeps, the same lookup DDGI's probes make
+// Shadows come from the coarsest mip, which every active layer keeps
 public func lighting_point_spot_volume(
     in LightingResources res, f32x3 world_position, f32x3 view_direction, f32 anisotropy
 ) -> f32x3 {

@@ -78,24 +78,21 @@ func fs_main(
     // no atmosphere, so no transmittance to attenuate the sun
     let direct_illuminance = has_directional_light ? f32x3(Li) : f32x3(0.0);
 
-    var indirect_illuminance = f32x3(0.0);
-    if ((scene_flags & SceneFlags::HasDDGI) == 0) {
-        let has_sky = (scene_flags & SceneFlags::HasSky) != 0;
-        let environment_radiance = has_sky ? sky.ambient_color : lighting.base_ambient_color;
+    let has_sky = (scene_flags & SceneFlags::HasSky) != 0;
+    let environment_radiance = has_sky ? sky.ambient_color : lighting.base_ambient_color;
 
-        let dielectric_F0 = f32x3(0.04);
-        let F0 = lerp(dielectric_F0, albedo_color, metallic);
+    let dielectric_F0 = f32x3(0.04);
+    let F0 = lerp(dielectric_F0, albedo_color, metallic);
 
-        let kS = F0 * AB.x + AB.y;
-        let kD = (1.0 - metallic) * (1.0 - kS);
+    let kS = F0 * AB.x + AB.y;
+    let kD = (1.0 - metallic) * (1.0 - kS);
 
-        let spec_occlusion = specular_occlusion_horizon(NoV, occlusion, roughness);
+    let spec_occlusion = specular_occlusion_horizon(NoV, occlusion, roughness);
 
-        let ibl_diffuse = kD * environment_radiance * albedo_color;
-        let is_sssr = (scene_flags & SceneFlags::HasSSSR) != 0;
-        let ibl_specular = is_sssr ? f32x3(0.0) : kS * environment_radiance * spec_occlusion;
-        indirect_illuminance = (ibl_diffuse * occlusion) + ibl_specular;
-    }
+    let ibl_diffuse = kD * environment_radiance * albedo_color;
+    let is_sssr = (scene_flags & SceneFlags::HasSSSR) != 0;
+    let ibl_specular = is_sssr ? f32x3(0.0) : kS * environment_radiance * spec_occlusion;
+    let indirect_illuminance = (ibl_diffuse * occlusion) + ibl_specular;
 
     let horizon_fade = 1.3;
     var horizon = saturate(1.0 + horizon_fade * dot(R, smooth_normal));
