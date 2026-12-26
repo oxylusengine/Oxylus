@@ -6,16 +6,56 @@
 #include <utility>
 
 #include "Asset/Texture.hpp"
+#include "Core/App.hpp"
 #include "Render/RenderContext.hpp"
 #include "Render/Utils/FilledBuffer.hpp"
 #include "Render/Utils/PushConstants.hpp"
 #include "Render/Utils/Samplers.hpp"
+#include "Utils/Log.hpp"
 
 namespace ox {
 constexpr static auto COMMAND_USAGE = gir::BufferUsage::Storage | gir::BufferUsage::Indirect;
 constexpr static auto CAMERA_CULL_FLAGS = GPU::CullFlag::TestFrustum | GPU::CullFlag::SelectLOD;
 // what the shader has bindings for
 constexpr static auto MAX_HIZ_LEVELS = 13_u32;
+
+auto VisibilityBits::create(this VisibilityBits& self, u64 count, std::string_view name) -> bool {
+  ZoneScoped;
+
+  const auto size = ox::align_up(count, 32_u64) / 8;
+  if (self.buffer.size >= size) {
+    return true;
+  }
+
+  const auto grown = App::get_rendercontext().allocator().allocate_buffer({
+    .size = std::max(size, self.buffer.size * 2),
+    .usage = gir::BufferUsage::Storage | gir::BufferUsage::TransferDst,
+    .location = gir::MemoryLocation::GpuOnly,
+    .name = name,
+  });
+  if (!grown) {
+    OX_LOG_ERROR("Failed to allocate the {} buffer ({}).", name, gir::to_string(grown.error()));
+    return false;
+  }
+
+  self.destroy();
+  self.buffer = *grown;
+  self.is_cleared = false;
+
+  return true;
+}
+
+auto VisibilityBits::destroy(this VisibilityBits& self) -> void { App::get_rendercontext().free(self.buffer); }
+
+auto VisibilityBits::import(this VisibilityBits& self, gir::Module& module) -> gir::ValueId {
+  const auto bits = module.import_buffer(self.buffer, gir::Access::ComputeRW);
+  if (!self.is_cleared) {
+    module.fill_buffer(bits, 0);
+    self.is_cleared = true;
+  }
+
+  return bits;
+}
 
 static auto create_meshlet_list(gir::Module& module, const SceneValues& scene, std::string_view name) -> gir::ValueId {
   return module.transient_buffer({
@@ -274,6 +314,19 @@ auto generate_hiz(gir::Module& module, RenderContext& render_context, gir::Value
   return hiz;
 }
 
+auto create_empty_hiz(gir::Module& module) -> gir::ValueId {
+  const auto hiz = module.transient_image({
+    .extent = {1, 1, 1},
+    .format = gir::Format::R32Float,
+    .usage = gir::ImageUsage::Sampled | gir::ImageUsage::TransferDst,
+    .name = "empty hiz",
+  });
+  // nothing is behind the furthest depth
+  module.clear(hiz, gir::ClearValue::color(0.0f, 0.0f, 0.0f, 0.0f));
+
+  return hiz;
+}
+
 static auto cull_meshlets_by_occlusion(
   gir::Module& module,
   RenderContext& render_context,
@@ -414,15 +467,8 @@ auto cull_transparent_geometry(
   const auto cull_flags = GPU::CullFlag::TestFrustum | GPU::CullFlag::Transparent |
                           (is_refractor ? GPU::CullFlag::RefractorList : GPU::CullFlag::None);
 
-  // the shader always tests against one, and nothing is behind the furthest depth
   if (hiz == gir::ValueId::Invalid) {
-    hiz = module.transient_image({
-      .extent = {1, 1, 1},
-      .format = gir::Format::R32Float,
-      .usage = gir::ImageUsage::Sampled | gir::ImageUsage::TransferDst,
-      .name = "empty hiz",
-    });
-    module.clear(hiz, gir::ClearValue::color(0.0f, 0.0f, 0.0f, 0.0f));
+    hiz = create_empty_hiz(module);
   }
 
   const auto meshes = VisibleMeshes{

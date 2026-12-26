@@ -93,6 +93,8 @@ shadows, glass, water, fog, sprites and particles so far, old passes are in git 
 - Hand persistent resources back with `RenderContext::leave_at`, and free them with `RenderContext::free`. One that only
   compute writes is imported at the access it was last used at instead, which upload modules can do too.
 - Bind only what the shader declares. gir drops the whole frame over an extra binding, without a message.
+- Passes that draw over a scene or ask what is in it take the `RenderedView` that `Scene::render` returns. The UI is a
+  call of its own after them, `Scene::render_ui`.
 - `record` callbacks run inside the submit, so capture values, not references that may be gone by then.
 - gir prints its errors to stderr, not to the log.
 - Record on the main thread. Jobs may only allocate, free and `queue_upload`.

@@ -1544,6 +1544,8 @@ auto ThumbnailManager::render_scene(this ThumbnailManager& self, Scene& scene, u
     return nullopt;
   }
 
+  // a single picture has no frames before it to smooth it with
+  scene.renderer_cvar.cvar_upscaler_backend.set(0);
   scene.runtime_update(App::get_timestep());
   scene.prepare_render();
 

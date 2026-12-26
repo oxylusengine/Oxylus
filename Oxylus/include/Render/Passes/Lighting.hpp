@@ -44,6 +44,8 @@ struct SceneLighting {
   option<GPU::Atmosphere> atmosphere = nullopt;
   option<GPU::Sky> sky = nullopt;
   bool is_background_transparent = false;
+  // whether later frames average the noise in this one, so it can do with fewer samples
+  bool is_upscaled = false;
   // seconds, what water and the noise in fog move by
   f64 time = 0.0;
 };

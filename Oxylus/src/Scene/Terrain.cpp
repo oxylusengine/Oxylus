@@ -1,12 +1,12 @@
 #include "Scene/Terrain.hpp"
 
 #include <algorithm>
-#include <array>
 #include <bit>
 #include <gir/vulkan.hpp>
 #include <span>
 
 #include "Render/RenderContext.hpp"
+#include "Render/Utils/FilledBuffer.hpp"
 #include "Utils/Log.hpp"
 
 namespace ox {
@@ -35,10 +35,20 @@ auto terrain_collision_sample_count(u32 requested) -> u32 {
 
 static auto terrain_texel_size(gir::Format format) -> u64 { return format == gir::Format::R16Unorm ? 2 : 4; }
 
-auto record_terrain_generate(
+// what is pressed into the heightmap
+struct TerrainPressValues {
+  // a GPU::TerrainTrack
+  gir::ValueId track = gir::ValueId::Invalid;
+  gir::ValueId track_points = gir::ValueId::Invalid;
+  gir::ValueId stamps = gir::ValueId::Invalid;
+};
+
+static auto record_generate(
   gir::Module& module,
   const RenderContext& render_context,
   const TerrainMapValues& maps,
+  const TerrainPressValues& pressed,
+  gir::ValueId region,
   const GPU::TerrainGenerate& settings,
   glm::uvec2 dispatch_texels
 ) -> void {
@@ -49,29 +59,30 @@ auto record_terrain_generate(
       {maps.heightmap, gir::Access::ComputeRW},
       {maps.ridgemap, gir::Access::ComputeRW},
       {maps.height_edit, gir::Access::ComputeSampled},
-      {maps.region, gir::Access::ComputeRead},
-      {maps.track, gir::Access::ComputeRead},
-      {maps.track_points, gir::Access::ComputeRead},
-      {maps.stamps, gir::Access::ComputeRead},
+      {region, gir::Access::ComputeRead},
+      {pressed.track, gir::Access::ComputeRead},
+      {pressed.track_points, gir::Access::ComputeRead},
+      {pressed.stamps, gir::Access::ComputeRead},
     })
     .with_name("terrain generate")
     .bind_compute_pipeline(render_context.pipeline("terrain_generate"))
     .bind_image(0, 0, maps.heightmap)
     .bind_image(0, 1, maps.ridgemap)
     .bind_image(0, 2, maps.height_edit)
-    .bind_buffer(0, 3, maps.region)
-    .bind_buffer(0, 4, maps.track)
-    .bind_buffer(0, 5, maps.track_points)
-    .bind_buffer(0, 6, maps.stamps)
+    .bind_buffer(0, 3, region)
+    .bind_buffer(0, 4, pressed.track)
+    .bind_buffer(0, 5, pressed.track_points)
+    .bind_buffer(0, 6, pressed.stamps)
     .push_constants(settings)
     .dispatch_invocations(dispatch_texels.x, dispatch_texels.y)
     .end_compute();
 }
 
-auto record_terrain_derive(
+static auto record_derive(
   gir::Module& module,
   const RenderContext& render_context,
   const TerrainMapValues& maps,
+  gir::ValueId region,
   const GPU::TerrainDerive& settings,
   glm::uvec2 dispatch_texels
 ) -> void {
@@ -84,7 +95,7 @@ auto record_terrain_derive(
       {maps.normalmap, gir::Access::ComputeRW},
       {maps.splatmap, gir::Access::ComputeRW},
       {maps.splat_edit, gir::Access::ComputeRW},
-      {maps.region, gir::Access::ComputeRead},
+      {region, gir::Access::ComputeRead},
     })
     .with_name("terrain derive")
     .bind_compute_pipeline(render_context.pipeline("terrain_derive"))
@@ -93,16 +104,17 @@ auto record_terrain_derive(
     .bind_image(0, 2, maps.normalmap)
     .bind_image(0, 3, maps.splatmap)
     .bind_image(0, 4, maps.splat_edit)
-    .bind_buffer(0, 5, maps.region)
+    .bind_buffer(0, 5, region)
     .push_constants(settings)
     .dispatch_invocations(dispatch_texels.x, dispatch_texels.y)
     .end_compute();
 }
 
-auto record_terrain_minmax(
+static auto record_minmax(
   gir::Module& module,
   const RenderContext& render_context,
   const TerrainMapValues& maps,
+  gir::ValueId region,
   const GPU::TerrainMinMax& settings,
   glm::uvec2 dispatch_patches
 ) -> void {
@@ -112,13 +124,13 @@ auto record_terrain_minmax(
     .begin_compute({
       {maps.heightmap, gir::Access::ComputeSampled},
       {maps.patch_minmax, gir::Access::ComputeRW},
-      {maps.region, gir::Access::ComputeRead},
+      {region, gir::Access::ComputeRead},
     })
     .with_name("terrain minmax")
     .bind_compute_pipeline(render_context.pipeline("terrain_minmax"))
     .bind_image(0, 0, maps.heightmap)
     .bind_image(0, 1, maps.patch_minmax)
-    .bind_buffer(0, 2, maps.region)
+    .bind_buffer(0, 2, region)
     .push_constants(settings)
     .dispatch_invocations(dispatch_patches.x, dispatch_patches.y)
     .end_compute();
@@ -324,6 +336,53 @@ auto Terrain::upload_edits(this Terrain& self, const TerrainEdits& edits) -> voi
   self.edits_uninitialized = false;
 }
 
+auto Terrain::import_maps(this const Terrain& self, gir::Module& module) -> TerrainMapValues {
+  ZoneScoped;
+
+  const auto import_map = [&module](const Texture& map) -> gir::ValueId {
+    return module.import_image(map.image, map.access);
+  };
+  return {
+    .heightmap = import_map(self.heightmap),
+    .ridgemap = import_map(self.ridgemap),
+    .normalmap = import_map(self.normalmap),
+    .splatmap = import_map(self.splatmap),
+    .patch_minmax = import_map(self.patch_minmax),
+    .height_edit = import_map(self.height_edit),
+    .splat_edit = import_map(self.splat_edit),
+  };
+}
+
+auto Terrain::record_bake(
+  this const Terrain& self,
+  gir::Module& module,
+  const RenderContext& render_context,
+  const TerrainMapValues& maps,
+  gir::ValueId region,
+  glm::uvec2 texels,
+  glm::uvec2 patches
+) -> void {
+  ZoneScoped;
+
+  auto generate_settings = self.generate_settings;
+  generate_settings.resolution = self.resolution;
+
+  auto derive_settings = self.derive_settings;
+  derive_settings.resolution = self.resolution;
+  derive_settings.texel_world_size = self.texel_world_size();
+  derive_settings.height_range = self.height_scale();
+
+  const auto minmax_settings = GPU::TerrainMinMax{.resolution = self.resolution, .patch_count = self.patch_count};
+  const auto pressed = TerrainPressValues{
+    .track = filled_buffer(module, gir::BufferUsage::Storage, self.track(), "terrain track"),
+    .track_points = uploaded_buffer(module, std::span(self.track_points), "terrain track points"),
+    .stamps = uploaded_buffer(module, std::span(self.stamps), "terrain stamps"),
+  };
+  record_generate(module, render_context, maps, pressed, region, generate_settings, texels);
+  record_derive(module, render_context, maps, region, derive_settings, texels);
+  record_minmax(module, render_context, maps, region, minmax_settings, patches);
+}
+
 auto Terrain::bake(this Terrain& self, RenderContext& render_context) -> void {
   ZoneScoped;
 
@@ -332,92 +391,29 @@ auto Terrain::bake(this Terrain& self, RenderContext& render_context) -> void {
     return;
   }
 
-  auto generate_settings = self.generate_settings;
-  generate_settings.resolution = self.resolution;
-
-  auto derive_settings = self.derive_settings;
-  derive_settings.resolution = self.resolution;
-  derive_settings.texel_world_size = self.texel_world_size();
-  derive_settings.height_range = self.height_range.y - self.height_range.x;
-
-  const auto minmax_settings = GPU::TerrainMinMax{
-    .resolution = self.resolution,
-    .patch_count = self.patch_count,
-  };
-
-  const auto region = GPU::TerrainRegion{};
-  const auto track = self.track();
-  // a buffer can't be empty, and the shader reads none of them below two points
-  const auto no_track_points = std::array{GPU::TerrainTrackPoint{}};
-  const auto track_points = self.track_points.empty() ? std::span<const GPU::TerrainTrackPoint>(no_track_points)
-                                                      : std::span<const GPU::TerrainTrackPoint>(self.track_points);
-  const auto no_stamps = std::array{GPU::TerrainStamp{}};
-  const auto stamps = self.stamps.empty() ? std::span<const GPU::TerrainStamp>(no_stamps)
-                                          : std::span<const GPU::TerrainStamp>(self.stamps);
   auto module = render_context.begin_upload();
   if (!module) {
     return;
   }
 
-  const auto region_buffer = module->transient_buffer({
-    .size = sizeof(region),
-    .usage = gir::BufferUsage::Storage | gir::BufferUsage::TransferDst,
-    .name = "terrain region",
-  });
-  module->update_buffer(region_buffer, std::span(reinterpret_cast<const u8*>(&region), sizeof(region)));
-
-  const auto track_buffer = module->transient_buffer({
-    .size = sizeof(track),
-    .usage = gir::BufferUsage::Storage | gir::BufferUsage::TransferDst,
-    .name = "terrain track",
-  });
-  module->update_buffer(track_buffer, std::span(reinterpret_cast<const u8*>(&track), sizeof(track)));
-
-  const auto track_points_buffer = module->transient_buffer({
-    .size = track_points.size_bytes(),
-    .usage = gir::BufferUsage::Storage | gir::BufferUsage::TransferDst,
-    .name = "terrain track points",
-  });
-  module->update_buffer(
-    track_points_buffer,
-    std::span(reinterpret_cast<const u8*>(track_points.data()), track_points.size_bytes())
-  );
-
-  const auto stamps_buffer = module->transient_buffer({
-    .size = stamps.size_bytes(),
-    .usage = gir::BufferUsage::Storage | gir::BufferUsage::TransferDst,
-    .name = "terrain stamps",
-  });
-  module->update_buffer(stamps_buffer, std::span(reinterpret_cast<const u8*>(stamps.data()), stamps.size_bytes()));
-
-  const auto maps = TerrainMapValues{
-    .heightmap = module->import_image(self.heightmap.image, self.heightmap.access),
-    .ridgemap = module->import_image(self.ridgemap.image, self.ridgemap.access),
-    .normalmap = module->import_image(self.normalmap.image, self.normalmap.access),
-    .splatmap = module->import_image(self.splatmap.image, self.splatmap.access),
-    .patch_minmax = module->import_image(self.patch_minmax.image, self.patch_minmax.access),
-    .height_edit = module->import_image(self.height_edit.image, self.height_edit.access),
-    .splat_edit = module->import_image(self.splat_edit.image, self.splat_edit.access),
-    .region = region_buffer,
-    .track = track_buffer,
-    .track_points = track_points_buffer,
-    .stamps = stamps_buffer,
-  };
+  const auto maps = self.import_maps(*module);
   if (self.edits_uninitialized) {
     // alpha of the splat edits is how much a texel was painted, so it has to start at zero
     module->clear(maps.height_edit, gir::ClearValue::color(0.0f, 0.0f, 0.0f, 0.0f));
     module->clear(maps.splat_edit, gir::ClearValue::color(0.0f, 0.0f, 0.0f, 0.0f));
   }
 
-  record_terrain_generate(*module, render_context, maps, generate_settings, self.resolution);
-  record_terrain_derive(*module, render_context, maps, derive_settings, self.resolution);
-  record_terrain_minmax(*module, render_context, maps, minmax_settings, self.patch_count);
+  const auto region = filled_buffer(*module, gir::BufferUsage::Storage, GPU::TerrainRegion{}, "terrain region");
+  self.record_bake(*module, render_context, maps, region, self.resolution, self.patch_count);
 
   const auto leave_at = [&module](Texture& texture, gir::ValueId map, gir::Access rests_at) -> void {
     module->export_to(map, rests_at);
     texture.access = rests_at;
   };
-  leave_at(self.heightmap, maps.heightmap, gir::Access::ComputeSampled);
+  // painting it again has to wait for every stage of a frame that reads it
+  constexpr auto HEIGHTMAP_ACCESS = gir::Access::ComputeSampled | gir::Access::VertexSampled |
+                                    gir::Access::TessellationEvaluationSampled;
+  leave_at(self.heightmap, maps.heightmap, HEIGHTMAP_ACCESS);
   leave_at(self.ridgemap, maps.ridgemap, gir::Access::FragmentSampled);
   leave_at(self.normalmap, maps.normalmap, gir::Access::FragmentSampled);
   leave_at(self.splatmap, maps.splatmap, gir::Access::FragmentSampled);

@@ -4502,7 +4502,7 @@ auto Scene::render(
   glm::ivec2 viewport_size,
   glm::ivec2 surface_size,
   bool keyboard_focused
-) -> void {
+) -> option<RenderedView> {
   ZoneScoped;
 
   auto ri = self.get_renderer_instance();
@@ -4524,11 +4524,7 @@ auto Scene::render(
 
   // built here rather than in `runtime_update`, so a scene that ticks without rendering prepares nothing
   self.prepare_render();
-  ri->render(module, target, viewport_origin, viewport_size);
-
-  if (self.rml_view) {
-    self.rml_view->render(module, target);
-  }
+  auto view = ri->render(module, target, viewport_origin, viewport_size);
 
   self.dirty_transforms.clear();
   self.dirty_mesh_instances.clear();
@@ -4536,6 +4532,16 @@ auto Scene::render(
   self.changed_mesh_instance_indices.clear();
   self.is_gpu_meshes_changed = false;
   self.meshes_dirty = false;
+
+  return view;
+}
+
+auto Scene::render_ui(this Scene& self, gir::Module& module, gir::ValueId target) -> void {
+  ZoneScoped;
+
+  if (self.rml_view) {
+    self.rml_view->render(module, target);
+  }
 }
 
 auto Scene::get_rml_context(this const Scene& self) -> Rml::Context* {

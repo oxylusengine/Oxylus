@@ -23,6 +23,7 @@
 #include "UI/PayloadData.hpp"
 #include "UI/UI.hpp"
 #include "Utils/Log.hpp"
+#include "Utils/ViewportPasses.hpp"
 
 namespace ed = ax::NodeEditor;
 
@@ -34,6 +35,8 @@ constexpr static u64 PARTICLE_PINS_PER_NODE = 64;
 constexpr static f32 PARTICLE_LITERAL_RANGE = 1.0e6f;
 
 constexpr static u32 PARTICLE_PREVIEW_RING_SEGMENTS = 48;
+
+constexpr static f32 PARTICLE_PREVIEW_GRID_DISTANCE = 200.0f;
 
 constexpr static ParticleProgramKind PARTICLE_PROGRAM_KINDS[] = {
   ParticleProgramKind::Emitter,
@@ -1778,7 +1781,10 @@ auto ParticleEditorPanel::draw_preview(this ParticleEditorPanel& self, gir::Modu
   self.preview_scene->runtime_update(App::get_timestep());
 
   const auto render_size = glm::ivec2(static_cast<i32>(self.preview_size.x), static_cast<i32>(self.preview_size.y));
-  self.preview_scene->render(module, preview_target, {}, render_size, render_size, false);
+  const auto view = self.preview_scene->render(module, preview_target, {}, render_size, render_size, false);
+  if (view && self.preview_grid_enabled) {
+    draw_grid(module, App::get_rendercontext(), *view, PARTICLE_PREVIEW_GRID_DISTANCE, preview_target);
+  }
 
   const auto image_size = ImVec2(self.preview_size.x, self.preview_size.y);
   const auto image_cursor = ImGui::GetCursorPos();

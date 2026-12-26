@@ -464,7 +464,7 @@ public:
   auto create_vehicle(this Scene& self, flecs::entity entity, VehicleComponent& component) -> void;
   auto destroy_vehicle(this Scene& self, VehicleComponent& component) -> void;
 
-  // records the scene and its UI over the whole of `target`
+  // records the scene over the whole of `target`, without its UI. nullopt when there is no camera to look through
   auto render(
     this Scene& self,
     gir::Module& module,
@@ -473,7 +473,9 @@ public:
     glm::ivec2 viewport_size,
     glm::ivec2 surface_size,
     bool keyboard_focused = true
-  ) -> void;
+  ) -> option<RenderedView>;
+  // the UI over what `render` drew, and over whatever was drawn on top of that
+  auto render_ui(this Scene& self, gir::Module& module, gir::ValueId target) -> void;
   auto get_renderer_instance() const -> RendererInstance* { return renderer_instance.get(); }
   auto get_rml_context(this const Scene& self) -> Rml::Context*;
   auto get_rml_context_name(this const Scene& self) -> std::string_view;

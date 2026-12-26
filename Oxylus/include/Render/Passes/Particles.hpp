@@ -9,6 +9,7 @@
 
 namespace ox {
 struct LightingValues;
+struct SceneColor;
 
 // what every particle of an emitter is drawn as, instead of a billboard
 struct ParticleMesh {
@@ -83,6 +84,6 @@ auto draw_particles(
   gir::ValueId camera_buffer,
   gir::ValueId materials,
   gir::ValueId depth,
-  gir::ValueId color
+  const SceneColor& scene_color
 ) -> void;
 } // namespace ox

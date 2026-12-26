@@ -8,6 +8,8 @@
 #include "Render/GPU/Shared.hpp"
 
 namespace ox {
+struct SceneColor;
+
 // the sprites of a scene for one frame, which no light, shadow or fog reaches
 struct Sprites {
   // from the farthest to the nearest once they are uploaded
@@ -29,6 +31,18 @@ auto draw_sprites(
   gir::ValueId transforms,
   gir::ValueId materials,
   gir::ValueId depth,
-  gir::ValueId color
+  const SceneColor& scene_color
+) -> void;
+
+// writes the transform of every sprite that shows into `entity_ids`. `depth` is what `draw_sprites` left
+auto draw_sprite_ids(
+  gir::Module& module,
+  const RenderContext& render_context,
+  const Sprites& sprites,
+  gir::ValueId camera_buffer,
+  gir::ValueId transforms,
+  gir::ValueId materials,
+  gir::ValueId depth,
+  gir::ValueId entity_ids
 ) -> void;
 } // namespace ox

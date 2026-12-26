@@ -3,6 +3,7 @@ import gpu;
 import scene;
 import particles;
 import fog;
+import reactive;
 
 #include <defines.slang>
 
@@ -78,8 +79,13 @@ func vs_main(u32 vertex_index : SV_VertexID, u32 instance_id : SV_InstanceID) ->
     return output;
 }
 
+struct FragmentOutput {
+    f32x4 color : SV_Target0;
+    f32 reactive : SV_Target1;
+};
+
 [[shader("fragment")]]
-f32x4 fs_main(VOutput input) : SV_Target0 {
+func fs_main(VOutput input) -> FragmentOutput {
     let material = C.materials[input.material_index];
 
     UVGradient grad;
@@ -97,6 +103,9 @@ f32x4 fs_main(VOutput input) : SV_Target0 {
         discard;
     }
 
+    FragmentOutput output;
+    output.reactive = to_reactive(color.a);
+
     color.rgb *= color.a;
     // what lies behind is already fogged. An additive particle covers nothing, so it only loses light to the fog
     let screen_uv = input.position.xy / max(camera.resolution, f32x2(1.0));
@@ -108,5 +117,7 @@ f32x4 fs_main(VOutput input) : SV_Target0 {
         color.rgb += fog.inscatter * color.a;
     }
 
-    return color;
+    output.color = color;
+
+    return output;
 }

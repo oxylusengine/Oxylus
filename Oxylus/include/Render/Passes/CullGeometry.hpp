@@ -1,6 +1,7 @@
 #pragma once
 
 #include <gir/types.hpp>
+#include <string_view>
 
 #include "Render/Fwd.hpp"
 #include "Render/GPU/Shared.hpp"
@@ -74,6 +75,19 @@ struct CameraGeometry {
   VisibleGeometry visible = {};
 };
 
+// a bit for everything that was visible in the last frame. It only decides which of the two draws of a frame something
+// is in, so it may hold anything
+struct VisibilityBits {
+  gir::Buffer buffer = {};
+  bool is_cleared = false;
+
+  // makes room for `count` of them. False when out of memory, which is logged
+  auto create(this VisibilityBits& self, u64 count, std::string_view name) -> bool;
+  auto destroy(this VisibilityBits& self) -> void;
+  // only passes write it, so every module finds it the way culling leaves it
+  auto import(this VisibilityBits& self, gir::Module& module) -> gir::ValueId;
+};
+
 auto cull_meshes(
   gir::Module& module,
   const RenderContext& render_context,
@@ -105,9 +119,12 @@ auto cull_geometry(
 // a mip chain of the furthest depth, so one texel tells what is hidden behind everything it covers
 auto generate_hiz(gir::Module& module, RenderContext& render_context, gir::ValueId depth) -> gir::ValueId;
 
-// what was visible last frame. Drawing it first gives a depth that hides most of the rest.
-// `visibility` has a bit for every meshlet. It only decides which of the two draws one is in, so it may hold anything.
-// The shader wants an image to test against, but doesn't at this point, so `depth` is only there to be bound
+// one that hides nothing, for shaders that always test against one
+auto create_empty_hiz(gir::Module& module) -> gir::ValueId;
+
+// what was visible last frame. Drawing it first gives a depth that hides most of the rest. `visibility` has a bit for
+// every meshlet. The shader wants an image to test against, but doesn't at this point, so `depth` is only there to be
+// bound
 auto cull_early_geometry(
   gir::Module& module,
   RenderContext& render_context,

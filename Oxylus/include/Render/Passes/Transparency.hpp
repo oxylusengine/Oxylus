@@ -8,6 +8,7 @@
 
 namespace ox {
 struct LightingValues;
+struct SceneColor;
 struct SceneValues;
 struct VisBuffer;
 struct VisibleGeometry;
@@ -42,7 +43,10 @@ auto accumulate_blended_surfaces(
 
 // puts them in front of the lit scene
 auto resolve_blended_surfaces(
-  gir::Module& module, const RenderContext& render_context, const BlendedSurfaces& surfaces, gir::ValueId color
+  gir::Module& module,
+  const RenderContext& render_context,
+  const BlendedSurfaces& surfaces,
+  const SceneColor& scene_color
 ) -> void;
 
 // lights the glass and water in `refractors` and draws them over the lit scene, which they show bent, blurred and
@@ -54,16 +58,18 @@ auto draw_refractors(
   const LightingValues& lighting,
   const VisBuffer& refractors,
   gir::ValueId depth,
-  gir::ValueId color
+  const SceneColor& scene_color
 ) -> void;
 
-// for the coverage of what blends, and for what refracts and how far away that is. Only takes what its view needs
+// for the coverage of what blends, for what refracts and how far away that is, and for the `reactive` mask. Only takes
+// what its view needs, the mask is Invalid for the others
 auto draw_transparency_view(
   gir::Module& module,
   const RenderContext& render_context,
   const SceneValues& scene,
   const BlendedLayers& blended,
   const option<VisBuffer>& refractors,
+  gir::ValueId reactive,
   gir::ValueId target,
   GPU::DebugView view
 ) -> void;

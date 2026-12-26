@@ -8,6 +8,7 @@
 #include <glm/ext/vector_uint4_sized.hpp>
 #include <glm/gtc/packing.hpp>
 #include <glm/gtc/quaternion.hpp>
+#include <iterator>
 #include <utility>
 
 #include "Asset/AssetManager.hpp"
@@ -21,6 +22,9 @@
 #include "Render/Camera.hpp"
 #include "Render/Passes/AmbientOcclusion.hpp"
 #include "Render/Passes/CullGeometry.hpp"
+#include "Render/Passes/Decals.hpp"
+#include "Render/Passes/EntityIds.hpp"
+#include "Render/Passes/Terrain.hpp"
 #include "Render/Passes/Transparency.hpp"
 #include "Render/RenderContext.hpp"
 #include "Render/Renderer.hpp"
@@ -75,7 +79,8 @@ static auto to_shown_view(
     case GPU::DebugView::BakedOcclusion      :
     case GPU::DebugView::GeometricNormal     :
     case GPU::DebugView::RMVSM               :
-    case GPU::DebugView::RMVSMPointSpot      : return view;
+    case GPU::DebugView::RMVSMPointSpot      :
+    case GPU::DebugView::ReactiveMask        : return view;
     case GPU::DebugView::GTAO                : return has_ambient_occlusion ? view : GPU::DebugView::None;
     case GPU::DebugView::TransparencyCoverage: return has_blend_materials ? view : GPU::DebugView::None;
     case GPU::DebugView::Refractors          :
@@ -132,6 +137,30 @@ static auto to_gpu_fog_volume(const FogVolumeComponent& component, const glm::ma
     .noise_offset = glm::vec3(glm::mod(-drift, PERIOD)),
     .noise_frequency = noise_frequency,
     .noise_strength = std::clamp(component.noise_strength, 0.0f, 1.0f),
+  };
+}
+
+static auto to_gpu_decal(const DecalComponent& component, const glm::mat4& world) -> GPU::Decal {
+  using enum GPU::DecalFlag;
+
+  auto flags = None;
+  flags |= component.affect_albedo ? AffectAlbedo : None;
+  flags |= component.affect_normal ? AffectNormal : None;
+  flags |= component.affect_metallic_roughness ? AffectMetallicRoughness : None;
+  flags |= component.affect_emissive ? AffectEmissive : None;
+
+  const auto fade_start = std::clamp(component.angle_fade_start, 0.0f, 180.0f);
+  const auto fade_end = std::clamp(component.angle_fade_end, fade_start, 180.0f);
+  return {
+    .world_to_decal = glm::inverse(world),
+    .world_axis_z = glm::normalize(glm::vec3(world[2])),
+    .material_index = SlotMap_decode_id(static_cast<MaterialID>(component.material.payload_id())).index,
+    .opacity = std::min(component.opacity, 1.0f),
+    .angle_fade_start_cos = std::cos(glm::radians(fade_start)),
+    .angle_fade_end_cos = std::cos(glm::radians(fade_end)),
+    .depth_fade = std::clamp(component.depth_fade, 0.0f, 0.5f),
+    .flags = flags,
+    .layer_mask = component.layer_mask,
   };
 }
 
@@ -304,6 +333,18 @@ static auto create_depth(gir::Module& module, const gir::Extent3D& extent, std::
 }
 
 // cleared, so what is behind the geometry reads as nothing
+static auto create_reactive_mask(gir::Module& module, const gir::Extent3D& extent) -> gir::ValueId {
+  const auto mask = module.transient_image({
+    .extent = extent,
+    .format = gir::Format::R8Unorm,
+    .usage = gir::ImageUsage::ColorAttachment | gir::ImageUsage::Sampled | gir::ImageUsage::TransferDst,
+    .name = "reactive mask",
+  });
+  module.clear(mask, gir::ClearValue::color(0.0f, 0.0f, 0.0f, 0.0f));
+
+  return mask;
+}
+
 static auto create_visbuffer(gir::Module& module, const gir::Extent3D& extent, bool is_counting_overdraw) -> VisBuffer {
   const auto visbuffer = VisBuffer{
     .ids = create_visbuffer_ids(module, extent, "visbuffer"),
@@ -426,11 +467,75 @@ static auto draw_transparent_visbuffer(
   return visbuffer;
 }
 
+// everything opaque is in the visbuffer after it
+struct OpaqueGeometry {
+  // empty when there are no meshes
+  CameraGeometry meshes = {};
+  // Invalid without occlusion culling
+  gir::ValueId hiz = gir::ValueId::Invalid;
+};
+
+// `meshlet_visibility` is only there while occlusion is culled
+static auto draw_opaque_geometry(
+  gir::Module& module,
+  RenderContext& render_context,
+  const SceneValues& scene,
+  const option<TerrainValues>& terrain,
+  const GPU::CullCamera& cull_camera,
+  gir::ValueId meshlet_visibility,
+  const VisBuffer& visbuffer,
+  bool is_culling_occlusion,
+  bool is_counting_overdraw
+) -> OpaqueGeometry {
+  ZoneScoped;
+
+  const auto has_meshes = scene.mesh_instance_count != 0;
+  auto opaque = OpaqueGeometry{};
+  if (!is_culling_occlusion) {
+    if (has_meshes) {
+      opaque.meshes = cull_geometry(module, render_context, scene, cull_camera);
+      draw_visbuffer(module, render_context, scene, opaque.meshes.visible, visbuffer, is_counting_overdraw);
+    }
+    if (terrain) {
+      // all of it is new then, with nothing to hide it
+      module.fill_buffer(terrain->patch_visibility, 0);
+      const auto visible = cull_late_terrain(module, render_context, *terrain, cull_camera, create_empty_hiz(module));
+      draw_terrain(module, render_context, *terrain, visible, scene.camera, visbuffer);
+    }
+
+    return opaque;
+  }
+
+  if (has_meshes) {
+    opaque
+      .meshes = cull_early_geometry(module, render_context, scene, cull_camera, meshlet_visibility, visbuffer.depth);
+    draw_visbuffer(module, render_context, scene, opaque.meshes.visible, visbuffer, is_counting_overdraw);
+  }
+  if (terrain) {
+    const auto visible = cull_early_terrain(module, render_context, *terrain, cull_camera, visbuffer.depth);
+    draw_terrain(module, render_context, *terrain, visible, scene.camera, visbuffer);
+  }
+
+  opaque.hiz = generate_hiz(module, render_context, visbuffer.depth);
+  if (has_meshes) {
+    const auto visible =
+      cull_late_geometry(module, render_context, scene, cull_camera, meshlet_visibility, opaque.hiz, opaque.meshes);
+    draw_visbuffer(module, render_context, scene, visible, visbuffer, is_counting_overdraw);
+  }
+  if (terrain) {
+    const auto visible = cull_late_terrain(module, render_context, *terrain, cull_camera, opaque.hiz);
+    draw_terrain(module, render_context, *terrain, visible, scene.camera, visbuffer);
+  }
+
+  return opaque;
+}
+
 static auto decode_visbuffer(
   gir::Module& module,
   const RenderContext& render_context,
   const SceneValues& scene,
   const VisBuffer& visbuffer,
+  const DecalValues& decals,
   const GBuffer& gbuffer
 ) -> void {
   ZoneScoped;
@@ -450,7 +555,9 @@ static auto decode_visbuffer(
        {scene.mesh_instances, gir::Access::FragmentRead},
        {scene.transforms, gir::Access::FragmentRead},
        {scene.previous_transforms, gir::Access::FragmentRead},
-       {scene.materials, gir::Access::FragmentRead}}
+       {scene.materials, gir::Access::FragmentRead},
+       {decals.decals, gir::Access::FragmentRead},
+       {decals.tiles, gir::Access::FragmentRead}}
     )
     .with_name("visbuffer decode")
     .bind_graphics_pipeline(render_context.pipeline("visbuffer_decode"))
@@ -464,8 +571,9 @@ static auto decode_visbuffer(
     .bind_buffer(0, 5, scene.previous_transforms)
     .bind_buffer(0, 6, scene.materials)
     .bind_image(0, 7, visbuffer.ids)
-    // no decals yet, null lists of none
-    .push_constants(PushConstants(0_u64, 0_u64, 0_u32))
+    .push_constant_address(0, decals.decals)
+    .push_constant_address(8, decals.tiles)
+    .push_constants_at(16, decals.count)
     .draw(3, 1)
     .end_rendering();
 }
@@ -532,9 +640,10 @@ RendererInstance::~RendererInstance() {
   render_context.free(transforms_buffer);
   render_context.free(previous_transforms_buffer);
   render_context.free(exposure_buffer);
-  render_context.free(meshlet_visibility_buffer);
   render_context.free(sprites.buffer);
   render_context.free(debug_shapes.buffer);
+  meshlet_visibility.destroy();
+  patch_visibility.destroy();
   particles.destroy();
   shadow_maps.destroy();
   skinning.destroy();
@@ -808,12 +917,36 @@ auto RendererInstance::update_ambient_occlusion(this RendererInstance& self, con
   };
 }
 
+auto RendererInstance::update_upscaler(this RendererInstance& self, const RendererCVar& cvar) -> void {
+  ZoneScoped;
+
+  self.upscaler = nullopt;
+  const auto backend = static_cast<UpscalerBackend>(
+    std::clamp(cvar.cvar_upscaler_backend.get(), 0, static_cast<i32>(UpscalerBackend::Count) - 1)
+  );
+  // it only knows colors, so it would lose what shows through the background
+  if (backend == UpscalerBackend::None || cvar.cvar_transparent_background.as_bool()) {
+    return;
+  }
+
+  self.upscaler = UpscalerSettings{
+    .backend = backend,
+    .quality = static_cast<UpscalerQuality>(
+      std::clamp(cvar.cvar_upscaler_quality.get(), 0, static_cast<i32>(UpscalerQuality::Count) - 1)
+    ),
+    .sharpness = std::clamp(cvar.cvar_upscaler_sharpness.get(), 0.0f, 1.0f),
+    .is_jittering = !cvar.cvar_upscaler_disable_jitter.as_bool(),
+    .debug_view = static_cast<u32>(std::max(cvar.cvar_upscaler_debug_view.get(), 0)),
+  };
+}
+
 auto RendererInstance::update_post_process(this RendererInstance& self, const RendererCVar& cvar) -> void {
   ZoneScoped;
 
   self.post_process = PostProcess{
     .exposure = cvar.cvar_exposure.get(),
-    .has_fxaa = cvar.cvar_fxaa_enable.as_bool(),
+    // the upscaler already smooths edges, and FXAA would only smear what it returns
+    .has_fxaa = cvar.cvar_fxaa_enable.as_bool() && !self.upscaler,
     .is_background_transparent = cvar.cvar_transparent_background.as_bool(),
   };
   self.scene.world.each([&self](const TonemappingComponent& component) -> void {
@@ -1053,29 +1186,11 @@ auto RendererInstance::update_occlusion_culling(this RendererInstance& self, con
   ZoneScoped;
 
   // a frozen frustum looks from another place than the depth it would be tested against
-  self.is_culling_occlusion = self.has_geometry && cvar.cvar_culling_occlusion.as_bool() &&
+  self.is_culling_occlusion = (self.has_geometry || self.has_terrain) && cvar.cvar_culling_occlusion.as_bool() &&
                               !cvar.cvar_freeze_culling_frustum.as_bool();
-  const auto size = ox::align_up(static_cast<u64>(self.max_meshlet_instance_count), 32_u64) / 8;
-  if (!self.is_culling_occlusion || self.meshlet_visibility_buffer.size >= size) {
-    return;
+  if (self.is_culling_occlusion && self.has_geometry) {
+    self.is_culling_occlusion = self.meshlet_visibility.create(self.max_meshlet_instance_count, "meshlet visibility");
   }
-
-  auto& render_context = App::get_rendercontext();
-  const auto grown = render_context.allocator().allocate_buffer({
-    .size = std::max(size, self.meshlet_visibility_buffer.size * 2),
-    .usage = gir::BufferUsage::Storage | gir::BufferUsage::TransferDst,
-    .location = gir::MemoryLocation::GpuOnly,
-    .name = "meshlet visibility",
-  });
-  if (!grown) {
-    OX_LOG_ERROR("Failed to allocate the meshlet visibility buffer ({}).", gir::to_string(grown.error()));
-    self.is_culling_occlusion = false;
-    return;
-  }
-
-  render_context.free(self.meshlet_visibility_buffer);
-  self.meshlet_visibility_buffer = *grown;
-  self.is_meshlet_visibility_cleared = false;
 }
 
 auto RendererInstance::update_contact_shadows(this RendererInstance& self, const RendererCVar& cvar) -> void {
@@ -1085,7 +1200,7 @@ auto RendererInstance::update_contact_shadows(this RendererInstance& self, const
   const auto length = cvar.cvar_contact_shadows_length.get();
   const auto thickness = cvar.cvar_contact_shadows_thickness.get();
   const auto is_enabled = cvar.cvar_contact_shadows_enabled.as_bool() && length > 0.0f && thickness > 0.0f;
-  if (!is_enabled || !self.camera || !self.has_geometry) {
+  if (!is_enabled || !self.camera || (!self.has_geometry && !self.has_terrain)) {
     return;
   }
 
@@ -1129,6 +1244,66 @@ auto RendererInstance::update_shadows(
   self.shadow_maps.assign_slots(self.lighting);
   self.shadow_maps.set_changes(info.dirty_mesh_instance_indices, info.removed_mesh_bounds);
   self.shadow_maps.is_stale |= cvar.cvar_vsm_force_invalidate.as_bool();
+}
+
+auto RendererInstance::update_decals(this RendererInstance& self) -> void {
+  ZoneScoped;
+
+  self.decals.clear();
+  if (!self.camera) {
+    return;
+  }
+
+  // which an orthographic camera doesn't have
+  auto frustum = option<Frustum>();
+  if (is_perspective(*self.camera)) {
+    const auto& component = self.scene.world.entity(self.camera_entity).get<CameraComponent>();
+    frustum = Camera::get_frustum(component, component.position);
+  }
+  struct VisibleDecal {
+    i32 sort_order = 0;
+    flecs::entity_t entity = 0;
+    GPU::Decal decal = {};
+  };
+  auto visible = std::vector<VisibleDecal>{};
+  self.scene.world.each(
+    [&self, &frustum, &visible](flecs::entity entity, const TransformComponent&, const DecalComponent& decal) -> void {
+      if (decal.opacity <= 0.0f || decal.layer_mask == 0 || !decal.material.is_loaded()) {
+        return;
+      }
+
+      // a flat box has no inside
+      const auto world = self.scene.get_resolved_world_transform(entity);
+      if (std::abs(glm::determinant(glm::mat3(world))) < 1e-8f) {
+        return;
+      }
+
+      const auto bounds = AABB(glm::vec3(-0.5f), glm::vec3(0.5f)).get_transformed(world);
+      if (frustum && !bounds.is_on_frustum(*frustum)) {
+        return;
+      }
+
+      visible.push_back({
+        .sort_order = decal.sort_order,
+        .entity = entity.id(),
+        .decal = to_gpu_decal(decal, world),
+      });
+    }
+  );
+
+  // by entity when the order says nothing, so they don't swap places from one frame to the next
+  std::ranges::sort(visible, {}, [](const VisibleDecal& decal) -> std::pair<i32, flecs::entity_t> {
+    return {decal.sort_order, decal.entity};
+  });
+  if (visible.size() > GPU::MAX_DECALS) {
+    if (!self.has_warned_decal_limit) {
+      OX_LOG_WARN("{} decals are in view, only the lowest {} are drawn.", visible.size(), GPU::MAX_DECALS);
+      self.has_warned_decal_limit = true;
+    }
+
+    visible.resize(GPU::MAX_DECALS);
+  }
+  std::ranges::transform(visible, std::back_inserter(self.decals), &VisibleDecal::decal);
 }
 
 auto RendererInstance::update_sprites(this RendererInstance& self) -> void {
@@ -1342,6 +1517,7 @@ auto RendererInstance::update(
   self.update_lighting(cvar);
   self.update_fog();
   self.update_ambient_occlusion(cvar);
+  self.update_upscaler(cvar);
   self.update_post_process(cvar);
   self.update_lens_effects();
   self.mesh_instance_count = info.mesh_instance_count;
@@ -1352,6 +1528,12 @@ auto RendererInstance::update(
   self.is_uploaded = self.upload_scene(info);
   self.has_geometry = self.is_uploaded && info.mesh_instance_count != 0 && info.max_meshlet_instance_count != 0 &&
                       !App::mod<Renderer>().materials_buffer.is_null();
+  const auto* terrain = self.scene.terrain.get();
+  self.has_terrain = terrain != nullptr && terrain->is_baked() && !App::mod<Renderer>().materials_buffer.is_null() &&
+                     self.patch_visibility.create(
+                       static_cast<u64>(terrain->patch_count.x) * terrain->patch_count.y,
+                       "terrain patch visibility"
+                     );
   self.has_blend_materials = self.has_geometry && App::mod<Renderer>().blend_material_count != 0;
   self.has_refractor_materials = self.has_geometry && App::mod<Renderer>().refractor_material_count != 0;
   self.debug_view = to_shown_view(
@@ -1363,37 +1545,144 @@ auto RendererInstance::update(
   self.update_occlusion_culling(cvar);
   self.update_contact_shadows(cvar);
   self.update_shadows(info, cvar);
+  self.update_decals();
   self.update_sprites();
   self.update_particles(cvar);
   self.update_debug_shapes(cvar);
 }
 
+auto RendererInstance::prepare_camera(this RendererInstance& self, glm::uvec2 target_size) -> GPU::Camera {
+  ZoneScoped;
+
+  auto camera = *self.camera;
+  camera.resolution = target_size;
+  // a debug view is about single pixels
+  self.lighting.is_upscaled = false;
+  if (self.upscaler && self.debug_view == GPU::DebugView::None) {
+    const auto render_size = upscaler_render_extent(target_size, self.upscaler->quality);
+    self.lighting.is_upscaled = self.upscaler_history.prepare(render_size, target_size, self.is_camera_cut);
+    if (self.lighting.is_upscaled) {
+      camera.resolution = render_size;
+      camera.texture_mip_bias = upscaler_mip_bias(render_size, target_size);
+      camera.temporalaa_jitter_prev = self.upscaler_history.jitter;
+      if (self.upscaler->is_jittering) {
+        const auto phase_count = upscaler_jitter_phase_count(render_size.x, target_size.x);
+        camera.temporalaa_jitter = upscaler_jitter_offset(self.upscaler_history.frame_count, phase_count);
+      }
+    }
+  }
+
+  if (camera.fog.volumetric_distance > 0.0f && !self.fog_history.create(glm::uvec2(camera.resolution))) {
+    // what doesn't need any memory covers all of it instead
+    camera.fog.volumetric_distance = 0.0f;
+  }
+
+  return camera;
+}
+
 auto RendererInstance::render(
   this RendererInstance& self, gir::Module& module, gir::ValueId target, glm::ivec2, glm::ivec2 viewport_size
-) -> void {
+) -> option<RenderedView> {
   ZoneScoped;
 
   self.viewport_size = viewport_size;
 
   module.clear(target, gir::ClearValue::color(0.0f, 0.0f, 0.0f, 1.0f));
   if (!self.camera) {
-    return;
+    return nullopt;
   }
 
-  const auto extent = module.image_info(target).extent;
-  auto camera = *self.camera;
-  camera.resolution = glm::vec2(extent.width, extent.height);
-  if (camera.fog.volumetric_distance > 0.0f && !self.fog_history.create({extent.width, extent.height})) {
-    // what doesn't need any memory covers all of it instead
-    camera.fog.volumetric_distance = 0.0f;
-  }
-
+  auto& render_context = App::get_rendercontext();
+  const auto target_extent = module.image_info(target).extent;
+  const auto camera = self.prepare_camera({target_extent.width, target_extent.height});
+  const auto extent = gir::Extent3D{static_cast<u32>(camera.resolution.x), static_cast<u32>(camera.resolution.y), 1};
   const auto camera_buffer = filled_buffer(module, gir::BufferUsage::Uniform, camera, "camera");
   const auto visbuffer = create_visbuffer(module, extent, self.debug_view == GPU::DebugView::Overdraw);
-  self.draw_scene(module, camera, camera_buffer, visbuffer, target);
-  if (!self.debug_shapes.ranges.empty()) {
-    draw_debug_shapes(module, App::get_rendercontext(), self.debug_shapes, camera_buffer, visbuffer.depth, target);
+  auto view = RenderedView{.camera = camera_buffer, .depth = visbuffer.depth, .scene_depth = visbuffer.depth};
+  self.draw_scene(module, camera, camera_buffer, visbuffer, target, view);
+  if (extent != target_extent) {
+    view.depth = upscale_depth(module, render_context, view.scene_depth, target_extent);
   }
+  if (!self.debug_shapes.ranges.empty()) {
+    draw_debug_shapes(module, render_context, self.debug_shapes, camera_buffer, view.depth, target);
+  }
+
+  return view;
+}
+
+auto RendererInstance::draw_entity_ids(this RendererInstance& self, gir::Module& module, const RenderedView& view)
+  -> gir::ValueId {
+  ZoneScoped;
+
+  auto& render_context = App::get_rendercontext();
+  auto surfaces = ankerl::svector<VisBuffer, 3>{};
+  if (view.opaque) {
+    surfaces.push_back(*view.opaque);
+  }
+  if (view.refractors) {
+    surfaces.push_back(*view.refractors);
+  }
+  if (view.blend_surfaces) {
+    surfaces.push_back(*view.blend_surfaces);
+  } else if (view.blend) {
+    surfaces.push_back(draw_transparent_visbuffer(module, render_context, view.scene, *view.blend, *view.opaque));
+  }
+
+  const auto extent = module.image_info(view.scene_depth).extent;
+  const auto entity_ids = resolve_entity_ids(module, render_context, surfaces, view.terrain_transform_index, extent);
+  if (view.has_sprites) {
+    draw_sprite_ids(
+      module,
+      render_context,
+      self.sprites,
+      view.camera,
+      module.import_buffer(self.transforms_buffer, gir::Access::MemoryRead),
+      module.import_buffer(App::mod<Renderer>().materials_buffer, gir::Access::MemoryRead),
+      view.scene_depth,
+      entity_ids
+    );
+  }
+
+  return entity_ids;
+}
+
+auto RendererInstance::prepare_scene(this RendererInstance& self, gir::Module& module, gir::ValueId camera_buffer)
+  -> SceneValues {
+  ZoneScoped;
+
+  const auto materials = module.import_buffer(App::mod<Renderer>().materials_buffer, gir::Access::MemoryRead);
+  if (!self.has_geometry) {
+    // who looks for a mesh behind a pixel binds these, even if there is only terrain
+    const auto nothing = uploaded_buffer(module, std::span<const GPU::Mesh>(), "no meshes");
+    return {
+      .camera = camera_buffer,
+      .meshes = nothing,
+      .mesh_instances = nothing,
+      .skinned_vertices = nothing,
+      .transforms = nothing,
+      .previous_transforms = nothing,
+      .materials = materials,
+    };
+  }
+
+  const auto mesh_instances = module.import_buffer(self.mesh_instances_buffer, gir::Access::MemoryRead);
+  auto values = SceneValues{
+    .camera = camera_buffer,
+    .meshes = module.import_buffer(self.meshes_buffer, gir::Access::MemoryRead),
+    .mesh_instances = copy_mesh_instances(module, mesh_instances, self.mesh_instance_count, "view mesh instances"),
+    .transforms = module.import_buffer(self.transforms_buffer, gir::Access::MemoryRead),
+    .previous_transforms = module.import_buffer(self.previous_transforms_buffer, gir::Access::MemoryRead),
+    .materials = materials,
+    .mesh_instance_count = self.mesh_instance_count,
+    .max_meshlet_instance_count = self.max_meshlet_instance_count,
+    .has_blend_materials = self.has_blend_materials,
+    .has_refractor_materials = self.has_refractor_materials,
+  };
+  values.skinned_vertices = self.skinning.vertex_count != 0
+                              ? skin_vertices(module, App::get_rendercontext(), self.skinning, values)
+                              : values.meshes;
+
+  return values;
 }
 
 auto RendererInstance::draw_scene(
@@ -1402,7 +1691,8 @@ auto RendererInstance::draw_scene(
   const GPU::Camera& camera,
   gir::ValueId camera_buffer,
   VisBuffer visbuffer,
-  gir::ValueId target
+  gir::ValueId target,
+  RenderedView& view
 ) -> void {
   ZoneScoped;
 
@@ -1411,14 +1701,16 @@ auto RendererInstance::draw_scene(
   const auto is_refractor_view = self.debug_view == GPU::DebugView::Refractors ||
                                  self.debug_view == GPU::DebugView::RefractorDepth;
   const auto is_lit = self.debug_view == GPU::DebugView::None ||
-                      self.debug_view == GPU::DebugView::TransparencyCoverage;
-  // without geometry there is still a sky, but no debug view of it
-  if (!self.has_geometry && !is_lit) {
+                      self.debug_view == GPU::DebugView::TransparencyCoverage ||
+                      self.debug_view == GPU::DebugView::ReactiveMask;
+  // without surfaces there is still a sky, but no debug view of it
+  const auto has_surfaces = self.has_geometry || self.has_terrain;
+  if (!has_surfaces && !is_lit) {
     return;
   }
 
   auto& render_context = App::get_rendercontext();
-  const auto extent = module.image_info(target).extent;
+  const auto extent = module.image_info(visbuffer.depth).extent;
   const auto is_counting_overdraw = self.debug_view == GPU::DebugView::Overdraw;
   const auto has_volumetric_fog = camera.fog.volumetric_distance > 0.0f;
   const auto gbuffer = create_gbuffer(module, extent);
@@ -1431,51 +1723,57 @@ auto RendererInstance::draw_scene(
   auto blend = option<VisibleGeometry>();
   auto shadows = option<ShadowValues>();
   auto ambient_occlusion = gir::ValueId::Invalid;
-  if (self.has_geometry) {
-    const auto mesh_instances = module.import_buffer(self.mesh_instances_buffer, gir::Access::MemoryRead);
-    scene = SceneValues{
-      .camera = camera_buffer,
-      .meshes = module.import_buffer(self.meshes_buffer, gir::Access::MemoryRead),
-      .mesh_instances = copy_mesh_instances(module, mesh_instances, self.mesh_instance_count, "view mesh instances"),
-      .transforms = module.import_buffer(self.transforms_buffer, gir::Access::MemoryRead),
-      .previous_transforms = module.import_buffer(self.previous_transforms_buffer, gir::Access::MemoryRead),
-      .materials = module.import_buffer(App::mod<Renderer>().materials_buffer, gir::Access::MemoryRead),
-      .mesh_instance_count = self.mesh_instance_count,
-      .max_meshlet_instance_count = self.max_meshlet_instance_count,
-      .has_blend_materials = self.has_blend_materials,
-      .has_refractor_materials = self.has_refractor_materials,
-    };
-    scene.skinned_vertices = self.skinning.vertex_count != 0
-                               ? skin_vertices(module, render_context, self.skinning, scene)
-                               : scene.meshes;
+  if (has_surfaces) {
+    scene = self.prepare_scene(module, camera_buffer);
     auto cull_camera = self.cull_camera;
     cull_camera.resolution = camera.resolution;
+    cull_camera.jitter = camera.temporalaa_jitter;
+    cull_camera.texture_mip_bias = camera.texture_mip_bias;
     cull_camera.mesh_instance_count = scene.mesh_instance_count;
     cull_camera.meshlet_instance_capacity = scene.max_meshlet_instance_count;
 
-    auto opaque = CameraGeometry{};
-    auto hiz = gir::ValueId::Invalid;
-    if (self.is_culling_occlusion) {
-      // only passes write it, so every module finds it the way culling leaves it
-      const auto visibility = module.import_buffer(self.meshlet_visibility_buffer, gir::Access::ComputeRW);
-      if (!self.is_meshlet_visibility_cleared) {
-        module.fill_buffer(visibility, 0);
-        self.is_meshlet_visibility_cleared = true;
+    auto terrain = option<TerrainValues>();
+    if (self.has_terrain) {
+      const auto* layer = self.scene.terrain_entity.try_get<LayerComponent>();
+      const auto layer_mask = static_cast<u32>(layer != nullptr ? layer->layer : LayerComponent{}.layer);
+      const auto visibility = self.patch_visibility.import(module);
+      terrain = prepare_terrain(
+        module,
+        render_context,
+        *self.scene.terrain,
+        static_cast<f32>(get_time_step(self.scene)),
+        layer_mask,
+        visibility
+      );
+      if (const auto transform_id = self.scene.get_entity_transform_id(self.scene.terrain_entity)) {
+        view.terrain_transform_index = SlotMap_decode_id(*transform_id).index;
       }
-
-      opaque = cull_early_geometry(module, render_context, scene, cull_camera, visibility, visbuffer.depth);
-      draw_visbuffer(module, render_context, scene, opaque.visible, visbuffer, is_counting_overdraw);
-      hiz = generate_hiz(module, render_context, visbuffer.depth);
-      const auto late = cull_late_geometry(module, render_context, scene, cull_camera, visibility, hiz, opaque);
-      draw_visbuffer(module, render_context, scene, late, visbuffer, is_counting_overdraw);
-    } else {
-      opaque = cull_geometry(module, render_context, scene, cull_camera);
-      draw_visbuffer(module, render_context, scene, opaque.visible, visbuffer, is_counting_overdraw);
     }
-    visbuffer.meshlet_instances = opaque.meshes.meshlet_instances;
-    visbuffer.mesh_instances = scene.mesh_instances;
 
-    decode_visbuffer(module, render_context, scene, visbuffer, gbuffer);
+    const auto is_testing_meshlets = self.is_culling_occlusion && self.has_geometry;
+    const auto opaque = draw_opaque_geometry(
+      module,
+      render_context,
+      scene,
+      terrain,
+      cull_camera,
+      is_testing_meshlets ? self.meshlet_visibility.import(module) : gir::ValueId::Invalid,
+      visbuffer,
+      self.is_culling_occlusion,
+      is_counting_overdraw
+    );
+    visbuffer.meshlet_instances = self.has_geometry ? opaque.meshes.meshes.meshlet_instances : scene.meshes;
+    visbuffer.mesh_instances = scene.mesh_instances;
+    view.scene = scene;
+    view.opaque = visbuffer;
+
+    const auto decals = cull_decals(module, render_context, self.decals, camera_buffer, visbuffer.depth);
+    if (self.has_geometry) {
+      decode_visbuffer(module, render_context, scene, visbuffer, decals, gbuffer);
+    }
+    if (terrain) {
+      decode_terrain(module, render_context, *terrain, scene, visbuffer, decals, gbuffer);
+    }
     const auto is_gbuffer_view = !is_lit && !is_shadow_view && !is_refractor_view;
     if (self.ambient_occlusion && (!is_gbuffer_view || self.debug_view == GPU::DebugView::GTAO)) {
       ambient_occlusion = generate_ambient_occlusion(
@@ -1501,19 +1799,37 @@ auto RendererInstance::draw_scene(
         render_context,
         scene,
         cull_camera,
-        hiz,
-        opaque,
+        opaque.hiz,
+        opaque.meshes,
         GPU::MaterialClass::Refractor
       );
       refractors = draw_transparent_visbuffer(module, render_context, scene, visible, visbuffer);
+      view.refractors = refractors;
     }
     if (is_refractor_view) {
-      draw_transparency_view(module, render_context, scene, {}, refractors, target, self.debug_view);
+      draw_transparency_view(
+        module,
+        render_context,
+        scene,
+        {},
+        refractors,
+        gir::ValueId::Invalid,
+        target,
+        self.debug_view
+      );
       return;
     }
     if (scene.has_blend_materials) {
-      blend =
-        cull_transparent_geometry(module, render_context, scene, cull_camera, hiz, opaque, GPU::MaterialClass::Blend);
+      blend = cull_transparent_geometry(
+        module,
+        render_context,
+        scene,
+        cull_camera,
+        opaque.hiz,
+        opaque.meshes,
+        GPU::MaterialClass::Blend
+      );
+      view.blend = blend;
     }
 
     if (has_volumetric_fog) {
@@ -1525,12 +1841,13 @@ auto RendererInstance::draw_scene(
         transparent_surfaces.push_back(*refractors);
       }
       if (blend) {
-        transparent_surfaces.push_back(draw_transparent_visbuffer(module, render_context, scene, *blend, visbuffer));
+        view.blend_surfaces = draw_transparent_visbuffer(module, render_context, scene, *blend, visbuffer);
+        transparent_surfaces.push_back(*view.blend_surfaces);
       }
       auto shadow_scene = scene;
       shadow_scene.mesh_instances = copy_mesh_instances(
         module,
-        mesh_instances,
+        module.import_buffer(self.mesh_instances_buffer, gir::Access::MemoryRead),
         self.mesh_instance_count,
         "shadow mesh instances"
       );
@@ -1593,7 +1910,8 @@ auto RendererInstance::draw_scene(
     );
   }
 
-  const auto color = draw_lighting(
+  auto scene_color = SceneColor{.reactive = create_reactive_mask(module, extent)};
+  scene_color.color = draw_lighting(
     module,
     render_context,
     self.lighting,
@@ -1605,7 +1923,7 @@ auto RendererInstance::draw_scene(
     ambient_occlusion
   );
   if (has_volumetric_fog || camera.fog.density > 0.0f) {
-    draw_fog(module, render_context, lighting, camera_buffer, visbuffer.depth, color);
+    draw_fog(module, render_context, lighting, camera_buffer, visbuffer.depth, scene_color.color);
   }
 
   auto blended = BlendedLayers{};
@@ -1620,23 +1938,42 @@ auto RendererInstance::draw_scene(
       refractors ? refractors->depth : gir::ValueId::Invalid
     );
     if (self.debug_view == GPU::DebugView::TransparencyCoverage) {
-      draw_transparency_view(module, render_context, scene, blended, refractors, target, self.debug_view);
+      draw_transparency_view(
+        module,
+        render_context,
+        scene,
+        blended,
+        refractors,
+        gir::ValueId::Invalid,
+        target,
+        self.debug_view
+      );
       return;
     }
 
-    resolve_blended_surfaces(module, render_context, blended.back, color);
+    resolve_blended_surfaces(module, render_context, blended.back, scene_color);
   }
   if (refractors) {
-    draw_refractors(module, render_context, scene, lighting, *refractors, visbuffer.depth, color);
+    draw_refractors(module, render_context, scene, lighting, *refractors, visbuffer.depth, scene_color);
     if (blend) {
-      resolve_blended_surfaces(module, render_context, blended.front, color);
+      resolve_blended_surfaces(module, render_context, blended.front, scene_color);
     }
   }
 
   if (!self.sprites.sprites.empty()) {
     const auto transforms = module.import_buffer(self.transforms_buffer, gir::Access::MemoryRead);
     const auto materials = module.import_buffer(App::mod<Renderer>().materials_buffer, gir::Access::MemoryRead);
-    draw_sprites(module, render_context, self.sprites, camera_buffer, transforms, materials, visbuffer.depth, color);
+    draw_sprites(
+      module,
+      render_context,
+      self.sprites,
+      camera_buffer,
+      transforms,
+      materials,
+      visbuffer.depth,
+      scene_color
+    );
+    view.has_sprites = true;
   }
   if (!self.particles.emitters.empty()) {
     const auto materials = module.import_buffer(App::mod<Renderer>().materials_buffer, gir::Access::MemoryRead);
@@ -1650,8 +1987,12 @@ auto RendererInstance::draw_scene(
       camera_buffer,
       materials,
       visbuffer.depth,
-      color
+      scene_color
     );
+  }
+  if (self.debug_view == GPU::DebugView::ReactiveMask) {
+    draw_transparency_view(module, render_context, scene, {}, nullopt, scene_color.reactive, target, self.debug_view);
+    return;
   }
 
   auto exposure = gir::ValueId::Invalid;
@@ -1660,10 +2001,25 @@ auto RendererInstance::draw_scene(
     const auto delta_time = static_cast<f32>(App::get_timestep().get_seconds());
     const auto adaptation = self.is_camera_cut ? 1.0f
                                                : 1.0f - std::exp(-self.eye_adaptation->adaptation_speed * delta_time);
-    exposure = adapt_exposure(module, render_context, color, self.exposure_buffer, *self.eye_adaptation, adaptation);
+    exposure =
+      adapt_exposure(module, render_context, scene_color.color, self.exposure_buffer, *self.eye_adaptation, adaptation);
   } else {
     const auto fixed = GPU::HistogramLuminance{.exposure = self.post_process.exposure};
     exposure = filled_buffer(module, gir::BufferUsage::Uniform, fixed, "fixed exposure");
+  }
+
+  // what follows is about the finished picture
+  auto color = scene_color.color;
+  if (self.lighting.is_upscaled) {
+    color = upscale(
+      module,
+      render_context,
+      self.upscaler_history,
+      *self.upscaler,
+      camera,
+      {.scene = scene_color, .depth = visbuffer.depth, .velocity = gbuffer.velocity, .exposure = exposure},
+      static_cast<f32>(App::get_timestep().get_seconds())
+    );
   }
 
   auto bloom = gir::ValueId::Invalid;

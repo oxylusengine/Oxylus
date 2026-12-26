@@ -1,6 +1,7 @@
 import common;
 
 import scene;
+import reactive;
 
 struct PushConstants {
   Material* materials;
@@ -14,6 +15,7 @@ struct VOutput {
   f32x4 position : SV_Position;
   f32x2 uv;
   u32 material_index;
+  u32 transform_id;
 };
 
 // six vertices for every sprite
@@ -46,12 +48,12 @@ VOutput vs_main(u32 vertex_id : SV_VertexID) {
   );
   output.uv = frame_uv * material.get_uv_size() + material.get_uv_offset();
   output.material_index = material_index;
+  output.transform_id = input.transform_id;
 
   return output;
 }
 
-[[shader("fragment")]]
-f32x4 fs_main(VOutput input) : SV_Target0 {
+f32x4 sample_color(VOutput input) {
   const Material material = C.materials[input.material_index];
 
   UVGradient grad;
@@ -67,3 +69,26 @@ f32x4 fs_main(VOutput input) : SV_Target0 {
 
   return color;
 }
+
+struct FragmentOutput {
+  f32x4 color : SV_Target0;
+  f32 reactive : SV_Target1;
+};
+
+[[shader("fragment")]]
+FragmentOutput fs_main(VOutput input) {
+  FragmentOutput output;
+  output.color = sample_color(input);
+  output.reactive = to_reactive(output.color.a);
+
+  return output;
+}
+
+// which transform it is instead of what it looks like
+[[shader("fragment")]]
+u32 fs_entity_ids(VOutput input) : SV_Target0 {
+  sample_color(input);
+
+  return input.transform_id;
+}
+

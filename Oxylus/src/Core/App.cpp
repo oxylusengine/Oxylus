@@ -149,6 +149,7 @@ auto App::render_scene(this App& self, Scene& scene, std::function<auto()->void>
   });
   const auto size = glm::ivec2(extent.width, extent.height);
   scene.render(*module, image, {}, size, size, true);
+  scene.render_ui(*module, image);
 
   if (self.registry.has<ImGuiRenderer>()) {
     auto& imgui = self.registry.get<ImGuiRenderer>();

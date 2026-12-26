@@ -102,10 +102,14 @@ func fs_main(
 
     var color = f32x3(0.0, 0.0, 0.0);
     let vis = VisBufferData(texel);
-    let meshlet_instance = params.meshlet_instances[vis.meshlet_instance_index];
-    let mesh_instance = params.mesh_instances[meshlet_instance.mesh_instance_index];
-    var mesh = params.meshes[mesh_instance.mesh_index];
-    mesh.apply_skin(mesh_instance);
+    // terrain has neither
+    MeshInstance mesh_instance = {};
+    Mesh mesh = {};
+    if (!is_terrain(texel)) {
+        mesh_instance = params.mesh_instances[params.meshlet_instances[vis.meshlet_instance_index].mesh_instance_index];
+        mesh = params.meshes[mesh_instance.mesh_index];
+        mesh.apply_skin(mesh_instance);
+    }
 
     switch (debug_view) {
         case DebugView::Triangles: {

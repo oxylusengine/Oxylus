@@ -8,6 +8,7 @@
 
 #include "Core/App.hpp"
 #include "Render/Passes/Lighting.hpp"
+#include "Render/Passes/Upscale.hpp"
 #include "Render/RenderContext.hpp"
 #include "Render/Utils/FilledBuffer.hpp"
 #include "Render/Utils/PushConstants.hpp"
@@ -312,13 +313,14 @@ static auto draw_billboards(
   gir::ValueId camera_buffer,
   gir::ValueId materials,
   gir::ValueId depth,
-  gir::ValueId color
+  const SceneColor& scene_color
 ) -> void {
   ZoneScoped;
 
   module //
     .begin_rendering(
-      {{color, gir::Access::ColorRW},
+      {{scene_color.color, gir::Access::ColorRW},
+       {scene_color.reactive, gir::Access::ColorRW},
        {depth, gir::Access::DepthStencilRead | gir::Access::FragmentSampled},
        {values.draw_command, gir::Access::IndirectRead},
        {values.order, gir::Access::VertexRead},
@@ -332,6 +334,7 @@ static auto draw_billboards(
     .bind_graphics_pipeline(render_context.pipeline("particle_billboard"))
     .set_depth(PARTICLE_DEPTH)
     .set_color_blend(0, gir::BlendPreset::PremultipliedAlphaBlend)
+    .set_color_blend(1, REACTIVE_BLEND)
     .set_viewport(0, gir::Rect2DSpec::framebuffer())
     .set_scissor(0, gir::Rect2DSpec::framebuffer())
     .bind_buffer(0, 0, values.order)
@@ -355,7 +358,7 @@ static auto draw_meshes(
   gir::ValueId camera_buffer,
   gir::ValueId materials,
   gir::ValueId depth,
-  gir::ValueId color
+  const SceneColor& scene_color
 ) -> void {
   ZoneScoped;
 
@@ -369,7 +372,8 @@ static auto draw_meshes(
 
   const auto meshes_buffer = uploaded_buffer<GPU::Mesh>(module, gpu_meshes, "particle meshes");
   auto accesses = ankerl::svector<gir::ResourceAccess, 16>{
-    {color, gir::Access::ColorRW},
+    {scene_color.color, gir::Access::ColorRW},
+    {scene_color.reactive, gir::Access::ColorRW},
     {depth, gir::Access::DepthStencilRead},
     {values.mesh_draw_commands, gir::Access::IndirectRead},
     {values.order, gir::Access::VertexRead},
@@ -391,6 +395,7 @@ static auto draw_meshes(
                 .set_depth(PARTICLE_DEPTH)
                 .set_rasterization({.cull_mode = gir::CullMode::Back})
                 .set_color_blend(0, gir::BlendPreset::PremultipliedAlphaBlend)
+                .set_color_blend(1, REACTIVE_BLEND)
                 .set_viewport(0, gir::Rect2DSpec::framebuffer())
                 .set_scissor(0, gir::Rect2DSpec::framebuffer())
                 .bind_buffer(0, 0, values.order)
@@ -419,12 +424,12 @@ auto draw_particles(
   gir::ValueId camera_buffer,
   gir::ValueId materials,
   gir::ValueId depth,
-  gir::ValueId color
+  const SceneColor& scene_color
 ) -> void {
   ZoneScoped;
 
   // even when every emitter draws meshes, the next frame counts on this being the last use of the particles
-  draw_billboards(module, render_context, values, lighting.froxels, camera_buffer, materials, depth, color);
+  draw_billboards(module, render_context, values, lighting.froxels, camera_buffer, materials, depth, scene_color);
   if (!particles.meshes.empty()) {
     draw_meshes(
       module,
@@ -435,7 +440,7 @@ auto draw_particles(
       camera_buffer,
       materials,
       depth,
-      color
+      scene_color
     );
   }
 }

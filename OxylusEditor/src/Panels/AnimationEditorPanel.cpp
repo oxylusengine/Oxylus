@@ -22,6 +22,7 @@
 #include "UI/UI.hpp"
 #include "Utils/AnimationAssets.hpp"
 #include "Utils/Log.hpp"
+#include "Utils/ViewportPasses.hpp"
 
 namespace ox {
 // evenly spaced around the model and well above its horizon, so nothing is lit from underneath
@@ -428,7 +429,10 @@ auto AnimationEditorPanel::draw_preview(this AnimationEditorPanel& self, gir::Mo
   }
 
   const auto render_size = glm::ivec2(static_cast<i32>(self.preview_size.x), static_cast<i32>(self.preview_size.y));
-  self.preview_scene->render(module, preview_target, {}, render_size, render_size, false);
+  const auto view = self.preview_scene->render(module, preview_target, {}, render_size, render_size, false);
+  if (view && self.preview_grid_enabled) {
+    draw_grid(module, App::get_rendercontext(), *view, self.preview_grid_distance, preview_target);
+  }
 
   const auto image_size = ImVec2(self.preview_size.x, self.preview_size.y);
   const auto image_cursor = ImGui::GetCursorPos();

@@ -44,6 +44,7 @@
 #include "Utils/OxMath.hpp"
 #include "Utils/Png.hpp"
 #include "Utils/ThumbnailManager.hpp"
+#include "Utils/ViewportPasses.hpp"
 
 namespace ox {
 static auto capture_bytes_per_pixel(gir::Format format) -> u32 {
@@ -86,6 +87,26 @@ static auto convert_capture_pixels(std::span<const u8> source, gir::Format forma
   }
 
   return out;
+}
+
+// a click selects the root of what it hits, and what it hit once that root is selected
+static auto select_picked(Scene& scene, u32 transform_index) -> void {
+  ZoneScoped;
+
+  auto& editor_context = App::mod<Editor>().get_context();
+  const auto picked = scene.transform_index_entities_map.find(transform_index);
+  if (picked == scene.transform_index_entities_map.end()) {
+    editor_context.reset();
+    return;
+  }
+
+  auto root = picked->second;
+  while (root.parent() != flecs::entity::null()) {
+    root = root.parent();
+  }
+
+  const auto is_root_selected = editor_context.entity.has_value() && *editor_context.entity == root;
+  editor_context.reset(EditorContext::Type::Entity, nullopt, is_root_selected ? picked->second : root);
 }
 
 // the edges of the unit cube [-0.5, 0.5]^3 under `world`
@@ -446,7 +467,7 @@ ViewportPanel::ViewportPanel() : EditorPanelState("Viewport", ICON_MDI_TERRAIN, 
   ZoneScoped;
 
   auto& render_context = App::get_rendercontext();
-  if (render_context.pipeline("entity_mouse_picking") == gir::PipelineId::Invalid) {
+  if (render_context.pipeline("grid") == gir::PipelineId::Invalid) {
     auto& vfs = App::get_vfs();
     auto shaders_dir = vfs.resolve_physical_dir(VFS::APP_DIR, "Shaders");
     auto shader_file = AssetFile::unpack(shaders_dir / "editor.oxpack");
@@ -459,9 +480,15 @@ ViewportPanel::ViewportPanel() : EditorPanelState("Viewport", ICON_MDI_TERRAIN, 
 }
 
 ViewportPanel::~ViewportPanel() {
-  for (const auto& readback : capture_readbacks) {
-    App::get_rendercontext().free(readback.buffer);
-    for (const auto& request : readback.requests) {
+  for (auto& [requests, readback, scene] : pick_readbacks) {
+    readback.destroy();
+    std::ranges::move(requests, std::back_inserter(pick_requests));
+  }
+  fail_picks("the viewport was closed");
+
+  for (auto& capture : capture_readbacks) {
+    capture.readback.destroy();
+    for (const auto& request : capture.requests) {
       request.capture->fail("the viewport was closed");
     }
   }
@@ -483,6 +510,7 @@ auto ViewportPanel::on_render(this ViewportPanel& self, gir::Module& module) -> 
 
   auto& editor = App::mod<Editor>();
 
+  self.poll_picks();
   self.poll_captures();
 
   if (self.is_focus_requested) {
@@ -686,13 +714,22 @@ auto ViewportPanel::on_render(this ViewportPanel& self, gir::Module& module) -> 
                               mouse_pos.y - self.viewport_bounds_[0].y
                             ) /
                             glm::vec2(self.render_size.x, self.render_size.y);
+      const auto is_mouse_in_image = glm::all(glm::greaterThanEqual(mouse_uv, glm::vec2(0.0f))) &&
+                                     glm::all(glm::lessThan(mouse_uv, glm::vec2(1.0f)));
+      const auto is_mouse_free = self.is_viewport_hovered && !self.is_ui_capturing_mouse && !self.is_menubar_hovered &&
+                                 !self.terrain_brush_enabled;
+      const auto is_mouse_taken = self.is_mouse_on_gizmo() || self.vertex_snap.is_active;
+      if (is_mouse_in_image && is_mouse_free && !is_mouse_taken && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+        self.pick_requests.push_back({.uv = mouse_uv});
+      }
       self.update_terrain_brush(mouse_uv);
 
       const auto target = self.scene_target.begin(
         module,
         {static_cast<u32>(self.scaled_render_size.x), static_cast<u32>(self.scaled_render_size.y)}
       );
-      self.editor_scene->get_scene()->render(
+      const auto& scene = self.editor_scene->get_scene();
+      const auto view = scene->render(
         module,
         target,
         glm::ivec2{static_cast<i32>(self.viewport_bounds_[0].x), static_cast<i32>(self.viewport_bounds_[0].y)},
@@ -700,6 +737,12 @@ auto ViewportPanel::on_render(this ViewportPanel& self, gir::Module& module) -> 
         glm::ivec2{static_cast<i32>(self.scaled_render_size.x), static_cast<i32>(self.scaled_render_size.y)},
         self.is_viewport_focused
       );
+      if (view) {
+        self.draw_overlays(module, *view, target);
+      } else {
+        self.fail_picks("the scene has no camera to look through");
+      }
+      scene->render_ui(module, target);
       self.rendered_frames += 1;
       self.record_captures(module, target);
 
@@ -714,6 +757,7 @@ auto ViewportPanel::on_render(this ViewportPanel& self, gir::Module& module) -> 
       self.drag_drop();
     }
 
+    self.is_gizmo_shown = false;
     if (!self.editor_scene->is_playing()) {
       if (self.editor_camera.is_alive() && self.editor_camera.has<CameraComponent>()) {
         self.editor_camera.enable();
@@ -1317,7 +1361,9 @@ auto ViewportPanel::draw_render_settings(this ViewportPanel& self, SettingsUI& u
     ui.drag("Sharpness", cvar_sys.cvar_upscaler_sharpness, 0.0f, 1.0f);
     ui.end_disabled();
 
-    ui.checkbox("FXAA", cvar_sys.cvar_fxaa_enable, "Smooths edges after tonemapping");
+    ui.begin_disabled(upscaling_active);
+    ui.checkbox("FXAA", cvar_sys.cvar_fxaa_enable, "Smooths edges after tonemapping, which an upscaler already does");
+    ui.end_disabled();
 
     ui.begin_advanced();
     ui.begin_disabled(!upscaling_active);
@@ -1742,7 +1788,7 @@ auto ViewportPanel::update_terrain_brush(this ViewportPanel& self, glm::vec2 vie
   // `IsAnyItemActive` on for every frame after the click. So the hover gate only decides whether a
   // stroke may *begin*; once begun it runs until the button comes back up.
   const auto can_begin = self.is_viewport_hovered && !self.is_ui_capturing_mouse && !self.is_menubar_hovered &&
-                         !ImGuizmo::IsUsing() && !ImGuizmo::IsOver();
+                         !self.is_mouse_on_gizmo();
   if (can_begin && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
     self.terrain_stroke_active = true;
   }
@@ -1846,6 +1892,7 @@ void ViewportPanel::draw_gizmos(this ViewportPanel& self) {
     return;
 
   const auto setup_gizmo_rect = [&self]() {
+    self.is_gizmo_shown = true;
     ImGuizmo::SetOrthographic(false);
     ImGuizmo::SetDrawlist();
     ImGuizmo::SetRect(
@@ -2192,6 +2239,160 @@ void ViewportPanel::scene_button_group(this ViewportPanel& self, ImVec2 start_cu
   ImGui::EndGroup();
 }
 
+auto ViewportPanel::is_mouse_on_gizmo(this const ViewportPanel& self) -> bool {
+  return self.is_gizmo_shown && (ImGuizmo::IsOver() || ImGuizmo::IsUsing());
+}
+
+auto ViewportPanel::highlighted_transforms(this const ViewportPanel& self) -> std::vector<u32> {
+  ZoneScoped;
+
+  auto indices = std::vector<u32>();
+  const auto& scene = *self.editor_scene->get_scene();
+  const auto& selected = App::mod<Editor>().get_context().entity;
+  // another viewport may show another world
+  if (
+    !self.draw_entity_highlighting || !selected.has_value() || !selected->is_alive() ||
+    selected->world().c_ptr() != scene.world.c_ptr()
+  ) {
+    return indices;
+  }
+
+  const auto collect = [&scene, &indices](this const auto& self_fn, flecs::entity entity) -> void {
+    if (entity.has<MeshComponent>() || entity.has<SpriteComponent>()) {
+      if (const auto transform_id = scene.get_mesh_transform_id(entity)) {
+        indices.push_back(SlotMap_decode_id(*transform_id).index);
+      }
+    }
+    if (entity.has<TerrainComponent>()) {
+      if (const auto transform_id = scene.get_entity_transform_id(entity)) {
+        indices.push_back(SlotMap_decode_id(*transform_id).index);
+      }
+    }
+
+    entity.children([&self_fn](flecs::entity child) -> void { self_fn(child); });
+  };
+  collect(*selected);
+
+  return indices;
+}
+
+auto ViewportPanel::draw_overlays(
+  this ViewportPanel& self, gir::Module& module, const RenderedView& view, gir::ValueId target
+) -> void {
+  ZoneScoped;
+
+  auto& render_context = App::get_rendercontext();
+  const auto& editor_cvar = App::mod<Editor>().editor_cvar;
+  if (editor_cvar.cvar_draw_grid.as_bool()) {
+    draw_grid(module, render_context, view, editor_cvar.cvar_draw_grid_distance.get(), target);
+  }
+
+  // whoever asked is gone
+  std::erase_if(self.pick_requests, [](const PickRequest& request) -> bool { return request.pick.use_count() == 1; });
+  const auto highlighted = self.highlighted_transforms();
+  if (highlighted.empty() && self.pick_requests.empty()) {
+    return;
+  }
+
+  const auto entity_ids = self.editor_scene->get_scene()->get_renderer_instance()->draw_entity_ids(module, view);
+  self.record_picks(module, entity_ids);
+  draw_highlight(module, render_context, entity_ids, highlighted, target);
+}
+
+auto ViewportPanel::record_picks(this ViewportPanel& self, gir::Module& module, gir::ValueId entity_ids) -> void {
+  ZoneScoped;
+
+  if (self.pick_requests.empty()) {
+    return;
+  }
+
+  auto readback = FrameReadback::create(self.pick_requests.size() * sizeof(u32), "pick readback");
+  if (!readback) {
+    OX_LOG_ERROR("failed to allocate the pick readback ({})", gir::to_string(readback.error()));
+    self.fail_picks("the pick readback could not be allocated");
+    return;
+  }
+
+  const auto copy = module.import_buffer(readback->buffer, gir::Access::None);
+  const auto extent = module.image_info(entity_ids).extent;
+  for (auto index = 0_sz; index < self.pick_requests.size(); index++) {
+    const auto size = glm::vec2(extent.width, extent.height);
+    const auto texel = glm::ivec2(glm::clamp(self.pick_requests[index].uv * size, glm::vec2(0.0f), size - 1.0f));
+    module.copy_image_to_buffer_region(
+      entity_ids,
+      copy,
+      {
+        .buffer_offset = index * sizeof(u32),
+        .image_offset = {texel.x, texel.y, 0},
+        .image_extent = {1, 1, 1},
+      }
+    );
+  }
+  module.export_to(copy, gir::Access::HostRead);
+
+  self.pick_readbacks.push_back({
+    .requests = std::move(self.pick_requests),
+    .readback = *readback,
+    .scene = self.editor_scene->get_scene(),
+  });
+  self.pick_requests.clear();
+}
+
+auto ViewportPanel::fail_picks(this ViewportPanel& self, std::string_view message) -> void {
+  for (const auto& request : self.pick_requests) {
+    if (request.pick) {
+      request.pick->fail(std::string(message));
+    }
+  }
+
+  self.pick_requests.clear();
+}
+
+auto ViewportPanel::poll_picks(this ViewportPanel& self) -> void {
+  ZoneScoped;
+
+  std::erase_if(self.pick_readbacks, [&self](PickReadback& picks) -> bool {
+    auto& [requests, readback, picked_scene] = picks;
+    const auto state = readback.poll();
+    if (state == FrameReadback::State::Pending) {
+      return false;
+    }
+
+    const auto scene = picked_scene.lock();
+    if (!self.editor_scene || self.editor_scene->get_scene() != scene) {
+      for (const auto& request : requests) {
+        if (request.pick) {
+          request.pick->fail("the scene changed before the pick finished");
+        }
+      }
+    } else if (state == FrameReadback::State::Dropped) {
+      // the next frame picks again
+      std::ranges::move(requests, std::back_inserter(self.pick_requests));
+    } else {
+      for (auto index = 0_sz; index < requests.size(); index++) {
+        auto transform_index = ~0_u32;
+        std::memcpy(
+          &transform_index,
+          readback.buffer.mapped_span().data() + index * sizeof(u32),
+          sizeof(transform_index)
+        );
+        if (!requests[index].pick) {
+          select_picked(*scene, transform_index);
+          continue;
+        }
+
+        const auto picked = scene->transform_index_entities_map.find(transform_index);
+        requests[index].pick->finish(
+          picked != scene->transform_index_entities_map.end() ? option<flecs::entity_t>(picked->second.id()) : nullopt
+        );
+      }
+    }
+
+    readback.destroy();
+    return true;
+  });
+}
+
 auto ViewportPanel::capture(this ViewportPanel& self, u32 max_size) -> std::shared_ptr<AsyncResult<ViewCapture>> {
   ZoneScoped;
 
@@ -2225,24 +2426,20 @@ auto ViewportPanel::record_captures(this ViewportPanel& self, gir::Module& modul
     );
   }
 
-  auto& render_context = App::get_rendercontext();
-  const auto buffer = render_context.allocator().allocate_buffer({
-    .size = static_cast<u64>(target_info.extent.width) * target_info.extent.height * bytes_per_pixel,
-    .usage = gir::BufferUsage::TransferDst,
-    .location = gir::MemoryLocation::GpuToCpu,
-    .name = "viewport capture readback",
-  });
-  if (!buffer) {
-    return fail_all(fmt::format("failed to allocate the capture readback ({})", gir::to_string(buffer.error())));
+  const auto readback = FrameReadback::create(
+    static_cast<u64>(target_info.extent.width) * target_info.extent.height * bytes_per_pixel,
+    "viewport capture readback"
+  );
+  if (!readback) {
+    return fail_all(fmt::format("failed to allocate the capture readback ({})", gir::to_string(readback.error())));
   }
 
-  const auto copy = module.import_buffer(*buffer, gir::Access::None);
+  const auto copy = module.import_buffer(readback->buffer, gir::Access::None);
   module.copy_image_to_buffer(target, copy).export_to(copy, gir::Access::HostRead);
 
   self.capture_readbacks.push_back({
     .requests = std::move(self.capture_requests),
-    .buffer = *buffer,
-    .frame = render_context.num_frames,
+    .readback = *readback,
     .format = target_info.format,
     .width = target_info.extent.width,
     .height = target_info.extent.height,
@@ -2253,42 +2450,35 @@ auto ViewportPanel::record_captures(this ViewportPanel& self, gir::Module& modul
 auto ViewportPanel::poll_captures(this ViewportPanel& self) -> void {
   ZoneScoped;
 
-  if (self.capture_readbacks.empty()) {
-    return;
-  }
-
-  auto& render_context = App::get_rendercontext();
-  std::erase_if(self.capture_readbacks, [&self, &render_context](CaptureReadback& readback) {
-    // a resize can lose the frame, the next one captures again
-    if (readback.frame == render_context.last_dropped_frame) {
-      render_context.free(readback.buffer);
-      std::ranges::move(readback.requests, std::back_inserter(self.capture_requests));
-      return true;
-    }
-
-    if (!readback.done_at) {
-      readback.done_at = render_context.frame_context->last_sync_point().value_or(gir::SyncPoint{});
-    }
-
-    if (!render_context.is_reached(*readback.done_at)) {
+  std::erase_if(self.capture_readbacks, [&self](CaptureReadback& capture_readback) {
+    auto& readback = capture_readback.readback;
+    const auto state = readback.poll();
+    if (state == FrameReadback::State::Pending) {
       return false;
+    }
+
+    if (state == FrameReadback::State::Dropped) {
+      // the next frame captures again
+      readback.destroy();
+      std::ranges::move(capture_readback.requests, std::back_inserter(self.capture_requests));
+      return true;
     }
 
     const auto bytes = readback.buffer.mapped_span();
     const auto* data = reinterpret_cast<const u8*>(bytes.data());
     const auto pixels = std::make_shared<const std::vector<u8>>(data, data + bytes.size());
-    render_context.free(readback.buffer);
+    readback.destroy();
 
-    for (const auto& request : readback.requests) {
+    for (const auto& request : capture_readback.requests) {
       auto& job_manager = App::get_job_manager();
       job_manager.push_job_name("ViewportCapture");
       job_manager.submit(
         Job::create([capture = request.capture,
                      max_size = request.max_size,
                      pixels,
-                     format = readback.format,
-                     width = readback.width,
-                     height = readback.height]() {
+                     format = capture_readback.format,
+                     width = capture_readback.width,
+                     height = capture_readback.height]() {
           ZoneScopedN("encode viewport capture");
 
           const auto image = downscale_rgba(convert_capture_pixels(*pixels, format, width, height), max_size);
@@ -2464,11 +2654,11 @@ auto ViewportPanel::look_through(this ViewportPanel& self, option<flecs::entity>
   return {};
 }
 
-auto ViewportPanel::request_pick(this ViewportPanel&, glm::vec2) -> std::shared_ptr<ViewPick> {
+auto ViewportPanel::request_pick(this ViewportPanel& self, glm::vec2 uv) -> std::shared_ptr<ViewPick> {
   ZoneScoped;
 
   auto pick = std::make_shared<ViewPick>();
-  pick->fail("nothing can be picked until the new renderer draws entities");
+  self.pick_requests.push_back({.uv = uv, .pick = pick});
 
   return pick;
 }

@@ -448,6 +448,9 @@ auto prepare_lighting(
   if (lighting.is_background_transparent) {
     flags |= GPU::SceneFlags::TransparentBackground;
   }
+  if (lighting.is_upscaled) {
+    flags |= GPU::SceneFlags::HasTemporalUpscaler;
+  }
 
   const auto sun = sun_of(lighting);
   const auto sky = lighting.atmosphere
@@ -465,6 +468,7 @@ auto prepare_lighting(
         .base_ambient_color = BASE_AMBIENT_COLOR,
         .light_count = lights.count,
         .light_grid_origin = lights.grid_origin,
+        .frame_index = static_cast<u32>(render_context.num_frames),
         .time = static_cast<f32>(std::fmod(lighting.time, SHADER_TIME_PERIOD)),
         .contact_shadows = lighting.contact_shadows.value_or(GPU::ContactShadowTraceSettings{}),
         .sun_contact_shadow_strength = lighting.sun_contact_shadow_strength,

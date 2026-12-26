@@ -8,6 +8,7 @@
 #include "Asset/Texture.hpp"
 #include "Render/Passes/CullGeometry.hpp"
 #include "Render/Passes/Lighting.hpp"
+#include "Render/Passes/Upscale.hpp"
 #include "Render/RenderContext.hpp"
 #include "Render/Utils/PushConstants.hpp"
 #include "Render/Utils/Samplers.hpp"
@@ -165,19 +166,24 @@ auto accumulate_blended_surfaces(
 }
 
 auto resolve_blended_surfaces(
-  gir::Module& module, const RenderContext& render_context, const BlendedSurfaces& surfaces, gir::ValueId color
+  gir::Module& module,
+  const RenderContext& render_context,
+  const BlendedSurfaces& surfaces,
+  const SceneColor& scene_color
 ) -> void {
   ZoneScoped;
 
   module //
     .begin_rendering(
-      {{color, gir::Access::ColorRW},
+      {{scene_color.color, gir::Access::ColorRW},
+       {scene_color.reactive, gir::Access::ColorRW},
        {surfaces.accumulation, gir::Access::FragmentSampled},
        {surfaces.revealage, gir::Access::FragmentSampled}}
     )
     .with_name("resolve blended surfaces")
     .bind_graphics_pipeline(render_context.pipeline("wboit_resolve"))
     .set_color_blend(0, gir::BlendPreset::PremultipliedAlphaBlend)
+    .set_color_blend(1, REACTIVE_BLEND)
     .set_viewport(0, gir::Rect2DSpec::framebuffer())
     .set_scissor(0, gir::Rect2DSpec::framebuffer())
     .bind_image(0, 0, surfaces.accumulation)
@@ -228,11 +234,11 @@ auto draw_refractors(
   const LightingValues& lighting,
   const VisBuffer& refractors,
   gir::ValueId depth,
-  gir::ValueId color
+  const SceneColor& scene_color
 ) -> void {
   ZoneScoped;
 
-  const auto transmission_source = create_transmission_source(module, render_context, color);
+  const auto transmission_source = create_transmission_source(module, render_context, scene_color.color);
 
   const auto& [flags, settings, lights, shadows, sky, froxels] = lighting;
   // there are no probes yet, so something of the right kind stands in for them
@@ -249,7 +255,8 @@ auto draw_refractors(
 
   module //
     .begin_rendering(
-      {{color, gir::Access::ColorRW},
+      {{scene_color.color, gir::Access::ColorRW},
+       {scene_color.reactive, gir::Access::ColorRW},
        {depth, gir::Access::FragmentSampled},
        {refractors.ids, gir::Access::FragmentSampled},
        {refractors.depth, gir::Access::FragmentSampled},
@@ -278,6 +285,7 @@ auto draw_refractors(
     )
     .with_name("draw refractors")
     .bind_graphics_pipeline(render_context.pipeline("refractor_shade"))
+    .set_color_blend(1, REACTIVE_BLEND)
     .set_viewport(0, gir::Rect2DSpec::framebuffer())
     .set_scissor(0, gir::Rect2DSpec::framebuffer())
     .bind_sampler(0, 0, render_context.sampler_handle(LinearSamplerClamped))
@@ -324,6 +332,7 @@ auto draw_transparency_view(
   const SceneValues& scene,
   const BlendedLayers& blended,
   const option<VisBuffer>& refractors,
+  gir::ValueId reactive,
   gir::ValueId target,
   GPU::DebugView view
 ) -> void {
@@ -349,6 +358,7 @@ auto draw_transparency_view(
   };
   const auto back = or_white(blended.back.revealage);
   const auto front = or_white(blended.front.revealage);
+  const auto reactive_or_white = or_white(reactive);
   const auto ids = refractors ? refractors->ids : no_ids;
   const auto refractor_depth = refractors ? refractors->depth : white;
   const auto meshlet_instances = refractors ? refractors->meshlet_instances : scene.mesh_instances;
@@ -361,7 +371,7 @@ auto draw_transparency_view(
        {front, gir::Access::FragmentSampled},
        {ids, gir::Access::FragmentSampled},
        {refractor_depth, gir::Access::FragmentSampled},
-       {white, gir::Access::FragmentSampled},
+       {reactive_or_white, gir::Access::FragmentSampled},
        {meshlet_instances, gir::Access::FragmentRead}}
     )
     .with_name("transparency view")
@@ -373,7 +383,7 @@ auto draw_transparency_view(
     .bind_image(0, 2, front)
     .bind_image(0, 3, ids)
     .bind_image(0, 4, refractor_depth)
-    .bind_image(0, 5, white)
+    .bind_image(0, 5, reactive_or_white)
     .bind_buffer(0, 6, meshlet_instances)
     .push_constants(PushConstants(std::to_underlying(view)))
     .draw(3, 1)

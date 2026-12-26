@@ -23,7 +23,7 @@ func hash(u32 a) -> u32 {
     return a;
 }
 
-// the debug target is display sized while these are render sized, or 1x1 stand-ins when the frame lacks them
+// some of them are 1x1 stand-ins, for what the frame lacks
 func load_scaled<T : ITexelElement>(Texture2D<T> image, f32x2 uv) -> T {
     var width = 0u;
     var height = 0u;

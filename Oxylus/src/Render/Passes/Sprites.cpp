@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <gir/gir.hpp>
 
+#include "Render/Passes/Upscale.hpp"
 #include "Render/RenderContext.hpp"
 #include "Render/Utils/ArrayUpload.hpp"
 #include "Scene/SceneGPU.hpp"
@@ -28,7 +29,7 @@ auto draw_sprites(
   gir::ValueId transforms,
   gir::ValueId materials,
   gir::ValueId depth,
-  gir::ValueId color
+  const SceneColor& scene_color
 ) -> void {
   ZoneScoped;
 
@@ -36,7 +37,8 @@ auto draw_sprites(
   const auto vertex_count = static_cast<u32>(sprites.sprites.size()) * VERTICES_PER_SPRITE;
   module //
     .begin_rendering(
-      {{color, gir::Access::ColorRW},
+      {{scene_color.color, gir::Access::ColorRW},
+       {scene_color.reactive, gir::Access::ColorRW},
        {depth, gir::Access::DepthStencilRW},
        {buffer, gir::Access::VertexRead},
        {transforms, gir::Access::VertexRead},
@@ -51,6 +53,49 @@ auto draw_sprites(
       .compare_op = gir::CompareOp::GreaterOrEqual,
     })
     .set_color_blend(0, gir::BlendPreset::AlphaBlend)
+    .set_color_blend(1, REACTIVE_BLEND)
+    .set_viewport(0, gir::Rect2DSpec::framebuffer())
+    .set_scissor(0, gir::Rect2DSpec::framebuffer())
+    .push_constant_address(0, materials)
+    .push_constant_address(8, camera_buffer)
+    .push_constant_address(16, transforms)
+    .push_constant_address(24, buffer)
+    .draw(vertex_count, 1)
+    .end_rendering();
+}
+
+auto draw_sprite_ids(
+  gir::Module& module,
+  const RenderContext& render_context,
+  const Sprites& sprites,
+  gir::ValueId camera_buffer,
+  gir::ValueId transforms,
+  gir::ValueId materials,
+  gir::ValueId depth,
+  gir::ValueId entity_ids
+) -> void {
+  ZoneScoped;
+
+  const auto buffer = module.import_buffer(sprites.buffer, gir::Access::MemoryRead);
+  const auto vertex_count = static_cast<u32>(sprites.sprites.size()) * VERTICES_PER_SPRITE;
+  module //
+    .begin_rendering(
+      {{entity_ids, gir::Access::ColorRW},
+       {depth, gir::Access::DepthStencilRead},
+       {buffer, gir::Access::VertexRead},
+       {transforms, gir::Access::VertexRead},
+       {materials, gir::Access::VertexRead | gir::Access::FragmentRead},
+       {camera_buffer, gir::Access::VertexRead | gir::Access::FragmentRead}}
+    )
+    .with_name("sprite ids")
+    .bind_graphics_pipeline(render_context.pipeline("2d_entity_ids"))
+    .set_depth({
+      .is_test_enabled = true,
+      .is_write_enabled = false,
+      .compare_op = gir::CompareOp::GreaterOrEqual,
+    })
+    // a hair nearer, as another pipeline may round the depth they are tested against differently
+    .set_rasterization({.is_depth_bias_enabled = true, .depth_bias_constant = 4.0f})
     .set_viewport(0, gir::Rect2DSpec::framebuffer())
     .set_scissor(0, gir::Rect2DSpec::framebuffer())
     .push_constant_address(0, materials)

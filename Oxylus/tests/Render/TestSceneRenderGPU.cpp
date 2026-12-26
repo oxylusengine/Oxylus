@@ -26,6 +26,7 @@
 #include "Render/RendererInstance.hpp"
 #include "Scene/Components.hpp"
 #include "Scene/Scene.hpp"
+#include "Scene/Terrain.hpp"
 
 namespace ox {
 using Pixel = std::array<u8, 4>;
@@ -81,6 +82,8 @@ protected:
     scene = std::make_unique<Scene>("drawn");
     camera = scene->create_entity("camera");
     camera.set<TransformComponent>({}).set<CameraComponent>({.fov = 90.0f});
+    // every pixel should only depend on what is in the scene
+    scene->renderer_cvar.cvar_upscaler_backend.set(0);
     // plain colors, for the tests that are about what is where
     scene->renderer_cvar.cvar_debug_view.set(std::to_underlying(GPU::DebugView::Albedo));
     scene->runtime_start();
@@ -602,6 +605,14 @@ protected:
     scene->renderer_cvar.cvar_debug_view.set(std::to_underlying(GPU::DebugView::None));
     camera.set<TonemappingComponent>({.tonemap_type = GPU::TonemapType::None});
     scene->renderer_cvar.cvar_bloom_enable.set(0);
+  }
+
+  auto add_sprite(std::string_view name, glm::vec3 position, f32 size, const Material& surface) -> flecs::entity {
+    auto entity = scene->create_entity(std::string(name));
+    entity.set<TransformComponent>({.position = position, .scale = glm::vec3(size)});
+    entity.set<SpriteComponent>({.material = create_material(surface)});
+
+    return entity;
   }
 
   auto add_light(LightComponent light, glm::vec3 position, glm::vec3 direction = {0.0f, 0.0f, -1.0f}) -> flecs::entity {
@@ -2253,6 +2264,181 @@ TEST_F(SceneLightingGPU, TheShadowViewsShowThePagesOfWhatIsLit) {
   EXPECT_EQ(frame.at(2, 2), BLACK);
 }
 
+class SceneDecalsGPU : public SceneLightingGPU {
+protected:
+  void SetUp() override {
+    SceneLightingGPU::SetUp();
+    if (IsSkipped() || HasFatalFailure()) {
+      return;
+    }
+
+    show(GPU::DebugView::Albedo);
+  }
+
+  auto show(GPU::DebugView view) -> void { scene->renderer_cvar.cvar_debug_view.set(std::to_underlying(view)); }
+
+  // a box that projects its material along -z, away from the camera
+  auto add_decal(
+    std::string_view name, glm::vec3 position, glm::vec3 size, const Material& surface, DecalComponent decal = {}
+  ) -> flecs::entity {
+    // what the tests are about has no soft edges
+    decal.depth_fade = 0.0f;
+    decal.material = create_material(surface);
+    auto entity = scene->create_entity(std::string(name));
+    entity.set<TransformComponent>({.position = position, .scale = size});
+    entity.set<DecalComponent>(decal);
+
+    return entity;
+  }
+};
+
+TEST_F(SceneDecalsGPU, ADecalCoversWhatIsInItsBox) {
+  // 5 away the view is 10 across, so a unit is 6.4 pixels
+  add_square("near", {-2.5f, 0.0f, -5.0f}, 2.5f, {0.0f, 1.0f, 0.0f});
+  add_square("far", {5.0f, 0.0f, -10.0f}, 5.0f, {0.0f, 1.0f, 0.0f});
+  EXPECT_EQ(draw_frame().count(RED), 0);
+
+  auto decal = add_decal("decal", {-2.5f, 1.0f, -5.0f}, {2.0f, 2.0f, 1.0f}, {.albedo_color = OPAQUE_RED});
+  auto frame = draw_frame();
+  EXPECT_EQ(frame.at(16, 26), RED);
+  EXPECT_EQ(frame.at(16, 38), GREEN);
+  EXPECT_EQ(frame.at(6, 26), GREEN);
+  EXPECT_EQ(frame.at(26, 26), GREEN);
+  EXPECT_NEAR(static_cast<f32>(frame.count(RED)), 12.8f * 12.8f, 14.0f);
+
+  // in front of the wall instead of in it
+  decal.set<TransformComponent>({.position = {-2.5f, 1.0f, -4.0f}, .scale = {2.0f, 2.0f, 1.0f}});
+  EXPECT_EQ(draw_frame().count(RED), 0);
+
+  // deep enough for both, wide enough for all of the screen
+  decal.set<TransformComponent>({.position = {0.0f, 0.0f, -8.0f}, .scale = {40.0f, 40.0f, 10.0f}});
+  frame = draw_frame();
+  EXPECT_EQ(frame.count(GREEN), 0);
+  EXPECT_EQ(frame.at(16, 32), RED);
+  EXPECT_EQ(frame.at(48, 32), RED);
+  EXPECT_EQ(frame.at(48, 4), BLACK);
+
+  decal.disable();
+  EXPECT_EQ(draw_frame().count(RED), 0);
+}
+
+TEST_F(SceneDecalsGPU, DecalsDrawOverEachOtherInOrder) {
+  add_square("wall", {0.0f, 0.0f, -5.0f}, 5.0f, {0.0f, 1.0f, 0.0f});
+  constexpr auto BOX = glm::vec3(4.0f, 4.0f, 1.0f);
+  auto red = add_decal("red", {-1.0f, 0.0f, -5.0f}, BOX, {.albedo_color = OPAQUE_RED}, {.sort_order = 1});
+  add_decal("blue", {1.0f, 0.0f, -5.0f}, BOX, {.albedo_color = OPAQUE_BLUE});
+  EXPECT_EQ(draw_frame().at(32, 32), RED);
+
+  red.get_mut<DecalComponent>().sort_order = -1;
+  EXPECT_EQ(draw_frame().at(32, 32), BLUE);
+
+  // half of it shows what is under it
+  red.get_mut<DecalComponent>().sort_order = 1;
+  red.get_mut<DecalComponent>().opacity = 0.5f;
+  EXPECT_TRUE(is_near(draw_frame().at(32, 32), {188, 0, 188, 255}));
+}
+
+TEST_F(SceneDecalsGPU, OnlyWhatADecalIsMeantForGetsIt) {
+  auto wall = add_square("wall", {0.0f, 0.0f, -5.0f}, 5.0f, {0.0f, 1.0f, 0.0f});
+  auto decal = add_decal(
+    "decal",
+    {0.0f, 0.0f, -5.0f},
+    {4.0f, 4.0f, 1.0f},
+    {.albedo_color = OPAQUE_RED, .emissive_color = {0.0f, 0.0f, 1.0f}, .roughness_factor = 0.0f},
+    {.layer_mask = 0b10}
+  );
+  EXPECT_EQ(draw_frame().at(32, 32), GREEN);
+  wall.set<LayerComponent>({.layer = 0b110});
+  EXPECT_EQ(draw_frame().at(32, 32), RED);
+
+  // everything about a surface can be left alone
+  show(GPU::DebugView::Emissive);
+  EXPECT_EQ(draw_frame().at(32, 32), BLACK);
+  decal.get_mut<DecalComponent>().affect_emissive = true;
+  EXPECT_EQ(draw_frame().at(32, 32), BLUE);
+  show(GPU::DebugView::Roughness);
+  const auto covered = draw_frame().at(32, 32);
+  decal.get_mut<DecalComponent>().affect_metallic_roughness = false;
+  EXPECT_GT(draw_frame().at(32, 32)[0], covered[0] + 100);
+  show(GPU::DebugView::Albedo);
+  decal.get_mut<DecalComponent>().affect_albedo = false;
+  EXPECT_EQ(draw_frame().at(32, 32), GREEN);
+}
+
+TEST_F(SceneDecalsGPU, ADecalFadesOnWhatFacesAway) {
+  add_square("wall", {0.0f, 0.0f, -5.0f}, 5.0f, {0.0f, 1.0f, 0.0f});
+  auto decal = add_decal("decal", {0.0f, 0.0f, -5.0f}, glm::vec3(3.0f), {.albedo_color = OPAQUE_RED});
+  const auto turn = [&decal](f32 degrees) -> void {
+    decal.set<TransformComponent>({
+      .position = {0.0f, 0.0f, -5.0f},
+      .rotation = glm::angleAxis(glm::radians(degrees), glm::vec3(1.0f, 0.0f, 0.0f)),
+      .scale = glm::vec3(3.0f),
+    });
+  };
+  // it fades from 60 to 80 degrees
+  turn(50.0f);
+  EXPECT_EQ(draw_frame().at(32, 32), RED);
+  turn(85.0f);
+  EXPECT_EQ(draw_frame().at(32, 32), GREEN);
+  turn(180.0f);
+  EXPECT_EQ(draw_frame().at(32, 32), GREEN);
+  turn(70.0f);
+  const auto half = draw_frame().at(32, 32);
+  EXPECT_GT(half[0], 100);
+  EXPECT_GT(half[1], 100);
+}
+
+// every decal has its own bit in every tile, so none may end up in another's
+TEST_F(SceneDecalsGPU, DrawsAsManyDecalsAsThereAre) {
+  constexpr auto CELLS = 17_u32;
+  add_square("wall", {0.0f, 0.0f, -5.0f}, 6.0f, {0.0f, 1.0f, 0.0f});
+  for (auto index = 0_u32; index < CELLS * CELLS; index++) {
+    const auto cell = glm::vec2(index % CELLS, index / CELLS);
+    const auto position = glm::vec3((cell + 0.5f) / static_cast<f32>(CELLS) * 10.0f - 5.0f, -5.0f);
+    add_decal(
+      fmt::format("decal {}", index),
+      position,
+      glm::vec3(10.0f / CELLS),
+      {.albedo_color = OPAQUE_RED},
+      {.sort_order = static_cast<i32>(index)}
+    );
+  }
+
+  // the highest ones are left out, which are at the top of the view
+  const auto frame = draw_frame();
+  constexpr auto DRAWN = static_cast<f32>(GPU::MAX_DECALS) / (CELLS * CELLS);
+  // the view has an outline around the screen
+  constexpr auto PIXELS = static_cast<f32>((SIZE - 2) * (SIZE - 2));
+  EXPECT_NEAR(static_cast<f32>(frame.count(RED)) / PIXELS, DRAWN, 0.02f);
+  EXPECT_NEAR(static_cast<f32>(frame.count(GREEN)) / PIXELS, 1.0f - DRAWN, 0.02f);
+  EXPECT_EQ(frame.at(32, 60), RED);
+  EXPECT_EQ(frame.at(32, 1), GREEN);
+}
+
+TEST_F(SceneDecalsGPU, DecalsWorkForAnyCameraAndSize) {
+  show(GPU::DebugView::Emissive);
+  add_square("wall", {0.0f, 0.0f, -5.0f}, 5.0f, glowing({0.0f, 1.0f, 0.0f}, 1.0f));
+  add_decal("decal", {0.0f, 0.0f, -5.0f}, glm::vec3(5.0f), glowing(OPAQUE_RED, 1.0f), {.affect_emissive = true});
+  camera.set<CameraComponent>({.projection = CameraComponent::Orthographic, .zoom = 5.0f});
+  const auto frame = draw_frame();
+  EXPECT_EQ(frame.at(32, 32), RED);
+  EXPECT_EQ(frame.at(32, 4), GREEN);
+
+  // so close to the camera that one with a perspective would have it far outside of its view
+  add_square("aside", {4.0f, 0.0f, -0.5f}, 1.0f, glowing({0.0f, 1.0f, 0.0f}, 1.0f));
+  add_decal("red", {4.0f, 0.0f, -0.5f}, glm::vec3(1.0f), glowing(OPAQUE_RED, 1.0f), {.affect_emissive = true});
+  EXPECT_EQ(draw_frame().at(57, 32), RED);
+
+  show(GPU::DebugView::None);
+  camera.set<CameraComponent>({.fov = 90.0f});
+  for (const auto size : ODD_SIZES) {
+    SCOPED_TRACE(fmt::format("{}x{}", size.x, size.y));
+    // the camera has the shape of the frame before
+    draw_middle(size);
+    EXPECT_TRUE(is_near(draw_middle(size), RED));
+  }
+}
+
 class SceneSpritesGPU : public SceneLightingGPU {
 protected:
   void SetUp() override {
@@ -2262,14 +2448,6 @@ protected:
     }
 
     add_sky({}, {});
-  }
-
-  auto add_sprite(std::string_view name, glm::vec3 position, f32 size, const Material& surface) -> flecs::entity {
-    auto entity = scene->create_entity(std::string(name));
-    entity.set<TransformComponent>({.position = position, .scale = glm::vec3(size)});
-    entity.set<SpriteComponent>({.material = create_material(surface)});
-
-    return entity;
   }
 };
 
@@ -3083,5 +3261,466 @@ TEST_F(SceneSkinningGPU, FramesGoOnWithoutWaitingForEachOther) {
   const auto frame = draw_frame();
   EXPECT_GT(frame.at(32, 16)[0], 250);
   EXPECT_GT(frame.at(32, 32)[0], 180);
+}
+
+// reads back what the editor's picking and its outline go by, next to the picture it belongs to
+class SceneEntityIdsGPU : public SceneSkinningGPU {
+protected:
+  struct EntityFrame {
+    Frame picture = {};
+    // nobody where there is nothing
+    std::vector<flecs::entity> entities = std::vector<flecs::entity>(SIZE * SIZE);
+
+    auto at(this const EntityFrame& self, u32 x, u32 y) -> flecs::entity { return self.entities[y * SIZE + x]; }
+  };
+
+  gir::Buffer ids_readback = {};
+
+  void SetUp() override {
+    SceneSkinningGPU::SetUp();
+    if (IsSkipped() || HasFatalFailure()) {
+      return;
+    }
+
+    const auto buffer = App::get_rendercontext().allocator().allocate_buffer({
+      .size = SIZE * SIZE * sizeof(u32),
+      .usage = gir::BufferUsage::TransferDst,
+      .location = gir::MemoryLocation::GpuToCpu,
+      .name = "ids readback",
+    });
+    ASSERT_TRUE(buffer);
+    ids_readback = *buffer;
+    add_sky({}, {});
+  }
+
+  void TearDown() override {
+    if (scene) {
+      App::get_rendercontext().free(ids_readback);
+    }
+    SceneSkinningGPU::TearDown();
+  }
+
+  auto draw_entities(const Timestep& step = App::get_timestep()) -> EntityFrame {
+    auto& context = App::get_rendercontext();
+    App::mod<AssetManager>().commit();
+    scene->runtime_update(step);
+
+    auto module = context.begin_frame();
+    EXPECT_TRUE(module);
+    const auto target = create_target(*module);
+    const auto size = glm::ivec2(SIZE);
+    const auto view = scene->render(*module, target, {}, size, size, true);
+    EXPECT_TRUE(view);
+    const auto ids = scene->get_renderer_instance()->draw_entity_ids(*module, *view);
+
+    const auto copy = module->import_buffer(readback, gir::Access::None);
+    const auto ids_copy = module->import_buffer(ids_readback, gir::Access::None);
+    module->copy_image_to_buffer(target, copy).copy_image_to_buffer(ids, ids_copy);
+    context.leave_at(copy, gir::Access::HostRead);
+    context.leave_at(ids_copy, gir::Access::HostRead);
+    const auto swapchain_image = context.acquire_next_image(*module);
+    module->clear(swapchain_image, gir::ClearValue::color(0.0f, 0.0f, 0.0f, 1.0f));
+    context.end_frame(std::move(*module), swapchain_image);
+    context.wait_idle();
+
+    auto transform_indices = std::vector<u32>(SIZE * SIZE);
+    EXPECT_TRUE(ids_readback.read(0, std::span(reinterpret_cast<u8*>(transform_indices.data()), ids_readback.size)));
+    auto frame = EntityFrame{.picture = read_frame()};
+    for (auto pixel = 0_sz; pixel < transform_indices.size(); pixel++) {
+      const auto found = scene->transform_index_entities_map.find(transform_indices[pixel]);
+      if (found != scene->transform_index_entities_map.end()) {
+        frame.entities[pixel] = found->second;
+      } else {
+        EXPECT_EQ(transform_indices[pixel], ~0_u32);
+      }
+    }
+
+    return frame;
+  }
+};
+
+// everything has a color of its own here, so the picture tells which entity it should be
+TEST_F(SceneEntityIdsGPU, EveryPixelIsOfTheEntityItShows) {
+  // a sprite with holes in it
+  const auto texture = create_texture(VK_FORMAT_R8G8B8A8_SRGB, 4, 4, [](u32 x, u32 y) -> Pixel {
+    return (x + y) % 2 == 0 ? Pixel{0, 255, 0, 255} : Pixel{0, 255, 0, 0};
+  });
+  const auto holes = Material{.sampling_mode = SamplingMode::NearestClamped, .albedo_texture = texture.uuid()};
+  const auto yellow = glowing({1.0f, 1.0f, 0.0f}, 1.0f);
+
+  auto entities = std::vector<std::pair<Pixel, flecs::entity>>();
+  entities.push_back({BLACK, {}});
+  entities.push_back({RED, add_square("left", {-2.0f, 0.0f, -5.0f}, 1.5f, glowing({1.0f, 0.0f, 0.0f}, 1.0f))});
+  entities.push_back({BLUE, add_square("right", {1.0f, 1.0f, -4.0f}, 1.5f, glowing({0.0f, 0.0f, 1.0f}, 1.0f))});
+  entities.push_back({GREEN, add_sprite("holes", {0.0f, 0.0f, -4.5f}, 5.0f, holes)});
+  entities.push_back(
+    {{0, 255, 255, 255}, add_sprite("sprite", {-1.0f, -1.5f, -3.0f}, 2.0f, {.albedo_color = {0.0f, 1.0f, 1.0f, 1.0f}})}
+  );
+  entities.push_back({{255, 255, 0, 255}, add_puppet({0.0f, -2.0f, -4.0f}, create_clip(at(RIGHT), at({})), yellow)});
+  // turned out of the plane of the screen, and through the one behind it
+  auto tilted = add_sprite("tilted", {1.5f, -0.5f, -4.0f}, 3.0f, {.albedo_color = {1.0f, 0.0f, 1.0f, 1.0f}});
+  tilted.set<TransformComponent>({
+    .position = {1.5f, -0.5f, -4.0f},
+    .rotation = glm::angleAxis(1.0f, glm::normalize(glm::vec3(0.4f, 1.0f, 0.1f))),
+    .scale = glm::vec3(3.0f),
+  });
+  entities.push_back({{255, 0, 255, 255}, tilted});
+
+  for (const auto is_culling : {true, false}) {
+    scene->renderer_cvar.cvar_culling_occlusion.set(is_culling ? 1 : 0);
+    for (const auto x : {0.0f, 0.37f, -0.81f}) {
+      camera.set<TransformComponent>({.position = {x, x * 0.3f, x}});
+      const auto frame = draw_entities(Timestep(300.0));
+      for (const auto& [color, entity] : entities) {
+        EXPECT_GT(frame.picture.count(color), 5) << "of " << (entity ? entity.name().c_str() : "nothing");
+        auto wrong = 0;
+        for (auto pixel = 0_sz; pixel < frame.entities.size(); pixel++) {
+          wrong += frame.picture.pixels[pixel] == color && frame.entities[pixel] != entity ? 1 : 0;
+        }
+        EXPECT_EQ(wrong, 0) << "pixels of " << (entity ? entity.name().c_str() : "nothing");
+      }
+    }
+  }
+}
+
+// with shadows what blends already has a visbuffer, without them it gets one
+TEST_F(SceneEntityIdsGPU, WhatIsNotOpaqueCountsToo) {
+  auto wall = add_square("wall", {0.0f, 0.0f, -6.0f}, 8.0f, {0.5f, 0.5f, 0.5f});
+  // 64 pixels are 8 units there, and each of them covers a third of the next
+  auto glass = add_square("glass", {-1.0f, 0.0f, -4.0f}, 1.5f, clear_glass({1.0f, 0.5f, 0.0f}));
+  auto pane = add_square("pane", {1.0f, 0.0f, -4.5f}, 1.7f, glowing({1.0f, 0.0f, 0.0f}, 0.5f));
+  auto lone_pane = add_square("lone pane", {0.0f, 3.0f, -4.0f}, 0.5f, glowing({1.0f, 0.0f, 0.0f}, 0.5f));
+  auto hidden = add_square("hidden", {0.0f, -3.0f, -7.0f}, 0.5f, glowing({1.0f, 0.0f, 0.0f}, 0.5f));
+  auto sprite = add_sprite("sprite", {-2.0f, 0.0f, -3.9f}, 0.5f, {.albedo_color = OPAQUE_RED});
+
+  auto sun = add_sun({0.3f, 0.3f, 1.0f}, 1.0f);
+  for (const auto has_shadows : {true, false}) {
+    SCOPED_TRACE(has_shadows);
+    auto light = sun.get<LightComponent>();
+    light.cast_shadows = has_shadows;
+    sun.set<LightComponent>(light);
+
+    glass.set<TransformComponent>({.position = {-1.0f, 0.0f, -4.0f}});
+    auto frame = draw_entities();
+    EXPECT_EQ(frame.at(2, 60), wall);
+    EXPECT_EQ(frame.at(24, 40), glass);
+    EXPECT_EQ(frame.at(34, 32), glass);
+    EXPECT_EQ(frame.at(46, 32), pane);
+    EXPECT_EQ(frame.at(32, 8), lone_pane);
+    EXPECT_EQ(frame.at(32, 46), wall);
+    EXPECT_EQ(frame.at(15, 32), sprite);
+    EXPECT_EQ(std::ranges::count(frame.entities, hidden), 0);
+
+    // the pane is the nearer one now
+    glass.set<TransformComponent>({.position = {-1.0f, 0.0f, -5.0f}});
+    frame = draw_entities();
+    EXPECT_EQ(frame.at(34, 32), pane);
+    EXPECT_EQ(frame.at(24, 40), glass);
+  }
+}
+
+TEST_F(SceneEntityIdsGPU, ADebugViewHasWhatItShows) {
+  auto square = add_square("square", {-2.0f, 0.0f, -4.0f}, 1.0f, {1.0f, 0.0f, 0.0f});
+  auto sprite = add_sprite("sprite", {2.0f, 0.0f, -4.0f}, 2.0f, {.albedo_color = OPAQUE_RED});
+  auto glass = add_square("glass", {-2.0f, 0.0f, -3.0f}, 0.3f, clear_glass({1.0f, 1.0f, 1.0f}));
+  add_square("pane", {0.0f, 2.0f, -4.0f}, 0.5f, glowing({1.0f, 0.0f, 0.0f}, 0.5f));
+  add_sun({0.3f, 0.3f, 1.0f}, 1.0f);
+  for (auto view = 0; view < std::to_underlying(GPU::DebugView::Count); view++) {
+    SCOPED_TRACE(view);
+    scene->renderer_cvar.cvar_debug_view.set(view);
+    const auto frame = draw_entities();
+    const auto left = frame.at(12, 32);
+    EXPECT_TRUE(left == square || left == glass);
+    // only the lit scene has sprites
+    EXPECT_EQ(frame.at(48, 32), is_near(frame.picture.at(48, 32), RED) ? sprite : flecs::entity());
+  }
+
+  scene->renderer_cvar.cvar_debug_view.set(std::to_underlying(GPU::DebugView::Refractors));
+  EXPECT_EQ(draw_entities().at(12, 32), glass);
+  scene->renderer_cvar.cvar_debug_view.set(std::to_underlying(GPU::DebugView::Albedo));
+  EXPECT_EQ(draw_entities().at(12, 32), square);
+}
+
+TEST_F(SceneEntityIdsGPU, WorksWithNextToNothing) {
+  EXPECT_EQ(std::ranges::count(draw_entities().entities, flecs::entity()), SIZE * SIZE);
+
+  // no geometry, and then nothing but what isn't opaque
+  auto sprite = add_sprite("sprite", {0.0f, 0.0f, -4.0f}, 1.0f, {.albedo_color = OPAQUE_RED});
+  EXPECT_EQ(draw_entities().at(32, 32), sprite);
+  sprite.destruct();
+  auto pane = add_square("pane", {0.0f, 0.0f, -4.0f}, 1.0f, glowing({1.0f, 0.0f, 0.0f}, 0.5f));
+  EXPECT_EQ(draw_entities().at(32, 32), pane);
+  pane.destruct();
+  auto glass = add_square("glass", {0.0f, 0.0f, -4.0f}, 1.0f, clear_glass({1.0f, 1.0f, 1.0f}));
+  EXPECT_EQ(draw_entities().at(32, 32), glass);
+
+  // there is nothing to ask without a camera
+  camera.remove<CameraComponent>();
+  auto& context = App::get_rendercontext();
+  scene->runtime_update(App::get_timestep());
+  auto module = context.begin_upload();
+  ASSERT_TRUE(module);
+  EXPECT_FALSE(scene->render(*module, create_target(*module), {}, glm::ivec2(SIZE), glm::ivec2(SIZE), true));
+  EXPECT_TRUE(context.end_upload(std::move(*module)));
+}
+
+class SceneTerrainGPU : public SceneEntityIdsGPU {
+protected:
+  // the ground is as high as the middle of the range, and green
+  static auto flat_ground() -> TerrainComponent {
+    return {
+      .world_size = {64.0f, 64.0f},
+      .height_range = {-8.0f, 8.0f},
+      .resolution = 128,
+      .patch_count = 8,
+      .height_amplitude = 1e-5f,
+      .erosion_strength = 0.0f,
+      .altitude_snow_begin = 2.0f,
+      .altitude_snow_end = 3.0f,
+      .layer_grass = create_material({.albedo_color = {0.0f, 1.0f, 0.0f, 1.0f}}),
+      .layer_rock = create_material({.albedo_color = OPAQUE_RED}),
+      .layer_drainage = create_material({.albedo_color = {0.0f, 1.0f, 0.0f, 1.0f}}),
+      .layer_snow = create_material({.albedo_color = OPAQUE_BLUE}),
+      .collision_enabled = false,
+    };
+  }
+
+  static auto hills() -> TerrainComponent {
+    auto ground = flat_ground();
+    ground.height_amplitude = 0.6f;
+    ground.height_frequency = 4.0f;
+    ground.slope_rock_begin = 0.0f;
+    ground.slope_rock_end = 0.5f;
+    ground.altitude_snow_begin = 0.6f;
+    ground.altitude_snow_end = 0.7f;
+
+    return ground;
+  }
+
+  auto add_terrain(const TerrainComponent& component, glm::vec3 position = {}) -> flecs::entity {
+    auto terrain = scene->create_entity("terrain");
+    terrain.set<TransformComponent>({.position = position}).set<TerrainComponent>(component);
+
+    return terrain;
+  }
+
+  // 64 pixels are twice as many units as it is high
+  auto look_down_from(glm::vec3 position) -> void {
+    camera.set<TransformComponent>({.position = position, .rotation = facing({0.0f, -1.0f, 0.0f})});
+  }
+
+  // holds the brush down for a tenth of a second
+  auto paint(TerrainBrush brush, glm::vec2 position) -> void {
+    brush.active = true;
+    brush.painting = true;
+    brush.ray_origin = {position.x, 20.0f, position.y};
+    brush.ray_direction = {0.0f, -1.0f, 0.0f};
+    for (auto frame = 0; frame < 4; frame++) {
+      scene->terrain->brush = brush;
+      submit_frame(Timestep(25.0), false);
+    }
+    App::get_rendercontext().wait_idle();
+  }
+
+  // the outline of a debug view darkens what is seen at a low angle
+  static auto is_grass(Pixel pixel) -> bool { return pixel[0] == 0 && pixel[1] > 200 && pixel[2] == 0; }
+
+  auto show(GPU::DebugView view) -> void { scene->renderer_cvar.cvar_debug_view.set(std::to_underlying(view)); }
+};
+
+TEST_F(SceneTerrainGPU, TheGroundIsBelowTheHorizon) {
+  auto terrain = add_terrain(flat_ground());
+  show(GPU::DebugView::Albedo);
+  camera.set<TransformComponent>({.position = {0.0f, 4.0f, 0.0f}});
+  auto frame = draw_entities();
+  EXPECT_EQ(frame.picture.at(32, 10), BLACK);
+  EXPECT_EQ(frame.at(32, 10), flecs::entity());
+  // the edge of it is 32 away, which is 4 pixels below the horizon
+  EXPECT_EQ(frame.picture.at(32, 34), BLACK);
+  for (const auto y : {38_u32, 48_u32, 60_u32}) {
+    EXPECT_TRUE(is_grass(frame.picture.at(32, y)));
+    EXPECT_EQ(frame.at(32, y), terrain);
+  }
+
+  // from below there is nothing to see
+  camera.set<TransformComponent>({.position = {0.0f, -4.0f, 0.0f}});
+  EXPECT_EQ(draw_entities().picture.count(GREEN), 0);
+
+  // it goes where its entity goes
+  camera.set<TransformComponent>({.position = {0.0f, 4.0f, 0.0f}});
+  terrain.set<TransformComponent>({.position = {0.0f, 3.0f, 0.0f}});
+  scene->terrain_dirty = true;
+  frame = draw_entities();
+  EXPECT_TRUE(is_grass(frame.picture.at(32, 34)));
+
+  terrain.destruct();
+  frame = draw_entities();
+  EXPECT_EQ(frame.picture.count(BLACK), SIZE * SIZE);
+}
+
+TEST_F(SceneTerrainGPU, TheGroundAndMeshesHideEachOther) {
+  auto terrain = add_terrain(flat_ground());
+  // half in the ground
+  auto square = add_square("square", {0.0f, 0.0f, -8.0f}, 2.0f, {1.0f, 0.0f, 0.0f});
+  show(GPU::DebugView::Albedo);
+  camera.set<TransformComponent>({.position = {0.0f, 1.0f, 0.0f}});
+  for (const auto is_culling : {1, 0}) {
+    SCOPED_TRACE(is_culling);
+    scene->renderer_cvar.cvar_culling_occlusion.set(is_culling);
+    for (auto repeat = 0; repeat < 3; repeat++) {
+      const auto frame = draw_entities();
+      // 4 pixels are a unit there, the ground is a unit below the camera and the top a unit above it
+      EXPECT_EQ(frame.at(32, 30), square);
+      EXPECT_EQ(frame.at(32, 34), square);
+      EXPECT_EQ(frame.at(32, 38), terrain);
+      EXPECT_EQ(frame.at(32, 26), flecs::entity());
+      EXPECT_EQ(frame.picture.at(32, 34), RED);
+      EXPECT_TRUE(is_grass(frame.picture.at(32, 40)));
+    }
+  }
+}
+
+// a frame draws what the one before it saw, then what that got wrong
+TEST_F(SceneTerrainGPU, NothingIsMissingWhileTheCameraMoves) {
+  auto component = hills();
+  component.patch_count = 32;
+  add_terrain(component);
+  add_square("wall", {4.0f, 0.0f, -6.0f}, 4.0f, {0.0f, 0.0f, 1.0f});
+  show(GPU::DebugView::Albedo);
+  for (auto step = 0; step < 12; step++) {
+    SCOPED_TRACE(step);
+    const auto angle = static_cast<f32>(step) * 0.55f;
+    camera.set<TransformComponent>({
+      .position = {std::sin(angle) * 6.0f, 6.0f, std::cos(angle) * 9.0f},
+      .rotation = facing({std::sin(angle * 1.7f), -0.3f, -std::cos(angle * 1.7f)}),
+    });
+    scene->renderer_cvar.cvar_culling_occlusion.set(1);
+    const auto culled = draw_frame();
+    scene->renderer_cvar.cvar_culling_occlusion.set(0);
+    const auto whole = draw_frame();
+    EXPECT_EQ(culled.pixels, whole.pixels);
+    EXPECT_GT(SIZE * SIZE - whole.count(BLACK), 500);
+    // so the next one starts from what this one saw
+    scene->renderer_cvar.cvar_culling_occlusion.set(1);
+    draw_frame();
+  }
+}
+
+TEST_F(SceneTerrainGPU, SlopesAreLitByWhereTheyFace) {
+  add_terrain(flat_ground());
+  auto sun = add_sun({0.0f, 1.0f, 0.0f}, 2.0f);
+  scene->renderer_cvar.cvar_debug_view.set(std::to_underlying(GPU::DebugView::None));
+  look_down_from({0.0f, 10.0f, 0.0f});
+  draw_frame();
+  paint({.radius_world = 6.0f, .height_rate = 30.0f}, {0.0f, 0.0f});
+
+  // the sun is on the right, so the right side of the hill is the brighter one
+  sun.set<TransformComponent>({.rotation = facing({1.0f, 1.0f, 0.0f})});
+  const auto frame = draw_frame();
+  EXPECT_GT(frame.at(42, 32)[1], frame.at(4, 32)[1] + 10);
+  EXPECT_LT(frame.at(22, 32)[1], frame.at(4, 32)[1] - 10);
+}
+
+TEST_F(SceneTerrainGPU, ABrushShapesTheGround) {
+  add_terrain(flat_ground());
+  show(GPU::DebugView::Albedo);
+  camera.set<TransformComponent>({.position = {0.0f, 2.0f, 0.0f}});
+  // there is no terrain before the first frame
+  EXPECT_EQ(draw_frame().at(32, 26), BLACK);
+  EXPECT_FALSE(scene->terrain->edits_dirty);
+
+  const auto raise = TerrainBrush{.radius_world = 6.0f, .height_rate = 40.0f};
+  paint(raise, {0.0f, -10.0f});
+  EXPECT_TRUE(scene->terrain->edits_dirty);
+  EXPECT_FALSE(scene->terrain->brush.active);
+  auto frame = draw_frame();
+  EXPECT_TRUE(is_grass(frame.at(32, 26)));
+  EXPECT_EQ(frame.at(4, 26), BLACK);
+  EXPECT_EQ(frame.at(60, 26), BLACK);
+
+  // only what a bake makes out of the edits is there afterwards, and it's the same
+  scene->terrain->bake(App::get_rendercontext());
+  EXPECT_EQ(draw_frame().pixels, frame.pixels);
+
+  auto lower = raise;
+  lower.invert = true;
+  paint(lower, {0.0f, -10.0f});
+  EXPECT_EQ(draw_frame().at(32, 26), BLACK);
+
+  // beside the terrain
+  paint(raise, {0.0f, -10.0f});
+  frame = draw_frame();
+  paint(raise, {100.0f, -10.0f});
+  EXPECT_EQ(draw_frame().pixels, frame.pixels);
+}
+
+TEST_F(SceneTerrainGPU, ABrushPaintsLayers) {
+  add_terrain(flat_ground());
+  show(GPU::DebugView::Albedo);
+  look_down_from({0.0f, 8.0f, 0.0f});
+  EXPECT_EQ(draw_frame().at(32, 32), GREEN);
+
+  const auto rock = TerrainBrush{
+    .mode = GPU::TerrainBrushMode::PaintLayer,
+    .radius_world = 4.0f,
+    .blend_rate = 100.0f,
+    .layer = 1
+  };
+  paint(rock, {3.0f, 0.0f});
+  auto frame = draw_frame();
+  EXPECT_EQ(frame.at(44, 32), RED);
+  EXPECT_EQ(frame.at(20, 32), GREEN);
+  EXPECT_EQ(frame.at(32, 10), GREEN);
+
+  // a brush that is only there shows its reach
+  scene->terrain->brush = {
+    .active = true,
+    .ray_origin = {0.0f, 20.0f, 0.0f},
+    .ray_direction = {0.0f, -1.0f, 0.0f},
+    .radius_world = 5.0f,
+  };
+  const auto ring = draw_frame();
+  EXPECT_NE(ring.pixels, frame.pixels);
+  EXPECT_EQ(ring.at(32, 32), frame.at(32, 32));
+  EXPECT_EQ(draw_frame().pixels, frame.pixels);
+}
+
+TEST_F(SceneTerrainGPU, DecalsCoverTheGround) {
+  auto terrain = add_terrain(flat_ground());
+  terrain.set<LayerComponent>({.layer = 2});
+  auto decal = scene->create_entity("decal");
+  decal.set<TransformComponent>({.rotation = facing({0.0f, -1.0f, 0.0f}), .scale = {4.0f, 4.0f, 2.0f}});
+  decal.set<DecalComponent>(
+    {.material = create_material({.albedo_color = OPAQUE_RED}), .depth_fade = 0.0f, .layer_mask = 2}
+  );
+  show(GPU::DebugView::Albedo);
+  look_down_from({0.0f, 8.0f, 0.0f});
+  // 4 pixels are a unit
+  auto frame = draw_frame();
+  EXPECT_EQ(frame.at(32, 32), RED);
+  EXPECT_EQ(frame.at(26, 38), RED);
+  EXPECT_EQ(frame.at(20, 32), GREEN);
+
+  decal.get_mut<DecalComponent>().layer_mask = 1;
+  EXPECT_EQ(draw_frame().at(32, 32), GREEN);
+}
+
+TEST_F(SceneTerrainGPU, EveryViewAndEffectTakesTerrain) {
+  auto terrain = add_terrain(hills());
+  add_sun({0.3f, 1.0f, 0.3f}, 2.0f);
+  add_light({.type = LightComponent::LightType::Point, .intensity = 50.0f, .radius = 20.0f}, {0.0f, 8.0f, -8.0f});
+  add_fog({});
+  camera.set<TransformComponent>({.position = {0.0f, 8.0f, 8.0f}, .rotation = facing({0.0f, -0.4f, -1.0f})});
+  for (const auto has_mesh : {false, true}) {
+    SCOPED_TRACE(has_mesh);
+    if (has_mesh) {
+      add_square("glass", {0.0f, 7.0f, 4.0f}, 0.5f, clear_glass({1.0f, 1.0f, 1.0f}));
+    }
+    for (auto view = 0; view < std::to_underlying(GPU::DebugView::Count); view++) {
+      SCOPED_TRACE(view);
+      scene->renderer_cvar.cvar_debug_view.set(view);
+      EXPECT_EQ(draw_entities(Timestep(16.0)).at(32, 60), terrain);
+    }
+  }
 }
 } // namespace ox

@@ -42,6 +42,12 @@ struct RefractorSurface {
 struct RefractorResult {
     f32x3 color;
     f32 alpha;
+    f32 reactive;
+};
+
+struct FragmentOutput {
+    f32x4 color : SV_Target0;
+    f32 reactive : SV_Target1;
 };
 
 // cubic b-spline from four bilinear taps, plain bilinear on the low mips reads as blocks
@@ -182,6 +188,7 @@ func shade_glass(in RefractorSurface s, in FogSample fog) -> RefractorResult {
     result.color = clamp(com::sanitize(color), f32x3(0.0), f32x3(8000.0));
     let mean_fresnel = dot(F, f32x3(1.0 / 3.0));
     result.alpha = saturate(1.0 - transmission * (1.0 - mean_fresnel) * (1.0 - transmitted_sample.a));
+    result.reactive = 0.1 * transmission;
 
     return result;
 }
@@ -206,12 +213,14 @@ func shade_water(
     result.color = clamp(com::sanitize(color), f32x3(0.0), f32x3(8000.0));
     let mean_fresnel = dot(F, f32x3(1.0 / 3.0));
     result.alpha = saturate(1.0 - (1.0 - mean_fresnel) * (1.0 - transmitted_sample.a));
+    // moving ripples would leave trails
+    result.reactive = 0.3;
 
     return result;
 }
 
 [[shader("fragment")]]
-func fs_main(VertexOutput input) -> f32x4 {
+func fs_main(VertexOutput input) -> FragmentOutput {
     let pixel = i32x2(input.position.xy);
     let texel = refractor_visbuffer.Load(i32x3(pixel, 0));
     if (texel == ~0u) {
@@ -276,5 +285,9 @@ func fs_main(VertexOutput input) -> f32x4 {
     let is_blended = HAS_FLAG(material.flags, MaterialFlag::AlphaBlend);
     let coverage = select(is_blended, saturate(surface.albedo.a), 1.0);
 
-    return lerp(background, f32x4(shaded.color, shaded.alpha), coverage);
+    FragmentOutput output;
+    output.color = lerp(background, f32x4(shaded.color, shaded.alpha), coverage);
+    output.reactive = shaded.reactive;
+
+    return output;
 }
