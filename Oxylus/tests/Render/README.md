@@ -14,9 +14,10 @@ cover what the engine builds on it.
   blur and bend what is behind them, that what blends needs no order, that both are lit like what is opaque, that cached
   shadows look the same as freshly drawn ones, that contact shadows find what those miss, that occlusion culling leaves
   out what is hidden without changing a pixel, what order sprites and particles are drawn in, how particles are born,
-  move, age and die, that skinned meshes and their shadows follow the pose, that mirrors, glossy surfaces and glass show
-  what is on screen and the sky where that ends, that a target may have any size, that the image the editor picks and
-  outlines entities by agrees with the picture, and that mesh shaders draw the same as vertex shaders.
+  move, age and die, that skinned meshes, their shadows and their motion vectors follow the pose, that mirrors, glossy
+  surfaces and glass show what is on screen and the sky where that ends, that a target may have any size, that the image
+  the editor picks and outlines entities by agrees with the picture, and that mesh shaders draw the same as vertex
+  shaders.
 - `TestHiZGPU` checks every level of the depth hierarchy that culls against the CPU, at sizes that aren't powers of two,
   tiny or much wider than high.
 - `TestRmlRenderGPU` (`tests/UI`) and `TestModelLoadGPU` (`tests/Asset`) read back what the UI draws and what the model

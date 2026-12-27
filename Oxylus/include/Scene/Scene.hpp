@@ -152,6 +152,9 @@ struct AnimationInstance {
   GPU::MeshBounds bounds = {};
   // of the pose its meshes were last drawn in, empty until they were in any but the one they were made in
   option<GPU::MeshBounds> drawn_bounds = nullopt;
+  // its bones in `Scene::drawn_skinning_transforms`, none before the first time they were drawn
+  u32 drawn_bone_offset = 0;
+  u32 drawn_bone_count = 0;
   // advanced since the last prepare_render, so anything skinned from it has to be re-uploaded and
   // re-skinned
   bool advanced = false;
@@ -229,7 +232,7 @@ public:
   std::vector<GPU::TransformID> dirty_transforms = {};
   // `previous_world` is only corrected after the renderer has already uploaded, so the corrected
   // value has to be re-uploaded the frame after a transform goes dirty. Without this a transform
-  // that is created and never touched again keeps a zero `previous_world` on the GPU forever.
+  // that moves once and is never touched again keeps moving on the GPU forever.
   std::vector<GPU::TransformID> previously_dirty_transforms = {};
   std::vector<flecs::entity_t> pending_transform_entities = {};
   std::vector<MeshInstanceID> dirty_mesh_instances = {};
@@ -251,6 +254,8 @@ public:
   SlotMap<AnimationInstance, AnimationInstanceID> animation_instances = {};
   ankerl::unordered_dense::map<flecs::entity, AnimationInstanceID> entity_to_animation_instance_map = {};
   std::vector<GPU::SkinningTransform> skinning_transforms = {};
+  // what they were in the last frame that was drawn, and where. Motion vectors start there
+  std::vector<GPU::SkinningTransform> drawn_skinning_transforms = {};
   // the instances whose pose changes this frame, kept to reuse its storage
   std::vector<AnimationInstance*> animation_evaluation_queue = {};
   u32 skinned_vertex_total = 0;

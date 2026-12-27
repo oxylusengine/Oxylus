@@ -1170,7 +1170,8 @@ auto ViewportPanel::draw_render_settings(this ViewportPanel& self, SettingsUI& u
         "Transparency Coverage",
         "Refractors",
         "Refractor Depth",
-        "Reactive Mask"
+        "Reactive Mask",
+        "Motion"
       };
       ui.combo("Visualization", cvar_sys.cvar_debug_view, debug_views);
     }

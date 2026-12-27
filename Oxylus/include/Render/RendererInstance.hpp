@@ -53,6 +53,8 @@ struct RendererInstanceUpdateInfo {
 
   std::span<const SkinnedMeshInstance> skinned_mesh_instances = {};
   std::span<GPU::SkinningTransform> skinning_transforms = {};
+  // of the last frame, empty in the first one
+  std::span<const GPU::SkinningTransform> previous_skinning_transforms = {};
   u32 skinned_vertex_total = 0;
 
   std::span<GPU::MeshBounds> removed_mesh_bounds = {};

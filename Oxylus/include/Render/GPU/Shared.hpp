@@ -136,6 +136,7 @@ enum class DebugView : i32 {
   Refractors,
   RefractorDepth,
   ReactiveMask,
+  Motion,
 
   Count,
 };
@@ -229,6 +230,8 @@ struct SkinJob {
   u32 mesh_instance_index = 0;
   u32 vertex_offset = 0;
   u32 bone_offset = 0;
+  // in the bones of the last frame, ~0 for a pose that didn't move
+  u32 previous_bone_offset = ~0u;
   u32 vertex_count = 0;
   u32 bone_count = 0;
   // every job's workgroups follow the previous job's in the one skinning dispatch
@@ -263,6 +266,8 @@ struct MeshInstance {
   // zero for a static instance so the mesh's own pointers and bounds are used
   OX_PTR(u16x4) skinned_vertex_positions = {};
   OX_PTR(u32) skinned_vertex_normals = {};
+  // where the last frame's pose had them, for motion vectors
+  OX_PTR(u16x4) previous_skinned_positions = {};
   MeshBounds skinned_bounds = {};
 };
 

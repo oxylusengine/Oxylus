@@ -23,6 +23,8 @@ struct SkinnedMeshInstance {
   // into the scene-wide skinned vertex arena, in vertices
   u32 vertex_offset = 0;
   u32 bone_offset = 0;
+  // the pose it was last drawn in, into `Scene::drawn_skinning_transforms`. ~0 when it has none or didn't move since
+  u32 previous_bone_offset = ~0_u32;
   // zero until the skeleton asset finishes loading, so the instance renders in bind pose till then
   u32 bone_count = 0;
   // the SlotMap slot this instance came from, which survives a rebuild of the instance array and is
@@ -36,8 +38,8 @@ struct SkinnedMeshInstance {
   u32 index_count = 0;
   // a pose that did not move reskins to the same vertices, so its structure is still valid
   bool pose_advanced = false;
-  // skinning runs again for this frame, either because the pose moved or because the vertices it
-  // reads were still uploading the last time it ran
+  // skinning runs again for this frame, because the pose moved, because it moved in the last one and its previous
+  // positions have to catch up, or because the vertices it reads were still uploading the last time it ran
   bool needs_skinning = false;
   bool is_skinned_from_ready_mesh = false;
   AnimationInstanceID animation_instance_id = AnimationInstanceID::Invalid;

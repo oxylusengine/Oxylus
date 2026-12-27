@@ -89,7 +89,8 @@ static auto to_shown_view(
     case GPU::DebugView::GeometricNormal     :
     case GPU::DebugView::RMVSM               :
     case GPU::DebugView::RMVSMPointSpot      :
-    case GPU::DebugView::ReactiveMask        : return view;
+    case GPU::DebugView::ReactiveMask        :
+    case GPU::DebugView::Motion              : return view;
     case GPU::DebugView::GTAO                : return has_ambient_occlusion ? view : GPU::DebugView::None;
     case GPU::DebugView::SSSRReflection      :
     case GPU::DebugView::SSSRConfidence      :
@@ -677,6 +678,7 @@ static auto draw_debug_view(
        {gbuffer.emissive, gir::Access::FragmentSampled},
        {gbuffer.metallic_roughness, gir::Access::FragmentSampled},
        {ambient_occlusion, gir::Access::FragmentSampled},
+       {gbuffer.velocity, gir::Access::FragmentSampled},
        {visbuffer.meshlet_instances, gir::Access::FragmentRead},
        {scene.mesh_instances, gir::Access::FragmentRead},
        {scene.meshes, gir::Access::FragmentRead}}
@@ -694,9 +696,10 @@ static auto draw_debug_view(
     .bind_image(0, 6, gbuffer.emissive)
     .bind_image(0, 7, gbuffer.metallic_roughness)
     .bind_image(0, 8, ambient_occlusion)
-    .bind_buffer(0, 9, visbuffer.meshlet_instances)
-    .bind_buffer(0, 10, scene.mesh_instances)
-    .bind_buffer(0, 11, scene.meshes)
+    .bind_image(0, 9, gbuffer.velocity)
+    .bind_buffer(0, 10, visbuffer.meshlet_instances)
+    .bind_buffer(0, 11, scene.mesh_instances)
+    .bind_buffer(0, 12, scene.meshes)
     .push_constants(PushConstants(std::to_underlying(view), OVERDRAW_HEATMAP_SCALE))
     .draw(3, 1)
     .end_rendering();
@@ -1200,13 +1203,23 @@ auto RendererInstance::update_skinning(this RendererInstance& self, const Render
 
   // all of the bones, as most of what is animated moves every frame
   const auto bones = std::span<const GPU::SkinningTransform>(info.skinning_transforms);
-  if (!upload_array(render_context, skinning.bones, bones, {}, true, "bones")) {
+  const auto is_queued = upload_array(render_context, skinning.bones, bones, {}, true, "bones") &&
+                         upload_array(
+                           render_context,
+                           skinning.previous_bones,
+                           info.previous_skinning_transforms,
+                           {},
+                           true,
+                           "previous bones"
+                         );
+  if (!is_queued) {
     skinning.is_stale = true;
     return;
   }
 
   const auto positions = render_context.device_address(skinning.vertices);
   const auto normals = positions + skinning.normals_offset();
+  const auto previous_positions = positions + skinning.previous_positions_offset();
   auto group_count = 0_u32;
   for (const auto& skinned : info.skinned_mesh_instances) {
     if (!is_posed(skinned)) {
@@ -1216,10 +1229,12 @@ auto RendererInstance::update_skinning(this RendererInstance& self, const Render
     auto& mesh_instance = info.gpu_mesh_instances[skinned.gpu_instance_index];
     mesh_instance.skinned_vertex_positions = positions + skinned.vertex_offset * sizeof(glm::u16vec4);
     mesh_instance.skinned_vertex_normals = normals + skinned.vertex_offset * sizeof(u32);
+    mesh_instance.previous_skinned_positions = previous_positions + skinned.vertex_offset * sizeof(glm::u16vec4);
     skinning.jobs.push_back({
       .mesh_instance_index = skinned.gpu_instance_index,
       .vertex_offset = skinned.vertex_offset,
       .bone_offset = skinned.bone_offset,
+      .previous_bone_offset = skinned.previous_bone_offset,
       .vertex_count = skinned.vertex_count,
       .bone_count = skinned.bone_count,
       .first_group = group_count,

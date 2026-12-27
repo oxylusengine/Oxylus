@@ -30,8 +30,8 @@ public struct TriangleHit {
     public u32 material_index;
     public u32 transform_index;
     public f32x4x3 world_positions;
-    // object space, kept so a consumer can re-transform by the previous frame's matrix for motion vectors
-    public f32x3x3 object_positions;
+    // object space, where the last frame's pose had them. Its matrix takes them the rest of the way for motion vectors
+    public f32x3x3 previous_object_positions;
     public f32x3x3 world_normals;
     public f32x2x3 tex_coords;
     public bool valid;
@@ -76,8 +76,12 @@ func build_triangle(
 
     let transform = geometry.transforms[mesh_instance.transform_index];
     hit.transform_index = mesh_instance.transform_index;
-    hit.object_positions = mesh.positions(indices);
-    hit.world_positions = transform.to_world_positions(hit.object_positions);
+    let object_positions = mesh.positions(indices);
+    hit.previous_object_positions = object_positions;
+    if (mesh_instance.is_skinned()) {
+        hit.previous_object_positions = mesh.previous_positions(mesh_instance, indices);
+    }
+    hit.world_positions = transform.to_world_positions(object_positions);
     hit.world_normals = transform.to_world_normals(mesh.normals(indices));
     hit.tex_coords = mesh.tex_coords(indices);
     hit.valid = true;

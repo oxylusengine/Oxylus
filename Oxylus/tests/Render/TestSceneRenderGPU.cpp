@@ -472,6 +472,8 @@ TEST_F(SceneRenderGPU, EveryDebugViewLeavesTheBackgroundAlone) {
       }
       case GPU::DebugView::Roughness: EXPECT_EQ(frame.at(32, 32), (Pixel{255, 255, 255, 255})); break;
       case GPU::DebugView::Albedo   : EXPECT_EQ(frame.at(32, 32), RED); break;
+      // 0.5 in every channel, nothing moves
+      case GPU::DebugView::Motion   : EXPECT_EQ(frame.at(32, 32), (Pixel{188, 188, 188, 255})); break;
       default                       : break;
     }
   }
@@ -3084,6 +3086,27 @@ protected:
     return puppet;
   }
 
+  // in pixels, from where what is there was in the last frame. Undoes what the view does to it
+  static auto motion_at(const Frame& frame, u32 x, u32 y) -> glm::vec2 {
+    const auto to_pixels = [](u8 value) -> f32 {
+      const auto encoded = static_cast<f32>(value) / 255.0f;
+      const auto linear = encoded <= 0.04045f ? encoded / 12.92f : std::pow((encoded + 0.055f) / 1.055f, 2.4f);
+      const auto squeezed = linear * 2.0f - 1.0f;
+      return -squeezed / (1.0f - std::abs(squeezed));
+    };
+    const auto pixel = frame.at(x, y);
+
+    return {to_pixels(pixel[0]), to_pixels(pixel[1])};
+  }
+
+  static auto expect_motion(const Frame& frame, u32 x, u32 y, glm::vec2 expected) -> void {
+    // the view has 8 bits, and fewer of them the faster something is
+    const auto motion = motion_at(frame, x, y);
+    const auto tolerance = (glm::abs(expected) + 1.0f) * (glm::abs(expected) + 1.0f) * 0.01f;
+    EXPECT_NEAR(motion.x, expected.x, tolerance.x) << "at " << x << " " << y;
+    EXPECT_NEAR(motion.y, expected.y, tolerance.y) << "at " << x << " " << y;
+  }
+
   static auto count_different(const Frame& left, const Frame& right) -> i64 {
     auto different = 0_i64;
     for (auto pixel = 0_sz; pixel < left.pixels.size(); pixel++) {
@@ -3286,6 +3309,206 @@ TEST_F(SceneSkinningGPU, APoseWaitsUntilItIsDrawn) {
   draw_frame(Timestep(1000.0));
   camera.set<CameraComponent>(lens);
   EXPECT_EQ(draw_frame().at(32, 48), RED);
+}
+
+// 8 pixels are a unit there, and y points down on the screen
+TEST_F(SceneSkinningGPU, MotionFollowsTheBones) {
+  scene->renderer_cvar.cvar_debug_view.set(std::to_underlying(GPU::DebugView::Motion));
+  constexpr static auto STILL = glm::vec2(0.0f);
+  const auto step = Timestep(125.0);
+  auto puppet = add_puppet(
+    {0.0f, 0.0f, -4.0f},
+    create_clip(at(RIGHT), at({2.0f, 2.0f, 0.0f})),
+    {.albedo_color = OPAQUE_RED}
+  );
+  // there is nothing it could have moved from at first
+  for (auto i = 0; i < 2; i++) {
+    const auto frame = draw_frame();
+    expect_motion(frame, 16, 32, STILL);
+    expect_motion(frame, 48, 32, STILL);
+  }
+  for (const auto y : {30_u32, 28_u32}) {
+    const auto frame = draw_frame(step);
+    expect_motion(frame, 16, 32, STILL);
+    expect_motion(frame, 48, y, {0.0f, -2.0f});
+  }
+
+  // twice as far, and then no more
+  expect_motion(draw_frame(Timestep(250.0)), 48, 24, {0.0f, -4.0f});
+  for (auto i = 0; i < 3; i++) {
+    expect_motion(draw_frame(), 48, 24, STILL);
+  }
+  EXPECT_FALSE(scene->skinned_mesh_instances.front().needs_skinning);
+
+  // on top of what moves everything
+  puppet.set<TransformComponent>({.position = {-0.25f, 0.0f, -4.0f}});
+  auto frame = draw_frame(step);
+  expect_motion(frame, 16, 32, {-2.0f, 0.0f});
+  expect_motion(frame, 46, 22, {-2.0f, -2.0f});
+  camera.set<TransformComponent>({.position = {-0.25f, 0.0f, 0.0f}});
+  frame = draw_frame();
+  expect_motion(frame, 16, 32, {2.0f, 0.0f});
+  expect_motion(frame, 48, 22, {2.0f, 0.0f});
+  frame = draw_frame();
+  expect_motion(frame, 16, 32, STILL);
+  expect_motion(frame, 48, 22, STILL);
+}
+
+// the same as if every square was an entity where its bone is
+TEST_F(SceneSkinningGPU, SkinnedMeshesMoveLikeAnyOther) {
+  scene->renderer_cvar.cvar_debug_view.set(std::to_underlying(GPU::DebugView::Motion));
+  const auto surface = Material{.albedo_color = OPAQUE_RED};
+  const auto position = glm::vec3(0.0f, 0.0f, -4.0f);
+  const auto axis = glm::normalize(glm::vec3(0.3f, 1.0f, 0.2f));
+  const auto start = BoneTransform::from_trs({1.5f, 0.5f, 0.5f}, glm::angleAxis(0.3f, axis), 1.3f);
+  const auto end = BoneTransform::from_trs({1.4f, 0.7f, 0.6f}, glm::angleAxis(0.4f, axis), 1.4f);
+  const auto draw_frames = [&](const auto& move) -> std::vector<Frame> {
+    auto frames = std::vector<Frame>();
+    camera.set<TransformComponent>({});
+    draw_frame();
+    move();
+    camera.set<TransformComponent>({.position = {0.1f, 0.05f, 0.1f}});
+    frames.push_back(draw_frame(Timestep(1000.0)));
+    frames.push_back(draw_frame());
+
+    return frames;
+  };
+
+  auto puppet = add_puppet(position, create_clip(start, end), surface);
+  const auto skinned = draw_frames([] {});
+  puppet.destruct();
+  add_square("left", position + LEFT, 0.5f, surface);
+  auto right = add_square("right", position, 0.5f, surface);
+  const auto place = [&right, &position](const BoneTransform& bone) -> void {
+    right.set<TransformComponent>({
+      .position = position + bone.translation(),
+      .rotation = bone.rotation,
+      .scale = glm::vec3(bone.scale()),
+    });
+  };
+  place(start);
+  const auto others = draw_frames([&place, &end] { place(end); });
+
+  for (auto i = 0_sz; i < skinned.size(); i++) {
+    EXPECT_EQ(count_different(skinned[i], others[i]), 0) << "in frame " << i;
+  }
+  EXPECT_GT(glm::length(motion_at(skinned[0], 44, 26)), 1.0f);
+  expect_motion(skinned[1], 44, 26, {0.0f, 0.0f});
+}
+
+// it can only keep the picture of the last frames where it knows how something moved
+TEST_F(SceneSkinningGPU, TheUpscalerFollowsTheBones) {
+  auto& cvar = scene->renderer_cvar;
+  cvar.cvar_debug_view.set(std::to_underlying(GPU::DebugView::None));
+  add_sky({}, {1.0f, 1.0f, 1.0f});
+  const auto pattern = create_texture(VK_FORMAT_R8G8B8A8_UNORM, 8, 8, [](u32 x, u32 y) -> Pixel {
+    // the same upside down, which one of the two models has it
+    return (x + std::min(y, 7 - y)) % 2 == 0 ? Pixel{255, 255, 255, 255} : Pixel{0, 0, 0, 255};
+  });
+  const auto surface = Material{.albedo_color = {1.0f, 1.0f, 1.0f, 1.0f}, .albedo_texture = pattern.uuid()};
+  const auto position = glm::vec3(0.0f, 0.0f, -4.0f);
+  constexpr static auto END = glm::vec3(0.0f, 0.5f, 0.0f);
+  const auto draw_moving = [&](const auto& move) -> Frame {
+    // starts over, so both runs see the same jitter
+    cvar.cvar_upscaler_backend.set(0);
+    draw_frame();
+    cvar.cvar_upscaler_backend.set(1);
+    auto frame = Frame{};
+    for (auto i = 1; i <= 12; i++) {
+      move(static_cast<f32>(i) / 16.0f);
+      frame = draw_frame(Timestep(1000.0 / 16.0));
+    }
+
+    return frame;
+  };
+
+  auto puppet = add_puppet(position, create_clip(at(RIGHT), at(END)), surface);
+  const auto skinned = draw_moving([](f32) {});
+  puppet.destruct();
+  add_square("left", position + LEFT, 0.5f, surface);
+  auto right = add_square("right", position + RIGHT, 0.5f, surface);
+  const auto other = draw_moving([&right, &position](f32 time) {
+    right.set<TransformComponent>({.position = position + glm::mix(RIGHT, END, time)});
+  });
+  EXPECT_LE(count_different(skinned, other), 2);
+  EXPECT_GT(other.count(BLACK), 0);
+}
+
+// neither the bones nor the vertices have to be where they were in the last frame
+TEST_F(SceneSkinningGPU, MotionOutlivesWhatComesAndGoes) {
+  scene->renderer_cvar.cvar_debug_view.set(std::to_underlying(GPU::DebugView::Motion));
+  // sees the middle of the world, where something without a last frame would seem to come from
+  camera.set<TransformComponent>({.position = {0.0f, 0.0f, 4.0f}});
+  const auto step = Timestep(125.0);
+  const auto up = create_clip(at(RIGHT), at({2.0f, 2.0f, 0.0f}));
+  const auto down = create_clip(at(RIGHT), at({2.0f, -2.0f, 0.0f}));
+  const auto surface = Material{.albedo_color = OPAQUE_RED};
+  auto first = add_puppet({0.0f, 2.0f, 0.0f}, down, surface);
+  add_puppet({0.0f, 0.0f, 0.0f}, up, surface);
+  draw_frame();
+  auto frame = draw_frame(step);
+  expect_motion(frame, 48, 18, {0.0f, 2.0f});
+  expect_motion(frame, 48, 30, {0.0f, -2.0f});
+
+  first.destruct();
+  expect_motion(draw_frame(step), 48, 28, {0.0f, -2.0f});
+
+  // as many bones as before, in another order
+  first = add_puppet({0.0f, -2.0f, 0.0f}, down, surface);
+  frame = draw_frame(step);
+  expect_motion(frame, 48, 26, {0.0f, -2.0f});
+  expect_motion(frame, 48, 50, {0.0f, 0.0f});
+  first.destruct();
+  first = add_puppet({0.0f, -2.0f, 0.0f}, down, surface);
+  frame = draw_frame(step);
+  expect_motion(frame, 48, 24, {0.0f, -2.0f});
+  expect_motion(frame, 48, 50, {0.0f, 0.0f});
+
+  for (auto i = 0_u32; i < 3; i++) {
+    add_puppet({0.0f, 20.0f, 0.0f}, down, surface);
+    add_square(fmt::format("square {}", i), {-3.0f, 3.0f - static_cast<f32>(i), 0.0f}, 0.25f, {0.0f, 1.0f, 0.0f});
+    frame = draw_frame(step);
+    expect_motion(frame, 8, 8 + i * 8, {0.0f, 0.0f});
+    expect_motion(frame, 48, 22 - i * 2, {0.0f, -2.0f});
+    expect_motion(frame, 48, 52 + i * 2, {0.0f, 2.0f});
+  }
+}
+
+// like anything that moves by its transform, what isn't drawn is left out
+TEST_F(SceneSkinningGPU, MotionStopsWhenAPoseIsNotDrawn) {
+  scene->renderer_cvar.cvar_debug_view.set(std::to_underlying(GPU::DebugView::Motion));
+  const auto step = Timestep(125.0);
+  const auto clip = create_clip(at(RIGHT), at({2.0f, 2.0f, 0.0f}));
+  auto puppet = add_puppet({0.0f, 0.0f, -4.0f}, clip, {.albedo_color = OPAQUE_RED});
+  draw_frame();
+  expect_motion(draw_frame(step), 48, 30, {0.0f, -2.0f});
+
+  // prepared twice for one frame
+  scene->runtime_update(step);
+  scene->prepare_render();
+  for (auto i = 0; i < 2; i++) {
+    expect_motion(draw_frame(), 48, 28, {0.0f, 0.0f});
+  }
+
+  // drawn without a camera to see it
+  auto lens = camera.get<CameraComponent>();
+  camera.remove<CameraComponent>();
+  draw_frame(step);
+  camera.set<CameraComponent>(lens);
+  draw_frame();
+  for (auto i = 0; i < 2; i++) {
+    expect_motion(draw_frame(), 48, 26, {0.0f, 0.0f});
+  }
+  expect_motion(draw_frame(step), 48, 24, {0.0f, -2.0f});
+
+  // back to how it was made, and into the pose again
+  puppet.remove<AnimatorComponent>();
+  draw_frame();
+  expect_motion(draw_frame(), 48, 32, {0.0f, 0.0f});
+  puppet.set<AnimatorComponent>({.clip_uuid = clip, .loop = false});
+  draw_frame();
+  expect_motion(draw_frame(), 48, 32, {0.0f, 0.0f});
+  expect_motion(draw_frame(step), 48, 30, {0.0f, -2.0f});
 }
 
 // every one of them moves the vertices the one before it may still be drawing

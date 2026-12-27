@@ -19,7 +19,9 @@ struct Skinning {
 
   // the bones of every skeleton, only written by uploads
   gir::Buffer bones = {};
-  // all positions and then all normals, only written by `skin_vertices`
+  // the same for the pose they were last drawn in, null until one has moved
+  gir::Buffer previous_bones = {};
+  // all positions, then all normals, then all positions of the last frame, only written by `skin_vertices`
   gir::Buffer vertices = {};
   // whether what is in there is of no use to the instances
   bool is_stale = true;
@@ -32,6 +34,7 @@ struct Skinning {
 
   // where in `vertices` the normals start
   auto normals_offset(this const Skinning& self) -> u64;
+  auto previous_positions_offset(this const Skinning& self) -> u64;
 };
 
 // moves the vertices of the jobs to where the bones are now. Every pass that reads vertices has to declare what this

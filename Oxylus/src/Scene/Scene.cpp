@@ -2133,6 +2133,8 @@ auto Scene::prepare_render(this Scene& self) -> void {
       auto cached_model_id = ModelID::Invalid;
       auto cached_model = AssetView<Model>();
       for (auto& skinned : self.skinned_mesh_instances) {
+        const auto was_moving = skinned.previous_bone_offset != ~0_u32;
+        skinned.previous_bone_offset = ~0_u32;
         skinned.pose_advanced = false;
         skinned.needs_skinning = false;
 
@@ -2150,6 +2152,9 @@ auto Scene::prepare_render(this Scene& self) -> void {
         skinned.bone_offset = animation_instance->bone_offset;
         skinned.bone_count = animation_instance->bone_count;
         skinned.pose_advanced = animation_instance->advanced;
+        if (skinned.pose_advanced && animation_instance->drawn_bone_count == skinned.bone_count) {
+          skinned.previous_bone_offset = animation_instance->drawn_bone_offset;
+        }
 
         // the model may have finished loading long after `meshes_dirty` last fired, so the range the
         // per-instance acceleration structure is built from is re-read rather than captured once
@@ -2169,8 +2174,9 @@ auto Scene::prepare_render(this Scene& self) -> void {
         }
 
         // a still pose keeps its skinned vertices, except that the first frame its mesh is ready
-        // skins once more, because every earlier run may have read vertices still uploading
-        skinned.needs_skinning = skinned.pose_advanced || !skinned.is_skinned_from_ready_mesh;
+        // skins once more, because every earlier run may have read vertices still uploading, and so does
+        // the first frame it stands still, because its previous positions are still those of a moving one
+        skinned.needs_skinning = skinned.pose_advanced || was_moving || !skinned.is_skinned_from_ready_mesh;
         skinned.is_skinned_from_ready_mesh = is_mesh_ready;
 
         if (animation_instance->advanced) {
@@ -2188,6 +2194,15 @@ auto Scene::prepare_render(this Scene& self) -> void {
             animation_instance->advanced = false;
             animation_instance->drawn_bounds = animation_instance->bounds;
           }
+        }
+      }
+    }
+
+    // what is new wasn't anywhere before, and would seem to come from the middle of the world
+    for (const auto transform_id : self.dirty_transforms) {
+      if (auto* gpu_transform = self.transforms.slot(transform_id)) {
+        if (gpu_transform->previous_world == glm::mat4{}) {
+          gpu_transform->previous_world = gpu_transform->world;
         }
       }
     }
@@ -2216,6 +2231,7 @@ auto Scene::prepare_render(this Scene& self) -> void {
       .is_gpu_meshes_changed = self.is_gpu_meshes_changed,
       .skinned_mesh_instances = self.skinned_mesh_instances,
       .skinning_transforms = self.skinning_transforms,
+      .previous_skinning_transforms = self.drawn_skinning_transforms,
       .skinned_vertex_total = self.skinned_vertex_total,
       .removed_mesh_bounds = self.removed_mesh_bounds,
     };
@@ -2228,6 +2244,15 @@ auto Scene::prepare_render(this Scene& self) -> void {
     }
 
     self.previously_dirty_transforms = self.dirty_transforms;
+
+    // all of them at once, so what the instances remember always is about the same copy
+    if (std::ranges::any_of(self.skinned_mesh_instances, &SkinnedMeshInstance::pose_advanced)) {
+      self.drawn_skinning_transforms = self.skinning_transforms;
+      self.animation_instances.for_each_active([](usize, AnimationInstance& instance) -> void {
+        instance.drawn_bone_offset = instance.bone_offset;
+        instance.drawn_bone_count = instance.bone_count;
+      });
+    }
   }
 }
 

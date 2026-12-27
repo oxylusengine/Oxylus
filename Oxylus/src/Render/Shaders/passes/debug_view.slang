@@ -15,6 +15,7 @@ struct ShaderParameters {
     Image2D<f32x3> emissive;
     Image2D<f32x2> metallic_roughness;
     Image2D<f32> ambient_occlusion;
+    Image2D<f32x2> velocity;
 
     StructuredBuffer<MeshletInstance> meshlet_instances;
     StructuredBuffer<MeshInstance> mesh_instances;
@@ -164,6 +165,11 @@ func fs_main(
         case DebugView::GeometricNormal: {
             let sampled_normal = params.normal.Load(u32x3(pixel_pos, 0));
             color = com::oct_to_vec3(sampled_normal.zw) * 0.5 + 0.5;
+        } break;
+        case DebugView::Motion: {
+            // gray is still, a pixel a frame is halfway to the darkest or the brightest. Points to where it came from
+            let velocity = params.velocity.Load(u32x3(pixel_pos, 0));
+            color = f32x3(velocity / (1.0 + abs(velocity)) * 0.5 + 0.5, 0.5);
         } break;
         default:;
     }

@@ -542,8 +542,7 @@ public extension Mesh {
 
     // a static mesh stores snorm16 relative to its bounds, a skinned one (and the skinned copy an instance of it
     // swaps in, which keeps the skin pointers) stores half floats in mesh space
-    public func decode_position(u32 index) -> f32x3 {
-        let packed = vertex_positions[index];
+    public func unpack_position(u16x4 packed) -> f32x3 {
         if (skin_joint_indices != nullptr) {
             return f32x3(
                 com::dequantize_half(packed.x),
@@ -559,6 +558,10 @@ public extension Mesh {
         );
 
         return bounds.aabb_center + snorm_position * (bounds.aabb_extent * 0.5);
+    }
+
+    public func decode_position(u32 index) -> f32x3 {
+        return this.unpack_position(vertex_positions[index]);
     }
 
     public func decode_normal(u32 index) -> f32x3 {
@@ -578,6 +581,13 @@ public extension Mesh {
         return { this.decode_position(indices.x),
                  this.decode_position(indices.y),
                  this.decode_position(indices.z) };
+    }
+
+    // where the last frame's pose had them, only for a skinned instance
+    public func previous_positions(in MeshInstance instance, in u32x3 indices) -> f32x3x3 {
+        return { this.unpack_position(instance.previous_skinned_positions[indices.x]),
+                 this.unpack_position(instance.previous_skinned_positions[indices.y]),
+                 this.unpack_position(instance.previous_skinned_positions[indices.z]) };
     }
 
     public func normals(in u32x3 indices) -> f32x3x3 {
