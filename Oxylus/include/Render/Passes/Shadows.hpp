@@ -50,6 +50,8 @@ struct ShadowMaps {
   Texture physical_pages = {};
   // the page each part of `physical_pages` was given to, ~0 for none
   gir::Buffer page_owners = {};
+  // a GPU::VSMMipBias, which every frame leaves for the next one
+  gir::Buffer mip_bias = {};
 
   // what the pages were drawn for
   option<SunShadow> sun = nullopt;
@@ -117,7 +119,8 @@ auto draw_shadows(
   glm::vec3 camera_position
 ) -> ShadowValues;
 
-// shows the state of the page behind every pixel, for the sun or for the first point or spot light that reaches it
+// shows the state of the page behind every pixel, for the sun or for a point or spot light that reaches it. The view of
+// those is red where a light has no page and leaks, and yellow where it has to do with a coarser one
 auto draw_shadow_debug_view(
   gir::Module& module,
   const RenderContext& render_context,

@@ -21,6 +21,8 @@ struct VSMReceiver {
     f32x2 light_xy;
     f32 depth;
     f32 slope;
+    // the least that the bias is made for, see `VSMClipmapSelection`
+    f32 texel_length;
     f32x2 base_uv;
     f32 base_uv_scale;
     VSMCenterPage center;
@@ -72,17 +74,22 @@ func get_clipmap_texel_size(in VSMContext vsm_ctx, i32 clipmap_index) -> f32 {
     return exp2(f32(clipmap_index)) * vsm_ctx.get_first_clipmap_texel_length();
 }
 
+// a coarser clipmap than the one the pixel is meant to sample still needs the bias for its own texels
+func get_receiver_texel_length(in VSMContext vsm_ctx, in VSMReceiver receiver, i32 clipmap_index) -> f32 {
+    return max(receiver.texel_length, get_clipmap_texel_size(vsm_ctx, clipmap_index));
+}
+
 func get_vsm_bias_norm(
     in VSMContext vsm_ctx,
+    in VSMReceiver receiver,
     i32 clipmap_index,
-    f32 slope,
     f32 texel_reach,
     f32 extra_bias
 ) -> f32 {
     let sqrt2 = 1.41421356;
     let quantize = 2.0 / (1 << 23);
-    let b = sqrt2 * get_clipmap_texel_size(vsm_ctx, clipmap_index) * texel_reach;
-    return (quantize + b * (1.0 + slope) + extra_bias) / vsm_ctx.z_length;
+    let b = sqrt2 * get_receiver_texel_length(vsm_ctx, receiver, clipmap_index) * texel_reach;
+    return (quantize + b * (1.0 + receiver.slope) + extra_bias) / vsm_ctx.z_length;
 }
 
 func get_vsm_slope(in VSMContext vsm_ctx, f32x3 flat_normal, f32 NoL) -> f32 {
@@ -300,7 +307,7 @@ func sample_vsm_visibility_bilinear_with_fallback(
         }
 
         let uv = get_receiver_uv(vsm_ctx, res, receiver, base_clipmap_index, clipmap_index, offset_meters);
-        let bias_norm = get_vsm_bias_norm(vsm_ctx, clipmap_index, receiver.slope, VSM_BILINEAR_TEXEL_REACH, extra_bias);
+        let bias_norm = get_vsm_bias_norm(vsm_ctx, receiver, clipmap_index, VSM_BILINEAR_TEXEL_REACH, extra_bias);
         let visibility = sample_vsm_visibility_bilinear(
             vsm_ctx, res, receiver.center, clipmap_index, uv, receiver.depth, bias_norm
         );
@@ -336,7 +343,7 @@ func pcss_soft_shadow(
     let blocker_sample_count = is_temporal ? PCSS_TEMPORAL_BLOCKER_SEARCH_SAMPLES : PCSS_BLOCKER_SEARCH_SAMPLES;
     let pcf_sample_count = is_temporal ? PCSS_TEMPORAL_PCF_SAMPLES : PCSS_PCF_SAMPLES;
 
-    let clipmap_texel_size = get_clipmap_texel_size(vsm_ctx, base_clipmap_index);
+    let texel_length = get_receiver_texel_length(vsm_ctx, receiver, base_clipmap_index);
     let d_receiver_world = receiver.depth * vsm_ctx.z_length;
 
     var golden_sin = 0.0;
@@ -350,7 +357,7 @@ func pcss_soft_shadow(
     let center_texel_min = receiver.center.page_coords * VSM_PAGE_SIZE;
 
     // blocker search
-    let blocker_search_radius = max(PCSS_BLOCKER_SEARCH_RADIUS, PCSS_MIN_BLOCKER_SEARCH_TEXELS * clipmap_texel_size);
+    let blocker_search_radius = max(PCSS_BLOCKER_SEARCH_RADIUS, PCSS_MIN_BLOCKER_SEARCH_TEXELS * texel_length);
     var accum_depth_world = 0.0;
     var blockers = 0u;
     var valid_blocker_samples = 0u;
@@ -396,7 +403,7 @@ func pcss_soft_shadow(
 
             let pcf_bias = 2.0 * vogel_radius_unit(group + j, blocker_sample_count) * blocker_search_radius;
             let bias_norm = get_vsm_bias_norm(
-                vsm_ctx, hit_clipmap_index, receiver.slope, VSM_POINT_TEXEL_REACH, lerp(pcf_bias, 0.0, NoL)
+                vsm_ctx, receiver, hit_clipmap_index, VSM_POINT_TEXEL_REACH, lerp(pcf_bias, 0.0, NoL)
             );
             if (depth + bias_norm < receiver.depth) {
                 accum_depth_world += depth * vsm_ctx.z_length;
@@ -419,7 +426,7 @@ func pcss_soft_shadow(
 
     let d_blocker_world = accum_depth_world / f32(blockers);
     let penumbra_radius = min(PCSS_MAX_PCF_RADIUS, (d_receiver_world - d_blocker_world) * PCSS_LIGHT_WIDTH);
-    let pcf_radius = max(penumbra_radius, PCSS_MIN_PCF_TEXELS * clipmap_texel_size);
+    let pcf_radius = max(penumbra_radius, PCSS_MIN_PCF_TEXELS * texel_length);
 
     // pcf
     var light_visibility = 0.0;
@@ -463,7 +470,7 @@ func pcss_soft_shadow(
                 let uv = receiver.base_uv + offsets_meters[j] * receiver.base_uv_scale;
                 let texel_f = uv * f32(VSM_VIRTUAL_EXTENT) - 0.5;
                 let bias_norm = get_vsm_bias_norm(
-                    vsm_ctx, base_clipmap_index, receiver.slope, VSM_BILINEAR_TEXEL_REACH, extra_bias
+                    vsm_ctx, receiver, base_clipmap_index, VSM_BILINEAR_TEXEL_REACH, extra_bias
                 );
                 visibility = filter_vsm_depths(depths, receiver.depth, bias_norm, texel_f - floor(texel_f));
             } else {
@@ -492,6 +499,7 @@ func pcss_shadow(
     in VSMContext vsm_ctx,
     in VSMDirectionalResources res,
     i32 base_clipmap_index,
+    f32 texel_length,
     f32x3 world_position,
     f32x3 flat_normal,
     f32x2 noise
@@ -499,14 +507,14 @@ func pcss_shadow(
     let L = vsm_ctx.directional_light_dir;
     let NoL = max(dot(flat_normal, L), 0.0);
 
-    let clipmap_texel_size = get_clipmap_texel_size(vsm_ctx, base_clipmap_index);
-    let normal_offset_world = clipmap_texel_size * (1.0 + 2.0 * (1.0 - NoL));
+    var receiver : VSMReceiver;
+    receiver.texel_length = texel_length;
+    let normal_offset_world = get_receiver_texel_length(vsm_ctx, receiver, base_clipmap_index) * (1.0 + 2.0 * (1.0 - NoL));
     let offset_world_position = world_position + flat_normal * normal_offset_world;
 
     let ndc0 = mul(res.clipmaps[0].projection_view_mat, f32x4(offset_world_position, 1.0)).xyz;
     let shift0 = 2.0 * f32x2(res.clipmaps[0].page_offset) / f32(VSM_DIRECTIONAL_PAGE_TABLE_SIZE);
 
-    var receiver : VSMReceiver;
     receiver.light_xy = ndc0.xy + shift0;
     receiver.depth = ndc0.z;
     receiver.slope = get_vsm_slope(vsm_ctx, flat_normal, NoL);
@@ -544,7 +552,7 @@ func vsm_directional_visibility(
             clipmap_index = is_coarse ? i32(clipmap_selection.coarse_clipmap_index) : clipmap_index;
         }
 
-        return pcss_shadow(vsm_ctx, res, clipmap_index, world_position, flat_normal, noise);
+        return pcss_shadow(vsm_ctx, res, clipmap_index, clipmap_selection.texel_length, world_position, flat_normal, noise);
     }
 
     let noise = hash2(pixel_coords);
@@ -552,6 +560,7 @@ func vsm_directional_visibility(
         vsm_ctx,
         res,
         i32(clipmap_selection.fine_clipmap_index),
+        clipmap_selection.texel_length,
         world_position,
         flat_normal,
         noise
@@ -564,6 +573,7 @@ func vsm_directional_visibility(
         vsm_ctx,
         res,
         i32(clipmap_selection.coarse_clipmap_index),
+        clipmap_selection.texel_length,
         world_position,
         flat_normal,
         noise

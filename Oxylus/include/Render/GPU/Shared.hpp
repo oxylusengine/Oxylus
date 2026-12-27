@@ -696,8 +696,11 @@ OX_CONST i32 VSM_POINT_SPOT_MIP_COUNT = 6;
 OX_CONST u32 VSM_SPOT_LAYER_OFFSET = MAX_SHADOW_POINT_LIGHTS * 6;
 OX_CONST u32 VSM_POINT_SPOT_LAYER_COUNT = VSM_SPOT_LAYER_OFFSET + MAX_SHADOW_SPOT_LIGHTS;
 
-// what one mip of every point and spot light can draw
-OX_CONST u32 VSM_POINT_SPOT_MAX_MESHLET_INSTANCES = 1u << 18;
+// what one mip of every point and spot light can draw in a frame, the pages that miss some of it are left for the next
+// one. A chunk is a group of a dispatch, and this is how many of those every device can run along one axis
+OX_CONST u32 VSM_POINT_SPOT_MAX_CHUNKS = 65535u;
+// only used without mesh shaders
+OX_CONST u32 VSM_POINT_SPOT_MAX_VISIBLE_MESHLETS = 1u << 18;
 OX_CONST u32 VSM_POINT_SPOT_MAX_INDEX_COUNT = 1u << 23;
 
 struct VSMAllocRequest {
@@ -730,12 +733,20 @@ struct VSMPointSpotView {
   u32 light_index = 0;
   f32 z_near = 0.0f;
   f32 texel_world_scale = 1.0f; // tan(fov/2), for world-space texel sizing in shading
-  u32 pad = 0;
+  f32 mip_bias = 0.0f;          // what `VSMMipBias` is this frame, written by the GPU
 };
 
-struct VSMMeshletInstance {
+// how many mips coarser than what the screen could show the pages of point and spot lights are, so that all of them fit
+struct VSMMipBias {
+  f32 value = 0.0f;
+  // the pages in use since `value` went up the last time, 0 until a frame has counted them
+  u32 fitting_page_count = 0;
+};
+
+// as many meshlets of a mesh as one group culls, or the ones that are left of it
+struct VSMMeshletChunk {
   u32 mesh_instance_index = 0;
-  u32 meshlet_index = 0;
+  u32 first_meshlet = 0;
   u32 layer = 0;
 };
 
@@ -744,7 +755,6 @@ struct VSMPointSpotContext {
   u32 layer_count = 0;
   u32 mesh_instance_count = 0;
   i32x2 depth_extent = {};
-  u32 mip_bias_min = 0;
   u32 shadow_point_light_count = 0;
   u32 shadow_spot_light_count = 0;
 };
@@ -784,7 +794,6 @@ struct PBRLighting {
   f32x3 base_ambient_color = {};
   u32 light_count = 0;
   f32x3 light_grid_origin = {};
-  u32 vsm_mip_bias_min = 0;
   u32 frame_index = 0;
   // seconds, wrapped hourly so f32 keeps sub-millisecond precision
   f32 time = 0.0f;

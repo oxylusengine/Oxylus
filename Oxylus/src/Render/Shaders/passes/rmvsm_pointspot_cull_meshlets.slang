@@ -11,8 +11,8 @@ import rmvsm;
 [[vk::binding(1)]] StructuredBuffer<MeshInstance> mesh_instances;
 [[vk::binding(2)]] StructuredBuffer<TransformWorld> transforms;
 [[vk::binding(3)]] StructuredBuffer<VSMPointSpotView> views;
-[[vk::binding(4)]] StructuredBuffer<VSMMeshletInstance> vsm_meshlet_instances;
-[[vk::binding(5)]] StructuredBuffer<u32> vsm_meshlet_instance_count;
+[[vk::binding(4)]] StructuredBuffer<VSMMeshletChunk> chunks;
+[[vk::binding(5)]] RWStructuredBuffer<u32> layer_incomplete_mask;
 [[vk::binding(6)]] Texture2DArray<u8> hpb;
 [[vk::binding(7)]] RWStructuredBuffer<u32> visible_meshlet_instances_indices;
 [[vk::binding(8)]] RWStructuredBuffer<DispatchIndirectCommand> cull_triangles_cmd;
@@ -35,17 +35,16 @@ func cs_main(
     GroupMemoryBarrierWithGroupSync();
 
     var local_slot = ~0u;
-    let instance_count = min(vsm_meshlet_instance_count[0], VSM_POINT_SPOT_MAX_MESHLET_INSTANCES);
-    if (global_thread_id < instance_count) {
-        let vsm_meshlet_instance = vsm_meshlet_instances[global_thread_id];
-        let mesh_instance = mesh_instances[vsm_meshlet_instance.mesh_instance_index];
+    let vsm_meshlet_instance = vsm_load_meshlet_instance(chunks, global_thread_id);
+    let mesh_instance = mesh_instances[vsm_meshlet_instance.mesh_instance_index];
+    var mesh = meshes[mesh_instance.mesh_index];
+    mesh.apply_skin(mesh_instance);
+    let mesh_lod = mesh.lods[mesh_instance.lod_index];
+    if (vsm_meshlet_instance.meshlet_index < mesh_lod.meshlet_count) {
         let transform = transforms[mesh_instance.transform_index];
         let view = views[vsm_meshlet_instance.layer];
         let mvp = mul(view.projection_view, transform.world);
 
-        var mesh = meshes[mesh_instance.mesh_index];
-        mesh.apply_skin(mesh_instance);
-        let mesh_lod = mesh.lods[mesh_instance.lod_index];
         let meshlet_bounds = mesh_lod.meshlet_bounds[vsm_meshlet_instance.meshlet_index];
         let aabb_center = meshlet_bounds.get_aabb_center(mesh);
         let aabb_extent = meshlet_bounds.get_aabb_extent(mesh);
@@ -84,8 +83,10 @@ func cs_main(
 
         if (local_slot < visible_count_shared) {
             let slot = base_index_shared + local_slot;
-            if (slot < VSM_POINT_SPOT_MAX_MESHLET_INSTANCES) {
+            if (slot < VSM_POINT_SPOT_MAX_VISIBLE_MESHLETS) {
                 visible_meshlet_instances_indices[slot] = meshlet_indices_shared[local_slot];
+            } else {
+                vsm_mark_incomplete(layer_incomplete_mask, vsm_meshlet_instance.layer, ctx.curr_mip);
             }
         }
     }

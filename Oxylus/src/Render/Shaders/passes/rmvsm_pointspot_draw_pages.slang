@@ -11,7 +11,7 @@ import rmvsm;
 [[vk::binding(2)]] StructuredBuffer<TransformWorld> transforms;
 [[vk::binding(3)]] StructuredBuffer<Material> materials;
 [[vk::binding(4)]] StructuredBuffer<VSMPointSpotView> views;
-[[vk::binding(5)]] StructuredBuffer<VSMMeshletInstance> vsm_meshlet_instances;
+[[vk::binding(5)]] StructuredBuffer<VSMMeshletChunk> chunks;
 [[vk::binding(6)]] Texture2DArray<u32> page_tables;
 [[vk::binding(7)]] RWTexture2D<u32, 1, ImageFormat::R32UI> physical_pages;
 
@@ -27,7 +27,7 @@ struct VertexOutput {
 [[shader("vertex")]]
 func vs_main(u32 vertex_index : SV_VertexID) -> VertexOutput {
     let vis = VisBufferData(vertex_index);
-    let vsm_meshlet_instance = vsm_meshlet_instances[vis.meshlet_instance_index];
+    let vsm_meshlet_instance = vsm_load_meshlet_instance(chunks, vis.meshlet_instance_index);
     let mesh_instance = mesh_instances[vsm_meshlet_instance.mesh_instance_index];
     var mesh = meshes[mesh_instance.mesh_index];
     mesh.apply_skin(mesh_instance);

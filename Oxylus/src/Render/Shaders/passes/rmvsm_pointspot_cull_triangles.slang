@@ -6,16 +6,18 @@ import visbuffer;
 import rmvsm;
 
 #include <defines.slang>
+#include <rmvsm_pointspot.slang>
 
 [[vk::binding(0)]] StructuredBuffer<Mesh> meshes;
 [[vk::binding(1)]] StructuredBuffer<MeshInstance> mesh_instances;
 [[vk::binding(2)]] StructuredBuffer<TransformWorld> transforms;
 [[vk::binding(3)]] StructuredBuffer<VSMPointSpotView> views;
-[[vk::binding(4)]] StructuredBuffer<VSMMeshletInstance> vsm_meshlet_instances;
+[[vk::binding(4)]] StructuredBuffer<VSMMeshletChunk> chunks;
 [[vk::binding(5)]] StructuredBuffer<u32> visible_meshlet_instances_indices;
 [[vk::binding(6)]] RWStructuredBuffer<u32> reordered_indices;
 [[vk::binding(7)]] RWStructuredBuffer<DrawIndexedIndirectCommand> draw_cmd;
 [[vk::binding(8)]] StructuredBuffer<Material> materials;
+[[vk::binding(9)]] RWStructuredBuffer<u32> layer_incomplete_mask;
 
 groupshared u32 base_index_shared;
 groupshared u32 triangles_passed_shared;
@@ -25,6 +27,7 @@ groupshared MeshLOD mesh_lod_shared;
 groupshared Meshlet meshlet_shared;
 groupshared mat4 model_view_proj_shared;
 groupshared bool is_double_sided_shared;
+groupshared u32 layer_shared;
 
 [[shader("compute")]]
 [[numthreads(CULLING_TRIANGLE_COUNT, 1, 1)]]
@@ -33,7 +36,7 @@ func cs_main(
     u32x3 group_thread_id : SV_GroupThreadID,
     uniform VSMPointSpotContext ctx
 ) -> void {
-    if (group_id.x >= VSM_POINT_SPOT_MAX_MESHLET_INSTANCES) {
+    if (group_id.x >= VSM_POINT_SPOT_MAX_VISIBLE_MESHLETS) {
         return;
     }
 
@@ -43,13 +46,14 @@ func cs_main(
     if (local_index == 0) {
         triangles_passed_shared = 0;
         vsm_meshlet_instance_index_shared = visible_meshlet_instances_indices[group_id.x];
-        let vsm_meshlet_instance = vsm_meshlet_instances[vsm_meshlet_instance_index_shared];
+        let vsm_meshlet_instance = vsm_load_meshlet_instance(chunks, vsm_meshlet_instance_index_shared);
         let mesh_instance = mesh_instances[vsm_meshlet_instance.mesh_instance_index];
         mesh_shared = meshes[mesh_instance.mesh_index];
         mesh_shared.apply_skin(mesh_instance);
         mesh_lod_shared = mesh_shared.lods[mesh_instance.lod_index];
         meshlet_shared = mesh_lod_shared.meshlets[vsm_meshlet_instance.meshlet_index];
         is_double_sided_shared = materials[mesh_instance.material_index].is_double_sided();
+        layer_shared = vsm_meshlet_instance.layer;
 
         let transform = transforms[mesh_instance.transform_index];
         model_view_proj_shared = mul(views[vsm_meshlet_instance.layer].projection_view, transform.world);
@@ -88,6 +92,7 @@ func cs_main(
         if (end > index_capacity) {
             let overflow = end - max(base_index_shared, index_capacity);
             __atomic_add(draw_cmd[0].index_count, u32(-i32(overflow)), MemoryOrder::Relaxed);
+            vsm_mark_incomplete(layer_incomplete_mask, layer_shared, ctx.curr_mip);
         }
     }
 

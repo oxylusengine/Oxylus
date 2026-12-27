@@ -46,11 +46,11 @@ func mark_page(i32x3 address, i32 mip) -> void {
 }
 
 func mark_view(
-    in VSMPointSpotContext ctx,
     i32 layer,
     f32x3 world_pos,
     f32x3 world_pos_left,
-    f32x3 world_pos_right
+    f32x3 world_pos_right,
+    u32x2 pixel
 ) -> void {
     let view = views[layer];
     if (view.range <= 0.0) {
@@ -64,7 +64,7 @@ func mark_view(
 
     let uv_left = view.project(world_pos_left).uv;
     let uv_right = view.project(world_pos_right).uv;
-    let mip = vsm_pointspot_mip(uv_left, uv_right, ctx.mip_bias_min);
+    let mip = vsm_pointspot_mip(uv_left, uv_right, view.mip_bias, f32x2(pixel) + 0.5).index;
     let page_coords = vsm_pointspot_page_coords(center.uv, mip);
 
     mark_page(i32x3(page_coords, layer), mip);
@@ -137,7 +137,7 @@ func cs_main(
             }
 
             let face_index = vsm_point_face_index(to_pixel);
-            mark_view(ctx, base_layer + face_index, world_pos, world_pos_left, world_pos_right);
+            mark_view(base_layer + face_index, world_pos, world_pos_left, world_pos_right, thread_id);
         }
     }
 
@@ -158,7 +158,7 @@ func cs_main(
                 continue;
             }
 
-            mark_view(ctx, layer, world_pos, world_pos_left, world_pos_right);
+            mark_view(layer, world_pos, world_pos_left, world_pos_right, thread_id);
         }
     }
 }

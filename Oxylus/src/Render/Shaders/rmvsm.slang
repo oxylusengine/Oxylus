@@ -266,13 +266,15 @@ public constexpr static f32 VSM_CLIPMAP_TRANSITION_WIDTH = 0.25;
 public constexpr static i32 VSM_VOLUME_CLIPMAP_BIAS = 2;
 
 public struct VSMClipmapSelection {
-    public f32 level_f;
+    // what the filter and the bias are sized by, at least as long as a texel of the fine clipmap. It grows with the
+    // footprint of the pixel and not with the clipmap, so nothing about a shadow changes where the clipmap does
+    public f32 texel_length;
     public u32 fine_clipmap_index;
     public u32 coarse_clipmap_index;
     public f32 blend_weight;
 
-    public __init(f32 level_f, u32 fine_clipmap_index, u32 coarse_clipmap_index, f32 blend_weight) {
-        this.level_f = level_f;
+    public __init(f32 texel_length, u32 fine_clipmap_index, u32 coarse_clipmap_index, f32 blend_weight) {
+        this.texel_length = texel_length;
         this.fine_clipmap_index = fine_clipmap_index;
         this.coarse_clipmap_index = coarse_clipmap_index;
         this.blend_weight = blend_weight;
@@ -333,6 +335,7 @@ public extension VSMContext {
         return ray_near + ray_direction * distance_to_plane;
     }
 
+    // the finest clipmap that is good enough is this rounded up, below 0 even the first one is better than needed
     public func get_clipmap_level_f(
         in Camera camera,
         f32x2 uv,
@@ -358,7 +361,8 @@ public extension VSMContext {
 
         let footprint_width = max(distance(bottom_left, bottom_right), distance(top_left, top_right));
         let footprint_height = max(distance(bottom_left, top_left), distance(bottom_right, top_right));
-        let footprint_size = max(footprint_width, footprint_height);
+        // a texel per pixel by area. The long side alone is many times too coarse on ground that is seen at an angle
+        let footprint_size = sqrt(footprint_width) * sqrt(footprint_height);
         let first_clipmap_texel_length = max(this.get_first_clipmap_texel_length(), 1e-5);
         let quality_level_f = log2(max(footprint_size, first_clipmap_texel_length * 1e-5) /
                                    first_clipmap_texel_length) + this.clipmap_selection_bias;
@@ -367,11 +371,9 @@ public extension VSMContext {
         let scale_ratio = (page_count - 2.0) / page_count;
         let safe_half_extent = max(this.first_clipmap_width * scale_ratio, 1e-5);
         let camera_distance = length(center_position - camera.position.xyz);
-        let coverage_level_f = ceil(log2(max(camera_distance / safe_half_extent, 1e-5)));
-        let min_coverage_level = max(coverage_level_f, 0.0);
+        let coverage_level_f = log2(max(camera_distance / safe_half_extent, 1e-5));
 
-        let finite_quality_level_f = isfinite(quality_level_f) ? quality_level_f : min_coverage_level;
-        return max(max(finite_quality_level_f, min_coverage_level), 0.0);
+        return isfinite(quality_level_f) ? max(quality_level_f, coverage_level_f) : coverage_level_f;
     }
 
     // a point in the air has no screen footprint, so its clipmap follows distance alone. Volumetric fog marks pages and
@@ -388,26 +390,23 @@ public extension VSMContext {
         f32x3 flat_normal
     ) -> VSMClipmapSelection {
         let level_f = this.get_clipmap_level_f(camera, uv, depth, flat_normal);
-        let max_clipmap_index = u32(this.clipmap_count - 1);
-        let clamped_level_f = clamp(level_f, 0.0, f32(max_clipmap_index));
-        let level_fraction = fract(clamped_level_f);
+        let last_clipmap_index = this.clipmap_count - 1;
+        let fine_clipmap_index = clamp(i32(ceil(level_f)), 0, last_clipmap_index);
 
-        var fine_clipmap_index = u32(floor(clamped_level_f));
+        // blends before the next clipmap takes over, as this one may not reach any further than that
         var coarse_clipmap_index = fine_clipmap_index;
         var blend_weight = 0.0;
-        if (level_fraction > 0.0 && fine_clipmap_index < max_clipmap_index) {
-            coarse_clipmap_index = fine_clipmap_index + 1u;
-            if (level_fraction < VSM_CLIPMAP_TRANSITION_WIDTH) {
-                blend_weight = smoothstep(0.0, VSM_CLIPMAP_TRANSITION_WIDTH, level_fraction);
-            } else {
-                fine_clipmap_index = coarse_clipmap_index;
-            }
+        let transition = 1.0 - (f32(fine_clipmap_index) - level_f) / VSM_CLIPMAP_TRANSITION_WIDTH;
+        if (transition > 0.0 && fine_clipmap_index < last_clipmap_index) {
+            coarse_clipmap_index = fine_clipmap_index + 1;
+            blend_weight = smoothstep(0.0, 1.0, transition);
         }
 
+        let texel_length = this.get_first_clipmap_texel_length() * exp2(clamp(level_f + 1.0, 0.0, f32(last_clipmap_index)));
         return VSMClipmapSelection(
-            clamped_level_f,
-            fine_clipmap_index,
-            coarse_clipmap_index,
+            texel_length,
+            u32(fine_clipmap_index),
+            u32(coarse_clipmap_index),
             blend_weight
         );
     }

@@ -284,6 +284,16 @@ path = "passes/rmvsm_mark_visible_pages_pointspot.slang"
 entry_points = ["cs_main"]
 
 [[shader_sessions.programs]]
+name = "rmvsm_pointspot_apply_mip_bias"
+path = "passes/rmvsm_pointspot_mip_bias.slang"
+entry_points = ["cs_apply"]
+
+[[shader_sessions.programs]]
+name = "rmvsm_pointspot_update_mip_bias"
+path = "passes/rmvsm_pointspot_mip_bias.slang"
+entry_points = ["cs_update"]
+
+[[shader_sessions.programs]]
 name = "rmvsm_pointspot_mark_coarse_pages"
 path = "passes/rmvsm_pointspot_mark_coarse_pages.slang"
 entry_points = ["cs_main"]
@@ -314,6 +324,11 @@ path = "passes/rmvsm_pointspot_cull_meshes.slang"
 entry_points = ["cs_main"]
 
 [[shader_sessions.programs]]
+name = "rmvsm_pointspot_place_layers"
+path = "passes/rmvsm_pointspot_place_layers.slang"
+entry_points = ["cs_main"]
+
+[[shader_sessions.programs]]
 name = "rmvsm_pointspot_downsample_hpb"
 path = "passes/rmvsm_pointspot_downsample_hpb.slang"
 entry_points = ["cs_main"]
@@ -326,6 +341,11 @@ entry_points = ["cs_main"]
 [[shader_sessions.programs]]
 name = "rmvsm_pointspot_cull_triangles"
 path = "passes/rmvsm_pointspot_cull_triangles.slang"
+entry_points = ["cs_main"]
+
+[[shader_sessions.programs]]
+name = "rmvsm_pointspot_drop_pages"
+path = "passes/rmvsm_pointspot_drop_pages.slang"
 entry_points = ["cs_main"]
 
 [[shader_sessions.programs]]

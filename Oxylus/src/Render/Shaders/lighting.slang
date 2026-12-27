@@ -237,7 +237,7 @@ public func lighting_point_spot(
                                 uv + f32x2(footprint_uv_offset.x, footprint_uv_offset.y), depth);
                             let uv_left = view.project(footprint_left).uv;
                             let uv_right = view.project(footprint_right).uv;
-                            let mip = vsm_pointspot_mip(uv_left, uv_right, lighting.vsm_mip_bias_min);
+                            let mip = vsm_pointspot_mip(uv_left, uv_right, view.mip_bias, uv * camera.resolution);
 
                             let pcf_rotation = 6.28318530718 *
                                                fract(52.9829189 * fract(dot(floor(uv * camera.resolution), f32x2(0.06711056, 0.00583715))));
@@ -293,6 +293,7 @@ public func lighting_directional_volume_visibility(
     receiver.light_xy = ndc0.xy + shift0;
     receiver.depth = ndc0.z;
     receiver.slope = get_vsm_slope(vsm_ctx, vsm_ctx.directional_light_dir, 1.0);
+    receiver.texel_length = 0.0;
     receiver.base_uv = get_vsm_level_uv(vsm_ctx, directional, clipmap_index, receiver.light_xy, f32x2(0.0));
     receiver.base_uv_scale = 0.5 * exp2(-f32(clipmap_index)) / vsm_ctx.first_clipmap_width;
     receiver.center = make_vsm_center_page(directional, clipmap_index, receiver.base_uv);

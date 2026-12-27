@@ -108,6 +108,8 @@ struct PointSpotValues {
   gir::ValueId views = gir::ValueId::Invalid;
   // a bit per mip that has dirty pages
   gir::ValueId dirty_layers = gir::ValueId::Invalid;
+  // a bit per mip that there was no room for all casters of
+  gir::ValueId incomplete_layers = gir::ValueId::Invalid;
 };
 
 // the casters whose old and new place has to be drawn again
@@ -157,7 +159,8 @@ static auto with_page_lists(PassAccesses accesses, const PageAllocator& allocato
 auto ShadowMaps::create(this ShadowMaps& self) -> bool {
   ZoneScoped;
 
-  if (self.sun_pages && self.pointspot_pages && self.physical_pages && !self.page_owners.is_null()) {
+  const auto has_buffers = !self.page_owners.is_null() && !self.mip_bias.is_null();
+  if (self.sun_pages && self.pointspot_pages && self.physical_pages && has_buffers) {
     return true;
   }
 
@@ -187,22 +190,33 @@ auto ShadowMaps::create(this ShadowMaps& self) -> bool {
     .image_flags = gir::ImageFlags::MutableFormat,
     .usage = USAGE,
   });
-  const auto owners = App::get_rendercontext().allocator().allocate_buffer({
-    .size = PAGE_COUNT * sizeof(u32),
-    .usage = gir::BufferUsage::Storage | gir::BufferUsage::TransferDst,
-    .location = gir::MemoryLocation::GpuOnly,
-    .name = "shadow page owners",
-  });
-  if (!owners || !self.sun_pages || !self.pointspot_pages || !self.physical_pages) {
-    if (owners) {
-      App::get_rendercontext().free(*owners);
-    }
-
+  const auto allocator = App::get_rendercontext().allocator();
+  self.page_owners = allocator
+                       .allocate_buffer({
+                         .size = PAGE_COUNT * sizeof(u32),
+                         .usage = gir::BufferUsage::Storage | gir::BufferUsage::TransferDst,
+                         .location = gir::MemoryLocation::GpuOnly,
+                         .name = "shadow page owners",
+                       })
+                       .value_or(gir::Buffer{});
+  // written once from here and only by the GPU after
+  self.mip_bias = allocator
+                    .allocate_buffer({
+                      .size = sizeof(GPU::VSMMipBias),
+                      .usage = gir::BufferUsage::Storage,
+                      .location = gir::MemoryLocation::CpuToGpu,
+                      .name = "point and spot shadow mip bias",
+                    })
+                    .value_or(gir::Buffer{});
+  const auto has_images = self.sun_pages && self.pointspot_pages && self.physical_pages;
+  if (
+    !has_images || self.page_owners.is_null() || self.mip_bias.is_null() ||
+    !self.mip_bias.write(0, gir::bytes_of(GPU::VSMMipBias{}))
+  ) {
     self.destroy();
     return false;
   }
 
-  self.page_owners = *owners;
   self.sun_pages.clear(
     gir::ClearValue::color_u32({0, 0, 0, 0}),
     gir::Access::ComputeSampled | gir::Access::FragmentSampled
@@ -227,6 +241,8 @@ auto ShadowMaps::destroy(this ShadowMaps& self) -> void {
   self.physical_pages = {};
   App::get_rendercontext().free(self.page_owners);
   self.page_owners = {};
+  App::get_rendercontext().free(self.mip_bias);
+  self.mip_bias = {};
   self.is_stale = true;
 }
 
@@ -549,6 +565,7 @@ static auto create_pointspot_values(
     .pages = pages,
     .views = uploaded_buffer<GPU::VSMPointSpotView>(module, views, "point and spot shadow views"),
     .dirty_layers = zeroed_buffer(module, LAYER_COUNT * sizeof(u32), "dirty point and spot layers"),
+    .incomplete_layers = zeroed_buffer(module, LAYER_COUNT * sizeof(u32), "incomplete point and spot layers"),
   };
   for (auto mip = 0_u32; mip < MIP_COUNT; mip++) {
     pointspot.mips[mip] = module.mip(pages, mip);
@@ -709,6 +726,38 @@ static auto invalidate_pointspot_pages(
       .dispatch_invocations(changed.removed_count, 16, LAYER_COUNT)
       .end_compute();
   }
+}
+
+// tells every view how much coarser its pages are this frame, before anything looks for one
+static auto apply_mip_bias(
+  gir::Module& module, const RenderContext& render_context, const PointSpotValues& pointspot, gir::ValueId mip_bias
+) -> void {
+  ZoneScoped;
+
+  module //
+    .begin_compute({{mip_bias, gir::Access::ComputeRead}, {pointspot.views, gir::Access::ComputeRW}})
+    .with_name("apply point and spot mip bias")
+    .bind_compute_pipeline(render_context.pipeline("rmvsm_pointspot_apply_mip_bias"))
+    .bind_buffer(0, 0, mip_bias)
+    .bind_buffer(0, 2, pointspot.views)
+    .dispatch_invocations(LAYER_COUNT)
+    .end_compute();
+}
+
+// makes the pages of the next frame coarser when the ones of this frame hardly fit, and finer when there is room again
+static auto update_mip_bias(
+  gir::Module& module, const RenderContext& render_context, const PageAllocator& allocator, gir::ValueId mip_bias
+) -> void {
+  ZoneScoped;
+
+  module //
+    .begin_compute({{mip_bias, gir::Access::ComputeRW}, {allocator.state, gir::Access::ComputeRead}})
+    .with_name("update point and spot mip bias")
+    .bind_compute_pipeline(render_context.pipeline("rmvsm_pointspot_update_mip_bias"))
+    .bind_buffer(0, 0, mip_bias)
+    .bind_buffer(0, 1, allocator.state)
+    .dispatch(1)
+    .end_compute();
 }
 
 // asks for every page that lighting `surface` is going to sample. One that blends finds its normal through its ids, and
@@ -1306,13 +1355,12 @@ static auto draw_sun_pages(
 
 // the meshlets of everything that casts a shadow into the dirty pages of a mip of the point and spot lights
 struct PointSpotCasters {
-  // a GPU::VSMMeshletInstance each
-  gir::ValueId meshlet_instances = gir::ValueId::Invalid;
-  gir::ValueId meshlet_count = gir::ValueId::Invalid;
-  // a group for every 64 of them, of a compute shader or of a task shader
+  // a GPU::VSMMeshletChunk each
+  gir::ValueId chunks = gir::ValueId::Invalid;
+  // a group for every one of them, of a compute shader or of a task shader
   gir::ValueId cull_meshlets_command = gir::ValueId::Invalid;
   gir::ValueId hpb = gir::ValueId::Invalid;
-  // room for what is left of them after culling, Invalid with mesh shaders
+  // room for the meshlets that are left of them after culling, Invalid with mesh shaders
   gir::ValueId visible_meshlets = gir::ValueId::Invalid;
   gir::ValueId indices = gir::ValueId::Invalid;
 };
@@ -1348,8 +1396,8 @@ static auto draw_pointspot_mip(
        {scene.mesh_instances, gir::Access::ComputeRead},
        {scene.transforms, gir::Access::ComputeRead},
        {pointspot.views, gir::Access::ComputeRead},
-       {casters.meshlet_instances, gir::Access::ComputeRead},
-       {casters.meshlet_count, gir::Access::ComputeRead},
+       {casters.chunks, gir::Access::ComputeRead},
+       {pointspot.incomplete_layers, gir::Access::ComputeRW},
        {casters.hpb, gir::Access::ComputeSampled},
        {casters.visible_meshlets, gir::Access::ComputeWrite},
        {cull_triangles_command, gir::Access::ComputeRW},
@@ -1361,8 +1409,8 @@ static auto draw_pointspot_mip(
     .bind_buffer(0, 1, scene.mesh_instances)
     .bind_buffer(0, 2, scene.transforms)
     .bind_buffer(0, 3, pointspot.views)
-    .bind_buffer(0, 4, casters.meshlet_instances)
-    .bind_buffer(0, 5, casters.meshlet_count)
+    .bind_buffer(0, 4, casters.chunks)
+    .bind_buffer(0, 5, pointspot.incomplete_layers)
     .bind_image(0, 6, casters.hpb)
     .bind_buffer(0, 7, casters.visible_meshlets)
     .bind_buffer(0, 8, cull_triangles_command)
@@ -1379,11 +1427,12 @@ static auto draw_pointspot_mip(
        {scene.mesh_instances, gir::Access::ComputeRead},
        {scene.transforms, gir::Access::ComputeRead},
        {pointspot.views, gir::Access::ComputeRead},
-       {casters.meshlet_instances, gir::Access::ComputeRead},
+       {casters.chunks, gir::Access::ComputeRead},
        {casters.visible_meshlets, gir::Access::ComputeRead},
        {casters.indices, gir::Access::ComputeWrite},
        {draw_command, gir::Access::ComputeRW},
-       {scene.materials, gir::Access::ComputeRead}}
+       {scene.materials, gir::Access::ComputeRead},
+       {pointspot.incomplete_layers, gir::Access::ComputeRW}}
     )
     .with_name("cull point and spot triangles")
     .bind_compute_pipeline(render_context.pipeline("rmvsm_pointspot_cull_triangles"))
@@ -1391,11 +1440,12 @@ static auto draw_pointspot_mip(
     .bind_buffer(0, 1, scene.mesh_instances)
     .bind_buffer(0, 2, scene.transforms)
     .bind_buffer(0, 3, pointspot.views)
-    .bind_buffer(0, 4, casters.meshlet_instances)
+    .bind_buffer(0, 4, casters.chunks)
     .bind_buffer(0, 5, casters.visible_meshlets)
     .bind_buffer(0, 6, casters.indices)
     .bind_buffer(0, 7, draw_command)
     .bind_buffer(0, 8, scene.materials)
+    .bind_buffer(0, 9, pointspot.incomplete_layers)
     .push_constants(context)
     .dispatch_indirect(cull_triangles_command)
     .end_compute();
@@ -1411,7 +1461,7 @@ static auto draw_pointspot_mip(
        {scene.transforms, gir::Access::VertexRead},
        {scene.materials, gir::Access::FragmentRead},
        {pointspot.views, gir::Access::VertexRead},
-       {casters.meshlet_instances, gir::Access::VertexRead},
+       {casters.chunks, gir::Access::VertexRead},
        {pointspot.pages, gir::Access::FragmentSampled},
        {physical_pages, gir::Access::FragmentRW}},
       {virtual_size, virtual_size}
@@ -1425,7 +1475,7 @@ static auto draw_pointspot_mip(
     .bind_buffer(0, 2, scene.transforms)
     .bind_buffer(0, 3, scene.materials)
     .bind_buffer(0, 4, pointspot.views)
-    .bind_buffer(0, 5, casters.meshlet_instances)
+    .bind_buffer(0, 5, casters.chunks)
     .bind_image(0, 6, pointspot.pages)
     .bind_image(0, 7, physical_pages, gir::Format::R32Uint)
     .push_constants(context)
@@ -1450,8 +1500,7 @@ static auto draw_pointspot_mip_tasks(
   module //
     .begin_rendering_area(
       {{casters.cull_meshlets_command, gir::Access::IndirectRead},
-       {casters.meshlet_count, gir::Access::TaskRead},
-       {casters.meshlet_instances, gir::Access::TaskRead | gir::Access::MeshRead},
+       {casters.chunks, gir::Access::TaskRead | gir::Access::MeshRead},
        {casters.hpb, gir::Access::TaskSampled},
        {scene.meshes, gir::Access::TaskRead | gir::Access::MeshRead},
        {scene.skinned_vertices, gir::Access::MeshRead},
@@ -1472,11 +1521,10 @@ static auto draw_pointspot_mip_tasks(
     .bind_buffer(0, 2, scene.transforms)
     .bind_buffer(0, 3, scene.materials)
     .bind_buffer(0, 4, pointspot.views)
-    .bind_buffer(0, 5, casters.meshlet_instances)
-    .bind_buffer(0, 6, casters.meshlet_count)
-    .bind_image(0, 7, casters.hpb)
-    .bind_image(0, 8, pointspot.pages)
-    .bind_image(0, 9, physical_pages, gir::Format::R32Uint)
+    .bind_buffer(0, 5, casters.chunks)
+    .bind_image(0, 6, casters.hpb)
+    .bind_image(0, 7, pointspot.pages)
+    .bind_image(0, 8, physical_pages, gir::Format::R32Uint)
     .push_constants(context)
     .draw_mesh_tasks_indirect(casters.cull_meshlets_command, 1)
     .end_rendering();
@@ -1494,17 +1542,17 @@ static auto draw_pointspot_pages(
 
   constexpr auto COMMAND_USAGE = gir::BufferUsage::Storage | gir::BufferUsage::Indirect;
 
-  const auto meshlet_instances = module.transient_buffer({
-    .size = GPU::VSM_POINT_SPOT_MAX_MESHLET_INSTANCES * sizeof(GPU::VSMMeshletInstance),
+  const auto chunks = module.transient_buffer({
+    .size = GPU::VSM_POINT_SPOT_MAX_CHUNKS * sizeof(GPU::VSMMeshletChunk),
     .usage = gir::BufferUsage::Storage,
     .location = gir::MemoryLocation::GpuOnly,
-    .name = "point and spot meshlet instances",
+    .name = "point and spot meshlet chunks",
   });
   auto visible_meshlets = gir::ValueId::Invalid;
   auto indices = gir::ValueId::Invalid;
   if (!render_context.use_mesh_shaders()) {
     visible_meshlets = module.transient_buffer({
-      .size = GPU::VSM_POINT_SPOT_MAX_MESHLET_INSTANCES * sizeof(u32),
+      .size = GPU::VSM_POINT_SPOT_MAX_VISIBLE_MESHLETS * sizeof(u32),
       .usage = gir::BufferUsage::Storage,
       .location = gir::MemoryLocation::GpuOnly,
       .name = "visible point and spot meshlets",
@@ -1540,7 +1588,8 @@ static auto draw_pointspot_pages(
     auto context = pointspot.context;
     context.curr_mip = static_cast<i32>(mip);
 
-    const auto meshlet_count = zeroed_buffer(module, sizeof(u32), "point and spot meshlet count");
+    const auto chunk_count = zeroed_buffer(module, sizeof(u32), "point and spot chunk count");
+    const auto layer_cursors = zeroed_buffer(module, LAYER_COUNT * sizeof(u32), "point and spot layer cursors");
     // the layers it is run for are counted in y
     const auto cull_meshes_command = filled_buffer(
       module,
@@ -1576,34 +1625,6 @@ static auto draw_pointspot_pages(
       .dispatch_invocations(LAYER_COUNT)
       .end_compute();
 
-    module //
-      .begin_compute(
-        {{cull_meshes_command, gir::Access::IndirectRead},
-         {scene.meshes, gir::Access::ComputeRead},
-         {scene.transforms, gir::Access::ComputeRead},
-         {scene.mesh_instances, gir::Access::ComputeRead},
-         {pointspot.views, gir::Access::ComputeRead},
-         {active_layers, gir::Access::ComputeRead},
-         {meshlet_instances, gir::Access::ComputeWrite},
-         {meshlet_count, gir::Access::ComputeRW},
-         {cull_meshlets_command, gir::Access::ComputeRW},
-         {scene.materials, gir::Access::ComputeRead}}
-      )
-      .with_name("cull point and spot meshes")
-      .bind_compute_pipeline(render_context.pipeline("rmvsm_pointspot_cull_meshes"))
-      .bind_buffer(0, 0, scene.meshes)
-      .bind_buffer(0, 1, scene.transforms)
-      .bind_buffer(0, 2, scene.mesh_instances)
-      .bind_buffer(0, 3, pointspot.views)
-      .bind_buffer(0, 4, active_layers)
-      .bind_buffer(0, 5, meshlet_instances)
-      .bind_buffer(0, 6, meshlet_count)
-      .bind_buffer(0, 7, cull_meshlets_command)
-      .bind_buffer(0, 8, scene.materials)
-      .push_constants(context)
-      .dispatch_indirect(cull_meshes_command)
-      .end_compute();
-
     // the same pyramid as the sun's, over the pages of this mip
     for (auto level = 0_u32; level < POINT_SPOT_HPB_LEVELS - mip; level++) {
       const auto size = POINT_SPOT_TABLE_SIZE >> (mip + level);
@@ -1626,9 +1647,62 @@ static auto draw_pointspot_pages(
         .end_compute();
     }
 
+    const auto cull_meshes = [&](bool is_counting) -> void {
+      module //
+        .begin_compute(
+          {{cull_meshes_command, gir::Access::IndirectRead},
+           {scene.meshes, gir::Access::ComputeRead},
+           {scene.transforms, gir::Access::ComputeRead},
+           {scene.mesh_instances, gir::Access::ComputeRead},
+           {pointspot.views, gir::Access::ComputeRead},
+           {active_layers, gir::Access::ComputeRead},
+           {chunks, gir::Access::ComputeWrite},
+           {layer_cursors, gir::Access::ComputeRW},
+           {scene.materials, gir::Access::ComputeRead},
+           {hpb, gir::Access::ComputeSampled}}
+        )
+        .with_name(is_counting ? "count point and spot meshes" : "cull point and spot meshes")
+        .bind_compute_pipeline(render_context.pipeline("rmvsm_pointspot_cull_meshes"))
+        .bind_buffer(0, 0, scene.meshes)
+        .bind_buffer(0, 1, scene.transforms)
+        .bind_buffer(0, 2, scene.mesh_instances)
+        .bind_buffer(0, 3, pointspot.views)
+        .bind_buffer(0, 4, active_layers)
+        .bind_buffer(0, 5, chunks)
+        .bind_buffer(0, 6, layer_cursors)
+        .bind_buffer(0, 7, scene.materials)
+        .bind_image(0, 8, hpb)
+        .push_constants(PushConstants(context, static_cast<u32>(is_counting)))
+        .dispatch_indirect(cull_meshes_command)
+        .end_compute();
+    };
+    cull_meshes(true);
+
+    module //
+      .begin_compute(
+        {{active_layers, gir::Access::ComputeRead},
+         {cull_meshes_command, gir::Access::ComputeRead},
+         {layer_cursors, gir::Access::ComputeRW},
+         {chunk_count, gir::Access::ComputeRW},
+         {cull_meshlets_command, gir::Access::ComputeRW},
+         {pointspot.incomplete_layers, gir::Access::ComputeRW}}
+      )
+      .with_name("place point and spot layers")
+      .bind_compute_pipeline(render_context.pipeline("rmvsm_pointspot_place_layers"))
+      .bind_buffer(0, 0, active_layers)
+      .bind_buffer(0, 1, cull_meshes_command)
+      .bind_buffer(0, 2, layer_cursors)
+      .bind_buffer(0, 3, chunk_count)
+      .bind_buffer(0, 4, cull_meshlets_command)
+      .bind_buffer(0, 5, pointspot.incomplete_layers)
+      .push_constants(context)
+      .dispatch_invocations(LAYER_COUNT)
+      .end_compute();
+
+    cull_meshes(false);
+
     const auto casters = PointSpotCasters{
-      .meshlet_instances = meshlet_instances,
-      .meshlet_count = meshlet_count,
+      .chunks = chunks,
       .cull_meshlets_command = cull_meshlets_command,
       .hpb = hpb,
       .visible_meshlets = visible_meshlets,
@@ -1639,6 +1713,33 @@ static auto draw_pointspot_pages(
     } else {
       draw_pointspot_mip(module, render_context, pointspot, context, scene, casters, physical_pages);
     }
+  }
+}
+
+// the pages that there wasn't enough room to draw all of are not kept, so that the next frame draws them again
+static auto drop_incomplete_pages(
+  gir::Module& module, const RenderContext& render_context, const PointSpotValues& pointspot
+) -> void {
+  ZoneScoped;
+
+  for (auto mip = 0_u32; mip < MIP_COUNT; mip++) {
+    auto context = pointspot.context;
+    context.curr_mip = static_cast<i32>(mip);
+
+    module //
+      .begin_compute(
+        {{pointspot.mips[mip], gir::Access::ComputeRW},
+         {pointspot.dirty_layers, gir::Access::ComputeRead},
+         {pointspot.incomplete_layers, gir::Access::ComputeRead}}
+      )
+      .with_name("drop incomplete point and spot pages")
+      .bind_compute_pipeline(render_context.pipeline("rmvsm_pointspot_drop_pages"))
+      .bind_image(0, 0, pointspot.mips[mip])
+      .bind_buffer(0, 1, pointspot.dirty_layers)
+      .bind_buffer(0, 2, pointspot.incomplete_layers)
+      .push_constants(context)
+      .dispatch_invocations(POINT_SPOT_TABLE_SIZE >> mip, POINT_SPOT_TABLE_SIZE >> mip, LAYER_COUNT)
+      .end_compute();
   }
 }
 
@@ -1702,6 +1803,7 @@ auto draw_shadows(
   const auto pointspot_pages = module.import_image(maps.pointspot_pages.image, maps.pointspot_pages.access);
   const auto physical_pages = module.import_image(maps.physical_pages.image, maps.physical_pages.access);
   const auto page_owners = module.import_buffer(maps.page_owners, gir::Access::ComputeRW);
+  const auto mip_bias = module.import_buffer(maps.mip_bias, gir::Access::ComputeRW);
   if (is_reset) {
     module.fill_buffer(page_owners, ~0_u32);
   }
@@ -1745,6 +1847,7 @@ auto draw_shadows(
   }
   if (has_pointspot) {
     invalidate_pointspot_pages(module, render_context, maps, pointspot, scene, changed);
+    apply_mip_bias(module, render_context, pointspot, mip_bias);
     for (const auto& surface : surfaces) {
       mark_pointspot_pages(
         module,
@@ -1765,6 +1868,7 @@ auto draw_shadows(
     collect_dirty_sun_pages(module, render_context, sun, allocator);
   }
   if (has_pointspot) {
+    update_mip_bias(module, render_context, allocator, mip_bias);
     collect_dirty_pointspot_pages(module, render_context, pointspot, allocator);
   }
 
@@ -1774,6 +1878,7 @@ auto draw_shadows(
   }
   if (has_pointspot) {
     draw_pointspot_pages(module, render_context, pointspot, scene, physical_pages);
+    drop_incomplete_pages(module, render_context, pointspot);
   }
 
   maps.sun = lighting.sun_shadow;
@@ -1847,7 +1952,9 @@ auto draw_shadow_debug_view(
        {camera_buffer, gir::Access::FragmentUniformRead},
        {shadows.pointspot_views, gir::Access::FragmentRead},
        {lights.grid, gir::Access::FragmentRead},
+       {lights.lights, gir::Access::FragmentRead},
        {visbuffer.depth, gir::Access::FragmentSampled},
+       {gbuffer.normal, gir::Access::FragmentSampled},
        {shadows.sun_pages, gir::Access::FragmentSampled},
        {shadows.pointspot_pages, gir::Access::FragmentSampled},
        {shadows.physical_pages, gir::Access::FragmentSampled}}
@@ -1861,7 +1968,9 @@ auto draw_shadow_debug_view(
     .bind_buffer(0, 2, lights.grid)
     .bind_image(0, 3, visbuffer.depth)
     .bind_image(0, 4, shadows.pointspot_pages)
-    .push_constants(PushConstants(0_u32, lights.grid_origin))
+    .bind_image(0, 5, gbuffer.normal)
+    .bind_buffer(0, 6, lights.lights)
+    .push_constants(lights.grid_origin)
     .draw(3, 1)
     .end_rendering();
 }

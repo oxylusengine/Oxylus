@@ -2,6 +2,25 @@ import rmvsm;
 import common;
 import cull;
 
+#include <defines.slang>
+
+struct VSMMeshletInstance {
+    u32 mesh_instance_index;
+    u32 meshlet_index;
+    u32 layer;
+};
+
+// `index` counts the meshlets as if every chunk was full
+func vsm_load_meshlet_instance(StructuredBuffer<VSMMeshletChunk> chunks, u32 index) -> VSMMeshletInstance {
+    let chunk = chunks[index / CULLING_MESHLET_COUNT];
+    return { chunk.mesh_instance_index, chunk.first_meshlet + index % CULLING_MESHLET_COUNT, chunk.layer };
+}
+
+// the pages of a layer that miss a caster are taken away again by rmvsm_pointspot_drop_pages
+func vsm_mark_incomplete(RWStructuredBuffer<u32> layer_incomplete_mask, u32 layer, i32 mip) -> void {
+    __atomic_or(layer_incomplete_mask[layer], 1u << u32(mip), MemoryOrder::Relaxed);
+}
+
 func test_pointspot_pages(in ScreenAabb screen_aabb, Texture2DArray<u8> hpb, u32 layer, i32 mip) -> bool {
     let mip_table_size = VSM_POINT_SPOT_PAGE_TABLE_SIZE >> mip;
     let min_page = clamp(i32x2(screen_aabb.min.xy * f32(mip_table_size)), 0, mip_table_size - 1);
@@ -24,10 +43,26 @@ func test_pointspot_pages(in ScreenAabb screen_aabb, Texture2DArray<u8> hpb, u32
     return false;
 }
 
-func vsm_pointspot_mip(f32x2 uv_a, f32x2 uv_b, u32 mip_bias_min) -> i32 {
+struct VSMPointSpotMip {
+    i32 index;
+    // in texels of the finest mip, what the filter and the bias are sized by. It grows with the footprint of the pixel
+    // and not with the mip, so nothing about a shadow changes where the mip does
+    f32 texel_length;
+};
+
+// how much of a mip is dithered into the next one
+constexpr static f32 VSM_POINT_SPOT_TRANSITION_WIDTH = 0.25;
+
+// marking and shading get the same mip for the same pixel
+func vsm_pointspot_mip(f32x2 uv_a, f32x2 uv_b, f32 mip_bias, f32x2 pixel) -> VSMPointSpotMip {
     let texel_dist = distance(uv_a, uv_b) * f32(VSM_POINT_SPOT_VIRTUAL_SIZE);
-    let mip = max(i32(log2(max(texel_dist, 1.0))), 0);
-    return clamp(mip, i32(mip_bias_min), VSM_POINT_SPOT_MIP_COUNT - 1);
+    // negative where the finest mip is already coarser than the screen, so the bias takes nothing from there at first
+    let mip = clamp(log2(max(texel_dist, 1e-3)) + mip_bias, 0.0, f32(VSM_POINT_SPOT_MIP_COUNT - 1));
+
+    let coarse_weight = smoothstep(1.0 - VSM_POINT_SPOT_TRANSITION_WIDTH, 1.0, fract(mip));
+    let noise = fract(52.9829189 * fract(dot(floor(pixel.yx) + 47.0, f32x2(0.06711056, 0.00583715))));
+    let index = i32(mip) + (noise < coarse_weight ? 1 : 0);
+    return { index, exp2(max(mip, f32(index))) };
 }
 
 func vsm_pointspot_page_coords(f32x2 uv, i32 mip) -> i32x2 {
@@ -61,7 +96,7 @@ func vsm_pointspot_load_depth(
 func vsm_sample_pointspot_shadow(
     in VSMPointSpotView view,
     i32 layer,
-    i32 mip,
+    in VSMPointSpotMip selected,
     Texture2DArray<u32> page_tables,
     Texture2D<f32> physical_pages,
     f32x3 world_pos,
@@ -69,9 +104,11 @@ func vsm_sample_pointspot_shadow(
     f32x3 to_light_dir,
     f32 noise_rotation
 ) -> f32 {
+    let mip = selected.index;
     let dist = distance(world_pos, view.light_position);
 
-    let texel_world = 2.0 * dist * view.texel_world_scale / f32(VSM_POINT_SPOT_VIRTUAL_SIZE >> mip);
+    let texel_uv = selected.texel_length / f32(VSM_POINT_SPOT_VIRTUAL_SIZE);
+    let texel_world = 2.0 * dist * view.texel_world_scale * texel_uv;
     let n_dot_l = saturate(dot(flat_normal, to_light_dir));
     let receiver_offset = texel_world * (1.0 + 2.0 * (1.0 - n_dot_l));
     let receiver_pos = world_pos + flat_normal * receiver_offset;
@@ -85,7 +122,6 @@ func vsm_sample_pointspot_shadow(
     let biased = view.project(receiver_pos + to_light_dir * bias_world);
     let reference_depth = biased.valid ? biased.depth : center.depth;
 
-    let texel_uv = 1.0 / f32(VSM_POINT_SPOT_VIRTUAL_SIZE >> mip);
     let filter_radius_uv = texel_uv * 1.5;
 
     let clamped_center_uv = clamp(center.uv, 0.0, 0.99999);
