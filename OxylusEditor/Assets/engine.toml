@@ -186,11 +186,6 @@ entry_points = ["cs_main"]
 requires = ["ray_tracing"]
 
 [[shader_sessions.programs]]
-name = "visbuffer_clear"
-path = "passes/visbuffer_clear.slang"
-entry_points = ["cs_main"]
-
-[[shader_sessions.programs]]
 name = "visbuffer_decode"
 path = "passes/visbuffer_decode.slang"
 entry_points = ["vs_main", "fs_main"]
