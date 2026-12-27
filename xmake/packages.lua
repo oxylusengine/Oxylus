@@ -54,7 +54,7 @@ packages = {
   },
   ["vk-bootstrap v1.4.354"] = { system = false, debug = is_mode("debug") },
   ["vulkan-headers " .. vulkan_headers_version] = { system = false },
-  ["gir 2026.12.27"] = { debug = is_mode("debug"), system = false },
+  ["gir 2026.12.27.1"] = { debug = is_mode("debug"), system = false },
   ["toml++ v3.4.0"] = {
     configs = {
       header_only = true,
