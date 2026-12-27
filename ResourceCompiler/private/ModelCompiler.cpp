@@ -863,9 +863,30 @@ auto compile_model(Session& session, const ModelCompileRequest& request) -> opti
   }
 
   const auto& asset = gltf_asset.value();
-  if (asset.scenes.size() != 1) {
-    session.push_error(fmt::format("'{}' must contain exactly one scene.", request.path));
+  const auto default_scene_index = asset.defaultScene.value_or(0_sz);
+  if (default_scene_index >= asset.scenes.size()) {
+    session.push_error(
+      fmt::format(
+        "'{}' has no scene to import, it asks for scene {} and has {}.",
+        request.path,
+        default_scene_index,
+        asset.scenes.size()
+      )
+    );
     return nullopt;
+  }
+
+  // exporters leave extra scenes behind, and only the default one is what the file is meant to show
+  if (asset.scenes.size() > 1) {
+    session.push_message(
+      fmt::format(
+        "'{}' has {} scenes, only the default one is supported, importing scene {} ('{}').",
+        request.path,
+        asset.scenes.size(),
+        default_scene_index,
+        asset.scenes[default_scene_index].name
+      )
+    );
   }
 
   // before anything reads a byte of the model, and it stays until every job below is done
@@ -877,7 +898,7 @@ auto compile_model(Session& session, const ModelCompileRequest& request) -> opti
   auto result = ModelCompileResult{};
   auto& model = result.model;
   model.name = request.name.empty() ? request.path.filename().string() : request.name;
-  model.default_scene_index = static_cast<u32>(asset.defaultScene.value_or(0_sz));
+  model.default_scene_index = static_cast<u32>(default_scene_index);
 
   model.materials.reserve(asset.materials.size());
   for (const auto& gltf_material : asset.materials) {

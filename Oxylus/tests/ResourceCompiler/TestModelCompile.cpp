@@ -46,9 +46,12 @@ static auto append(std::vector<u8>& bytes, std::span<const T> values) -> usize {
 }
 
 // a glTF with one node per entry of `node_meshes`, each naming that glTF mesh, and a quad per mesh. Positions and
-// indices live in `<stem>.bin`
+// indices live in `<stem>.bin`. `scenes` replaces the one scene that has every node
 static auto write_plain_gltf(
-  const std::filesystem::path& directory, std::string_view stem, std::span<const u32> node_meshes
+  const std::filesystem::path& directory,
+  std::string_view stem,
+  std::span<const u32> node_meshes,
+  std::string_view scenes = {}
 ) -> std::filesystem::path {
   auto mesh_count = 0_u32;
   for (const auto mesh : node_meshes) {
@@ -92,9 +95,9 @@ static auto write_plain_gltf(
   write_text(
     path,
     fmt::format(
-      R"({{"asset":{{"version":"2.0"}},"scene":0,"scenes":[{{"nodes":[{}]}}],"nodes":[{}],"meshes":[{}],)"
+      R"({{"asset":{{"version":"2.0"}},{},"nodes":[{}],"meshes":[{}],)"
       R"("accessors":[{}],"bufferViews":[{}],"buffers":[{{"uri":"{}.bin","byteLength":{}}}]}})",
-      node_list,
+      scenes.empty() ? fmt::format(R"("scene":0,"scenes":[{{"nodes":[{}]}}])", node_list) : std::string(scenes),
       nodes,
       meshes,
       accessors,
@@ -255,6 +258,40 @@ TEST_F(ModelCompileTest, AModelWithoutRepeatsKeepsItsNumbering) {
   EXPECT_EQ(groups[0], std::vector<u32>{0});
   EXPECT_EQ(groups[1], std::vector<u32>{1});
   EXPECT_TRUE(model->legacy_mesh_indices.empty());
+}
+
+TEST_F(ModelCompileTest, OnlyTheDefaultOfSeveralScenesIsImported) {
+  const auto node_meshes = std::array<u32, 3>{0, 1, 2};
+  write_plain_gltf(
+    root / "Assets",
+    "scenes",
+    node_meshes,
+    R"("scene":1,"scenes":[{"name":"extra","nodes":[0]},{"name":"main","nodes":[1,2]}])"
+  );
+
+  auto errors = std::vector<std::string>();
+  const auto model = cook_model(root / "Assets", root / "out", &errors);
+  ASSERT_TRUE(model.has_value());
+  EXPECT_TRUE(errors.empty());
+
+  EXPECT_EQ(model->meshes.size(), 2u);
+  ASSERT_EQ(model->mesh_groups.size(), 3u);
+  EXPECT_EQ(model->mesh_groups[0].name, "main");
+  EXPECT_EQ(model->mesh_groups[1].name, "node1");
+  EXPECT_EQ(model->mesh_groups[2].name, "node2");
+}
+
+TEST_F(ModelCompileTest, ADefaultSceneThatDoesNotExistFailsTheModel) {
+  const auto node_meshes = std::array<u32, 1>{0};
+  write_plain_gltf(root / "Assets", "sceneless", node_meshes, R"("scene":3,"scenes":[{"nodes":[0]}])");
+
+  auto errors = std::vector<std::string>();
+  EXPECT_FALSE(cook_model(root / "Assets", root / "out", &errors).has_value());
+
+  const auto is_reported = std::ranges::any_of(errors, [](const std::string& error) {
+    return error.contains("sceneless.gltf") && error.contains("asks for scene 3 and has 1");
+  });
+  EXPECT_TRUE(is_reported);
 }
 
 TEST_F(ModelCompileTest, MeshoptCompressedPrimitiveMatchesTheUncompressedOne) {

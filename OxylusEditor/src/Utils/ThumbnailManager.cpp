@@ -1093,8 +1093,9 @@ auto ThumbnailManager::get_thumbnail_model(
     model_uuid = import_asset(App::mod<AssetManager>(), asset_path);
   }
 
+  // a released job would import again on the next frame, a failed one waits for the file to change
   if (!model_uuid) {
-    self.release_job(asset_hash);
+    self.mark_job_failed(asset_hash);
     return {};
   }
 
