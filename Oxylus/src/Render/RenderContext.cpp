@@ -14,6 +14,7 @@
 #include "Core/Enum.hpp"
 #include "Core/Version.hpp"
 #include "Memory/Stack.hpp"
+#include "Render/GpuProfiler.hpp"
 #include "Render/Window.hpp"
 #include "Utils/Log.hpp"
 
@@ -36,6 +37,9 @@ struct RenderDevice {
   VkDescriptorSet descriptor_set = VK_NULL_HANDLE;
   // by DescriptorTable binding
   std::array<u32, 3> descriptor_counts = {};
+#if defined(TRACY_ENABLE)
+  std::unique_ptr<GpuProfiler> profiler = {};
+#endif
 };
 
 static auto debug_callback(
@@ -574,6 +578,11 @@ auto RenderContext::create_device(this RenderContext& self, const Window& window
     }
   }
 
+#if defined(TRACY_ENABLE)
+  // lines the times of the GPU up with the CPU's
+  self.render_device->physical.enable_extension_if_present(VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
+#endif
+
   vkb::DeviceBuilder device_builder{self.render_device->physical};
 
   VkPhysicalDeviceFeatures2 vk10_features{};
@@ -739,6 +748,27 @@ auto RenderContext::create_gir(this RenderContext& self) -> void {
     info.features |= gir::VulkanFeature::RayTracingPipeline;
   }
 
+#if defined(TRACY_ENABLE)
+  auto& profiler = self.render_device->profiler;
+  profiler = std::make_unique<GpuProfiler>(
+    self.render_device->table,
+    device.physical_device.properties.limits.timestampPeriod
+  );
+  const auto profile_queue = [&](const gir::vulkan::Queue& queue, std::string_view name) -> void {
+    // a family may be unable to tell the time
+    if (queue.queue != VK_NULL_HANDLE && device.queue_families[queue.family].timestampValidBits != 0) {
+      profiler->add_queue(queue, name);
+    }
+  };
+  if (device.physical_device.is_extension_present(VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME)) {
+    profile_queue(info.graphics, "Graphics");
+    profile_queue(info.compute, "Async compute");
+  } else {
+    OX_LOG_WARN("the device has no VK_EXT_calibrated_timestamps, Tracy won't show passes on the GPU");
+  }
+  info.profiler = profiler->hooks();
+#endif
+
   auto created_vulkan = gir::vulkan::VulkanContext::create(info);
   if (!created_vulkan) {
     OX_LOG_FATAL("failed to initialize gir ({})", gir::to_string(created_vulkan.error()));
@@ -893,6 +923,9 @@ auto RenderContext::destroy_context(this RenderContext& self) -> void {
 
   // gir's pipelines are made with the bindless layout
   self.vulkan.reset();
+#if defined(TRACY_ENABLE)
+  self.render_device->profiler.reset();
+#endif
   table.destroyDescriptorSetLayout(self.render_device->descriptor_layout, nullptr);
   table.destroyDescriptorPool(self.render_device->descriptor_pool, nullptr);
 
@@ -988,6 +1021,10 @@ auto RenderContext::begin_frame(this RenderContext& self) -> option<gir::Module>
     OX_LOG_ERROR("failed to begin a frame ({})", gir::to_string(module.error()));
     return nullopt;
   }
+
+#if defined(TRACY_ENABLE)
+  self.render_device->profiler->collect(self.num_inflight_frames);
+#endif
 
   self.num_frames += 1;
   return std::move(*module);
