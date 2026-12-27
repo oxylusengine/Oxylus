@@ -24,9 +24,9 @@ struct Handle<rc::Session>::Impl {
 
   JobManager job_manager = {};
 
-  // the memory a streaming model cook may keep in flight, and what its meshes hold right now. Shared by every cook of
-  // the session, so models cooked side by side stay inside one budget
+  // the memory a model cook may keep in flight, and what its meshes and texture conversions hold right now. Shared by
+  // every cook of the session, so models cooked side by side stay inside one budget
   u64 memory_budget = 0;
-  std::atomic<u64> mesh_bytes_in_flight = 0;
+  std::atomic<u64> cook_bytes_in_flight = 0;
 };
 } // namespace ox

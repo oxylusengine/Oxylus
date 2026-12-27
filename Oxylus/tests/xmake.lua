@@ -8,7 +8,7 @@ for _, file in ipairs(os.files("./**/Test*.cpp")) do
         add_deps("Oxylus")
         if file:find("ResourceCompiler", 1, true) then
             add_deps("ResourceCompiler")
-            add_packages("shader-slang")
+            add_packages("shader-slang", "basisu-ox")
         end
 
         add_files(file)
