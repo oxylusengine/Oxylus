@@ -1,93 +1,94 @@
 import common;
 
 import scene;
+import reactive;
 
 struct PushConstants {
   Material* materials;
   Camera* camera_buffer;
   TransformWorld* transforms;
   SpriteGPUData* sprites;
-  // first sprite of the batch being drawn, six vertices each
-  u32 sprite_offset;
 };
 [[vk::push_constant]] PushConstants C;
 
 struct VOutput {
   f32x4 position : SV_Position;
-  f32x3 normal : NORMAL;
-  f32x4 uv_alpha : UV;
-  u32 material_index : MAT_INDEX;
-  u32 flags : FLAGS;
+  f32x2 uv;
+  u32 material_index;
+  u32 transform_id;
 };
 
+// six vertices for every sprite
 [[shader("vertex")]]
 VOutput vs_main(u32 vertex_id : SV_VertexID) {
-  VOutput output = (VOutput)0;
-  const SpriteGPUData input = C.sprites[C.sprite_offset + vertex_id / 6];
+  const SpriteGPUData input = C.sprites[vertex_id / 6];
 
   const u32 flags = com::unpack_u32_low(input.flags16_distance16);
-  output.flags = flags;
-
   const u32 material_index = com::unpack_u32_low(input.material_id16_ypos16);
-  Material material = C.materials[material_index];
-
-  mat4 transform = C.transforms[input.transform_id].world;
-
-  f32x4 uv_size_offset = f32x4(material.get_uv_size(), material.get_uv_offset());
+  const Material material = C.materials[material_index];
+  const mat4 transform = C.transforms[input.transform_id].world;
 
   const u32 vertex_index = vertex_id % 6;
+  const f32x2 positions[6] =
+    {f32x2(-0.5, -0.5), f32x2(0.5, -0.5), f32x2(0.5, 0.5), f32x2(0.5, 0.5), f32x2(-0.5, 0.5), f32x2(-0.5, -0.5)};
+  const f32x2 uvs[6] = {f32x2(0.0, 1.0), f32x2(1.0, 1.0), f32x2(1.0, 0.0), f32x2(1.0, 0.0), f32x2(0.0, 0.0), f32x2(0.0, 1.0)};
 
-  f32x3 positions[6] =
-    {f32x3(-0.5, -0.5, 0), f32x3(0.5, -0.5, 0), f32x3(0.5, 0.5, 0), f32x3(0.5, 0.5, 0), f32x3(-0.5, 0.5, 0), f32x3(-0.5, -0.5, 0)};
-  f32x2 uvs[6] = {f32x2(0.0, 1.0), f32x2(1.0, 1.0), f32x2(1.0, 0.0), f32x2(1.0, 0.0), f32x2(0.0, 0.0), f32x2(0.0, 1.0)};
-
-  output.uv_alpha.xy = uvs[vertex_index];
   // the animation frame picks a rect of the texture first, then the material tiles and offsets that
   const f32x2 frame_uv_size = f32x2(f16tof32(input.frame_uv_size16x2), f16tof32(input.frame_uv_size16x2 >> 16));
   const f32x2 frame_uv_offset = f32x2(f16tof32(input.frame_uv_offset16x2), f16tof32(input.frame_uv_offset16x2 >> 16));
-  output.uv_alpha.xy = output.uv_alpha.xy * frame_uv_size + frame_uv_offset;
-  output.uv_alpha.xy = (output.uv_alpha.xy * uv_size_offset.xy) + (uv_size_offset.zw);
+  const f32x2 frame_uv = uvs[vertex_index] * frame_uv_size + frame_uv_offset;
 
-  const int flip = flags & RENDER_FLAGS_2D_FLIP_X;
-  f32x4 world_position = f32x4(f32x2(positions[vertex_index].xy * f32x2((f32)((bool)flip ? -1 : 1), 1)), 0, 1);
-  world_position = mul(transform, world_position);
+  const f32 flip = (flags & RENDER_FLAGS_2D_FLIP_X) != 0 ? -1.0 : 1.0;
+  const f32x4 local_position = f32x4(positions[vertex_index] * f32x2(flip, 1.0), 0.0, 1.0);
+  const f32x4 world_position = mul(transform, local_position);
 
+  VOutput output;
   output.position = C.camera_buffer.jitter_clip(
-    mul(C.camera_buffer.projection_view, f32x4(world_position.xyz, 1.0f))
+    mul(C.camera_buffer.projection_view, f32x4(world_position.xyz, 1.0))
   );
+  output.uv = frame_uv * material.get_uv_size() + material.get_uv_offset();
   output.material_index = material_index;
+  output.transform_id = input.transform_id;
 
   return output;
 }
 
-// Alpha blended content has no usable motion vector, so instead of ghosting it is marked reactive
-// and the upscaler leans on the current frame in those pixels. The SDK asks that reactivity stay at
-// or below 0.9 so history is never fully discarded.
-struct FragmentOutput {
-    f32x4 color : SV_Target0;
-    f32 reactive : SV_Target1;
-};
-
-[[shader("fragment")]]
-FragmentOutput fs_main(VOutput input) {
+f32x4 sample_color(VOutput input) {
   const Material material = C.materials[input.material_index];
 
-  f32x2 uv = input.uv_alpha.xy;
   UVGradient grad;
-  grad.uv = uv;
-  grad.ddx = ddx(uv);
-  grad.ddy = ddy(uv);
+  grad.uv = input.uv;
+  grad.ddx = ddx(input.uv);
+  grad.ddy = ddy(input.uv);
   grad.apply_mip_bias(C.camera_buffer.texture_mip_bias);
 
-  f32x4 color = material.sample_albedo_color(grad);
-
+  const f32x4 color = material.sample_albedo_color(grad);
   if (color.w <= material.get_alpha_cutoff()) {
     discard;
   }
 
+  return color;
+}
+
+struct FragmentOutput {
+  f32x4 color : SV_Target0;
+  f32 reactive : SV_Target1;
+};
+
+[[shader("fragment")]]
+FragmentOutput fs_main(VOutput input) {
   FragmentOutput output;
-  output.color = color;
-  output.reactive = min(color.w, 0.9);
+  output.color = sample_color(input);
+  output.reactive = to_reactive(output.color.a);
 
   return output;
 }
+
+// which transform it is instead of what it looks like
+[[shader("fragment")]]
+u32 fs_entity_ids(VOutput input) : SV_Target0 {
+  sample_color(input);
+
+  return input.transform_id;
+}
+

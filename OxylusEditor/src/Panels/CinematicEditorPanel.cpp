@@ -1744,7 +1744,7 @@ auto CinematicEditorPanel::draw_inspector(this CinematicEditorPanel& self) -> vo
   }
 }
 
-auto CinematicEditorPanel::on_render(this CinematicEditorPanel& self, const SwapchainInfo&) -> void {
+auto CinematicEditorPanel::on_render(this CinematicEditorPanel& self, gir::Module&) -> void {
   ZoneScoped;
 
   if (!self.on_begin()) {

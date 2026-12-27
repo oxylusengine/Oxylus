@@ -103,7 +103,8 @@ f32x3 sample_user_lut(f32x3 encoded) {
     let color_a = global_images[lut_index].SampleLevel(sampler, f32x2((slice_a * n + x) / (n * n), y), 0.0).rgb;
     let color_b = global_images[lut_index].SampleLevel(sampler, f32x2((slice_b * n + x) / (n * n), y), 0.0).rgb;
 
-    return lerp(color_a, color_b, blue_fraction);
+    let color = lerp(color_a, color_b, blue_fraction);
+    return C.is_user_lut_srgb != 0 ? com::linear_to_srgb(color) : color;
 }
 
 [[shader("compute")]]

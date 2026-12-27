@@ -472,7 +472,7 @@ auto ProjectPanel::draw_samples(this ProjectPanel& self) -> void {
   ImGui::EndChild();
 }
 
-auto ProjectPanel::on_render(this ProjectPanel& self, const SwapchainInfo&) -> void {
+auto ProjectPanel::on_render(this ProjectPanel& self, gir::Module&) -> void {
   ZoneScoped;
 
   if (!ImGui::IsPopupOpen(self.id.c_str())) {

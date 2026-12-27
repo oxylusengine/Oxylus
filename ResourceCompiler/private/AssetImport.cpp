@@ -23,6 +23,7 @@
 #include "Memory/Stack.hpp"
 #include "OS/File.hpp"
 #include "SceneCompiler.hpp"
+#include "SpecularGlossiness.hpp"
 #include "Utils/JsonWriter.hpp"
 
 namespace ox::rc {
@@ -334,18 +335,18 @@ auto owns_meta_file(const std::filesystem::path& path) -> bool {
   return file_type == AssetFileType::None || file_type == AssetFileType::Meta;
 }
 
-struct ExternalBufferKey {
+struct ExternalFileKey {
   std::filesystem::path path = {};
   usize size = 0;
   i64 mtime = 0;
 
-  auto operator==(const ExternalBufferKey&) const -> bool = default;
+  auto operator==(const ExternalFileKey&) const -> bool = default;
 };
 
-struct ExternalBufferKeyHash {
+struct ExternalFileKeyHash {
   using is_avalanching = void;
 
-  auto operator()(const ExternalBufferKey& key) const -> u64 {
+  auto operator()(const ExternalFileKey& key) const -> u64 {
     auto hash = std::hash<std::filesystem::path>{}(key.path);
     hash = ankerl::unordered_dense::detail::wyhash::mix(hash, key.size);
 
@@ -353,12 +354,12 @@ struct ExternalBufferKeyHash {
   }
 };
 
-static auto external_buffer_hashes = ankerl::unordered_dense::map<ExternalBufferKey, u64, ExternalBufferKeyHash>();
-static auto external_buffer_mutex = std::shared_mutex();
+static auto external_file_hashes = ankerl::unordered_dense::map<ExternalFileKey, u64, ExternalFileKeyHash>();
+static auto external_file_mutex = std::shared_mutex();
 
 // hashes one file a glTF points at. A file that is missing or can't be read hashes to a fixed value, so the model still
 // cooks and reports the problem itself, and fixing the file changes the hash
-static auto external_buffer_hash(const std::filesystem::path& path) -> u64 {
+static auto external_file_hash(const std::filesystem::path& path) -> u64 {
   auto error = std::error_code{};
   const auto size = std::filesystem::file_size(path, error);
   if (error) {
@@ -370,10 +371,10 @@ static auto external_buffer_hash(const std::filesystem::path& path) -> u64 {
     return 0_u64;
   }
 
-  const auto key = ExternalBufferKey{.path = path, .size = static_cast<usize>(size), .mtime = static_cast<i64>(mtime)};
+  const auto key = ExternalFileKey{.path = path, .size = static_cast<usize>(size), .mtime = static_cast<i64>(mtime)};
   {
-    auto lock = std::shared_lock(external_buffer_mutex);
-    if (const auto it = external_buffer_hashes.find(key); it != external_buffer_hashes.end()) {
+    auto lock = std::shared_lock(external_file_mutex);
+    if (const auto it = external_file_hashes.find(key); it != external_file_hashes.end()) {
       return it->second;
     }
   }
@@ -383,8 +384,8 @@ static auto external_buffer_hash(const std::filesystem::path& path) -> u64 {
     hash = ankerl::unordered_dense::detail::wyhash::hash(file.map(), file.size);
   }
 
-  auto lock = std::unique_lock(external_buffer_mutex);
-  external_buffer_hashes.insert_or_assign(key, hash);
+  auto lock = std::unique_lock(external_file_mutex);
+  external_file_hashes.insert_or_assign(key, hash);
 
   return hash;
 }
@@ -407,8 +408,83 @@ static auto mix_external_buffers(u64 hash, const std::filesystem::path& path, st
 
     const auto file_path = gltf_uri_path(path.parent_path(), uri.value_unsafe());
     // mixing a zero would zero the whole hash, so a missing or empty file stands in as a fixed odd value
-    const auto buffer_hash = external_buffer_hash(file_path);
+    const auto buffer_hash = external_file_hash(file_path);
     hash = ankerl::unordered_dense::detail::wyhash::mix(hash, buffer_hash != 0 ? buffer_hash : 0x9E3779B97F4A7C15_u64);
+  }
+
+  return hash;
+}
+
+// the json a .gltf is, or the one a .glb starts with
+static auto gltf_json_of(std::span<const u8> bytes) -> std::string_view {
+  // magic, version and length, then the size and type of the first chunk, which has to be the json
+  constexpr auto GLB_JSON_OFFSET = 20_sz;
+
+  const auto text = std::string_view(reinterpret_cast<const c8*>(bytes.data()), bytes.size());
+  if (!text.starts_with("glTF")) {
+    return text;
+  }
+
+  if (bytes.size() < GLB_JSON_OFFSET) {
+    return {};
+  }
+
+  auto json_size = 0_u32;
+  std::memcpy(&json_size, bytes.data() + 12, sizeof(json_size));
+
+  return text.substr(GLB_JSON_OFFSET, json_size);
+}
+
+// mixes the image files that specular/glossiness materials read. The cook turns them into textures that belong to the
+// model, so unlike any other image they have no pack whose own hash would notice an edit. It also mixes the version of
+// that conversion, and leaves the hash of a file without such materials as it is
+static auto mix_specular_glossiness_images(u64 hash, const std::filesystem::path& path, std::string_view gltf_json)
+  -> u64 {
+  constexpr auto EXTENSION = std::string_view("KHR_materials_pbrSpecularGlossiness");
+  if (!gltf_json.contains(EXTENSION)) {
+    return hash;
+  }
+
+  ZoneScoped;
+
+  const auto mix = [&hash](u64 value) {
+    hash = ankerl::unordered_dense::detail::wyhash::mix(hash, value + 0x9E3779B97F4A7C15_u64);
+  };
+  mix(SPECULAR_GLOSSINESS_VERSION);
+
+  auto parser = simdjson::dom::parser();
+  auto doc = parser.parse(simdjson::padded_string(gltf_json));
+  auto materials = doc["materials"].get_array();
+  if (materials.error()) {
+    return hash;
+  }
+
+  auto mixed_images = ankerl::unordered_dense::set<u64>();
+  for (auto material : materials) {
+    for (const auto slot : {"diffuseTexture", "specularGlossinessTexture"}) {
+      const auto texture_index = material["extensions"][EXTENSION][slot]["index"].get_uint64();
+      if (texture_index.error()) {
+        continue;
+      }
+
+      // the same pick `open_gltf_image` makes
+      const auto texture = doc["textures"].at(texture_index.value_unsafe());
+      auto image_index = texture["source"].get_uint64();
+      for (const auto extension : {"MSFT_texture_dds", "KHR_texture_basisu", "EXT_texture_webp"}) {
+        if (image_index.error()) {
+          image_index = texture["extensions"][extension]["source"].get_uint64();
+        }
+      }
+
+      if (image_index.error() || !mixed_images.insert(image_index.value_unsafe()).second) {
+        continue;
+      }
+
+      const auto uri = doc["images"].at(image_index.value_unsafe())["uri"].get_string();
+      if (!uri.error() && !uri.value_unsafe().starts_with("data:")) {
+        mix(external_file_hash(gltf_uri_path(path.parent_path(), uri.value_unsafe())));
+      }
+    }
   }
 
   return hash;
@@ -423,8 +499,13 @@ auto source_hash(const std::filesystem::path& path) -> u64 {
   }
 
   auto hash = file.size == 0 ? 0_u64 : ankerl::unordered_dense::detail::wyhash::hash(file.map(), file.size);
-  if (file.size != 0 && path.extension() == ".gltf") {
-    hash = mix_external_buffers(hash, path, std::string_view(static_cast<const c8*>(file.map()), file.size));
+  if (file.size != 0 && (path.extension() == ".gltf" || path.extension() == ".glb")) {
+    const auto gltf_json = gltf_json_of(std::span(static_cast<const u8*>(file.map()), file.size));
+    if (path.extension() == ".gltf") {
+      hash = mix_external_buffers(hash, path, gltf_json);
+    }
+
+    hash = mix_specular_glossiness_images(hash, path, gltf_json);
   }
 
   hash = ankerl::unordered_dense::detail::wyhash::mix(hash, ASSET_COMPILER_VERSION);

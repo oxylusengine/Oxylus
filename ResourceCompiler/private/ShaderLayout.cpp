@@ -3,64 +3,42 @@
 #include <algorithm>
 #include <fmt/format.h>
 #include <slang-com-ptr.h>
-#include <vir/Types.hpp>
+#include <utility>
 
 #include "Core/Option.hpp"
 
 namespace ox::rc {
-static auto to_graph_stage(SlangStage stage) -> option<vir::ShaderStage> {
-  switch (stage) {
-    case SLANG_STAGE_VERTEX        : return vir::ShaderStage::Vertex;
-    case SLANG_STAGE_HULL          : return vir::ShaderStage::TessellationControl;
-    case SLANG_STAGE_DOMAIN        : return vir::ShaderStage::TessellationEvaluation;
-    case SLANG_STAGE_GEOMETRY      : return vir::ShaderStage::Geometry;
-    case SLANG_STAGE_FRAGMENT      : return vir::ShaderStage::Fragment;
-    case SLANG_STAGE_COMPUTE       : return vir::ShaderStage::Compute;
-    case SLANG_STAGE_RAY_GENERATION: return vir::ShaderStage::RayGeneration;
-    case SLANG_STAGE_INTERSECTION  : return vir::ShaderStage::Intersection;
-    case SLANG_STAGE_ANY_HIT       : return vir::ShaderStage::AnyHit;
-    case SLANG_STAGE_CLOSEST_HIT   : return vir::ShaderStage::ClosestHit;
-    case SLANG_STAGE_MISS          : return vir::ShaderStage::Miss;
-    case SLANG_STAGE_CALLABLE      : return vir::ShaderStage::Callable;
-    case SLANG_STAGE_MESH          : return vir::ShaderStage::Mesh;
-    case SLANG_STAGE_AMPLIFICATION : return vir::ShaderStage::Task;
-    default                        : return nullopt;
-  }
-}
-
 struct DescriptorKind {
   VkDescriptorType type = VK_DESCRIPTOR_TYPE_MAX_ENUM;
-  vir::DescriptorUsage usage = vir::DescriptorUsage::None;
+  DescriptorUsage usage = DescriptorUsage::None;
 };
 
 static auto to_descriptor_kind(slang::BindingType type) -> option<DescriptorKind> {
   using enum slang::BindingType;
   switch (type) {
-    case Sampler       : return DescriptorKind{VK_DESCRIPTOR_TYPE_SAMPLER, vir::DescriptorUsage::None};
-    case Texture       : return DescriptorKind{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, vir::DescriptorUsage::Sampled};
-    case MutableTexture: return DescriptorKind{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, vir::DescriptorUsage::ReadWrite};
+    case Sampler       : return DescriptorKind{VK_DESCRIPTOR_TYPE_SAMPLER, DescriptorUsage::None};
+    case Texture       : return DescriptorKind{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, DescriptorUsage::Sampled};
+    case MutableTexture: return DescriptorKind{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, DescriptorUsage::ReadWrite};
     case CombinedTextureSampler:
-      return DescriptorKind{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, vir::DescriptorUsage::Sampled};
-    case ConstantBuffer: return DescriptorKind{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, vir::DescriptorUsage::Uniform};
-    case TypedBuffer   : return DescriptorKind{VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, vir::DescriptorUsage::Read};
-    case MutableTypedBuffer:
-      return DescriptorKind{VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, vir::DescriptorUsage::ReadWrite};
-    case RawBuffer       : return DescriptorKind{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, vir::DescriptorUsage::Read};
-    case MutableRawBuffer: return DescriptorKind{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, vir::DescriptorUsage::ReadWrite};
+      return DescriptorKind{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, DescriptorUsage::Sampled};
+    case ConstantBuffer    : return DescriptorKind{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, DescriptorUsage::Uniform};
+    case TypedBuffer       : return DescriptorKind{VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, DescriptorUsage::Read};
+    case MutableTypedBuffer: return DescriptorKind{VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, DescriptorUsage::ReadWrite};
+    case RawBuffer         : return DescriptorKind{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, DescriptorUsage::Read};
+    case MutableRawBuffer  : return DescriptorKind{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, DescriptorUsage::ReadWrite};
     case InputRenderTarget:
-      return DescriptorKind{VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, vir::DescriptorUsage::InputAttachment};
+      return DescriptorKind{VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, DescriptorUsage::InputAttachment};
     case RayTracingAccelerationStructure:
       return DescriptorKind{
         VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
-        vir::DescriptorUsage::AccelerationStructure,
+        DescriptorUsage::AccelerationStructure,
       };
     default: return nullopt;
   }
 }
 
 struct LayoutWalk {
-  vir::ShaderStage stage = vir::ShaderStage::All;
-  std::vector<vir::DescriptorBinding> bindings = {};
+  std::vector<DescriptorBinding> bindings = {};
   option<std::pair<u32, u32>> push_constants = nullopt;
   std::string error = {};
 
@@ -127,7 +105,6 @@ static auto add_ranges(LayoutWalk& walk, slang::TypeLayoutReflection* type_layou
         .descriptor_type = kind->type,
         .count = is_unbounded ? 1_u32 : static_cast<u32>(count),
         .is_variable_count = is_unbounded,
-        .stages = walk.stage,
         .usage = kind->usage,
       });
     }
@@ -149,8 +126,7 @@ static auto add_ranges(LayoutWalk& walk, slang::TypeLayoutReflection* type_layou
             .descriptor_type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
             .count = 1,
             .is_variable_count = false,
-            .stages = walk.stage,
-            .usage = vir::DescriptorUsage::Uniform,
+            .usage = DescriptorUsage::Uniform,
           });
         }
 
@@ -193,7 +169,7 @@ static auto add_ranges(LayoutWalk& walk, slang::TypeLayoutReflection* type_layou
   }
 }
 
-static auto vertex_format(slang::TypeLayoutReflection* type_layout) -> option<std::pair<vir::Format, u32>> {
+static auto vertex_format(slang::TypeLayoutReflection* type_layout) -> option<VkFormat> {
   using Kind = slang::TypeReflection::Kind;
   using Scalar = slang::TypeReflection::ScalarType;
   const auto kind = type_layout->getKind();
@@ -202,37 +178,34 @@ static auto vertex_format(slang::TypeLayoutReflection* type_layout) -> option<st
   }
 
   const auto count = kind == Kind::Vector ? static_cast<u32>(type_layout->getElementCount()) : 1_u32;
-  const auto pick = [count](std::array<vir::Format, 4> formats, u32 width) -> option<std::pair<vir::Format, u32>> {
+  const auto pick = [count](std::array<VkFormat, 4> formats) -> option<VkFormat> {
     if (count == 0 || count > 4) {
       return nullopt;
     }
 
-    return std::pair{formats[count - 1], width * count};
+    return formats[count - 1];
   };
 
   switch (type_layout->getScalarType()) {
     case Scalar::Float32:
       return pick(
-        {vir::Format::R32Sfloat, vir::Format::RG32Sfloat, vir::Format::RGB32Sfloat, vir::Format::RGBA32Sfloat},
-        4
+        {VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32G32_SFLOAT, VK_FORMAT_R32G32B32_SFLOAT, VK_FORMAT_R32G32B32A32_SFLOAT}
       );
     case Scalar::Int32:
-      return pick({vir::Format::R32Sint, vir::Format::RG32Sint, vir::Format::RGB32Sint, vir::Format::RGBA32Sint}, 4);
+      return pick({VK_FORMAT_R32_SINT, VK_FORMAT_R32G32_SINT, VK_FORMAT_R32G32B32_SINT, VK_FORMAT_R32G32B32A32_SINT});
     case Scalar::UInt32:
-      return pick({vir::Format::R32Uint, vir::Format::RG32Uint, vir::Format::RGB32Uint, vir::Format::RGBA32Uint}, 4);
+      return pick({VK_FORMAT_R32_UINT, VK_FORMAT_R32G32_UINT, VK_FORMAT_R32G32B32_UINT, VK_FORMAT_R32G32B32A32_UINT});
     case Scalar::Float16:
       return pick(
-        {vir::Format::R16Sfloat, vir::Format::RG16Sfloat, vir::Format::RGB16Sfloat, vir::Format::RGBA16Sfloat},
-        2
+        {VK_FORMAT_R16_SFLOAT, VK_FORMAT_R16G16_SFLOAT, VK_FORMAT_R16G16B16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT}
       );
     case Scalar::Int16:
-      return pick({vir::Format::R16Sint, vir::Format::RG16Sint, vir::Format::RGB16Sint, vir::Format::RGBA16Sint}, 2);
+      return pick({VK_FORMAT_R16_SINT, VK_FORMAT_R16G16_SINT, VK_FORMAT_R16G16B16_SINT, VK_FORMAT_R16G16B16A16_SINT});
     case Scalar::UInt16:
-      return pick({vir::Format::R16Uint, vir::Format::RG16Uint, vir::Format::RGB16Uint, vir::Format::RGBA16Uint}, 2);
+      return pick({VK_FORMAT_R16_UINT, VK_FORMAT_R16G16_UINT, VK_FORMAT_R16G16B16_UINT, VK_FORMAT_R16G16B16A16_UINT});
     case Scalar::Float64:
       return pick(
-        {vir::Format::R64Sfloat, vir::Format::RG64Sfloat, vir::Format::RGB64Sfloat, vir::Format::RGBA64Sfloat},
-        8
+        {VK_FORMAT_R64_SFLOAT, VK_FORMAT_R64G64_SFLOAT, VK_FORMAT_R64G64B64_SFLOAT, VK_FORMAT_R64G64B64A64_SFLOAT}
       );
     default: return nullopt;
   }
@@ -249,7 +222,7 @@ static auto is_system_value(slang::VariableLayoutReflection* variable) -> bool {
 }
 
 static auto add_vertex_inputs(
-  std::vector<vir::VertexInput>& inputs, slang::VariableLayoutReflection* variable, u32 location_base
+  std::vector<VertexInput>& inputs, slang::VariableLayoutReflection* variable, u32 location_base
 ) -> void {
   if (is_system_value(variable)) {
     return;
@@ -270,12 +243,12 @@ static auto add_vertex_inputs(
 
   // matrices span several locations and are rebuilt from vectors by hand where the engine needs one
   if (const auto format = vertex_format(type_layout); format.has_value()) {
-    inputs.push_back({.location = location, .format = format->first, .size = format->second});
+    inputs.push_back({.location = location, .format = *format});
   }
 }
 
 auto reflect_shader_layout(slang::IComponentType* linked_program, std::string_view entry_point_name)
-  -> std::expected<vir::ShaderLayout, std::string> {
+  -> std::expected<ShaderLayout, std::string> {
   ZoneScoped;
 
   auto* program_layout = linked_program->getLayout();
@@ -284,14 +257,7 @@ auto reflect_shader_layout(slang::IComponentType* linked_program, std::string_vi
     return std::unexpected("the linked program has no entry point layout");
   }
 
-  const auto stage = to_graph_stage(entry_point->getStage());
-  if (!stage.has_value()) {
-    return std::unexpected(
-      fmt::format("stage {} has no Vulkan pipeline stage", std::to_underlying(entry_point->getStage()))
-    );
-  }
-
-  auto walk = LayoutWalk{.stage = *stage};
+  auto walk = LayoutWalk{};
   add_ranges(walk, program_layout->getGlobalParamsTypeLayout(), 0, 0);
   if (walk.error.empty()) {
     // the first set the entry point's own blocks take, after every set the globals claimed
@@ -305,16 +271,15 @@ auto reflect_shader_layout(slang::IComponentType* linked_program, std::string_vi
     return std::unexpected(std::move(walk.error));
   }
 
-  std::ranges::sort(walk.bindings, {}, [](const vir::DescriptorBinding& binding) {
+  std::ranges::sort(walk.bindings, {}, [](const DescriptorBinding& binding) {
     return std::pair{binding.set, binding.binding};
   });
-  const auto [first, last] = std::ranges::unique(walk.bindings, {}, [](const vir::DescriptorBinding& binding) {
+  const auto [first, last] = std::ranges::unique(walk.bindings, {}, [](const DescriptorBinding& binding) {
     return std::pair{binding.set, binding.binding};
   });
   walk.bindings.erase(first, last);
 
-  auto layout = vir::ShaderLayout{
-    .stage = *stage,
+  auto layout = ShaderLayout{
     .entry_point = std::string(entry_point_name),
     .bindings = std::move(walk.bindings),
   };
@@ -333,13 +298,13 @@ auto reflect_shader_layout(slang::IComponentType* linked_program, std::string_vi
     layout.spec_constants.push_back({
       .id = static_cast<u32>(parameter->getOffset(slang::ParameterCategory::SpecializationConstant)),
       .size = size == 8 ? 8_u32 : 4_u32,
-      .stage = *stage,
     });
   }
 
-  std::ranges::sort(layout.spec_constants, {}, &vir::SpecConstant::id);
+  std::ranges::sort(layout.spec_constants, {}, &SpecConstant::id);
 
-  if (*stage == vir::ShaderStage::Compute || *stage == vir::ShaderStage::Mesh || *stage == vir::ShaderStage::Task) {
+  const auto stage = entry_point->getStage();
+  if (stage == SLANG_STAGE_COMPUTE || stage == SLANG_STAGE_MESH || stage == SLANG_STAGE_AMPLIFICATION) {
     auto sizes = std::array<SlangUInt, 3>{};
     entry_point->getComputeThreadGroupSize(3, sizes.data());
     if (std::ranges::all_of(sizes, [](SlangUInt axis) { return axis > 0; })) {
@@ -347,18 +312,18 @@ auto reflect_shader_layout(slang::IComponentType* linked_program, std::string_vi
     }
   }
 
-  if (*stage == vir::ShaderStage::Vertex) {
+  if (stage == SLANG_STAGE_VERTEX) {
     for (u32 index = 0; index < entry_point->getParameterCount(); index++) {
       add_vertex_inputs(layout.vertex_inputs, entry_point->getParameterByIndex(index), 0);
     }
 
-    std::ranges::sort(layout.vertex_inputs, {}, &vir::VertexInput::location);
+    std::ranges::sort(layout.vertex_inputs, {}, &VertexInput::location);
   }
 
   return layout;
 }
 
-auto remove_unused_bindings(vir::ShaderLayout& layout, slang::IComponentType* linked_program) -> void {
+auto remove_unused_bindings(ShaderLayout& layout, slang::IComponentType* linked_program) -> void {
   ZoneScoped;
 
   auto metadata = Slang::ComPtr<slang::IMetadata>();
@@ -369,7 +334,7 @@ auto remove_unused_bindings(vir::ShaderLayout& layout, slang::IComponentType* li
     return;
   }
 
-  std::erase_if(layout.bindings, [&metadata](const vir::DescriptorBinding& binding) -> bool {
+  std::erase_if(layout.bindings, [&metadata](const DescriptorBinding& binding) -> bool {
     auto is_used = true;
     const auto queried = metadata->isParameterLocationUsed(
       SLANG_PARAMETER_CATEGORY_DESCRIPTOR_TABLE_SLOT,

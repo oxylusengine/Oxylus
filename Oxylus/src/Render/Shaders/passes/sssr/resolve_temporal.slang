@@ -97,7 +97,7 @@ func cs_main(u32x3 group_id : SV_GroupID, u32 group_index : SV_GroupIndex, unifo
     let screen_size = i32x2(settings.render_size);
     let is_in_bounds = all(dispatch_thread_id < screen_size);
     let history_clip_weight = settings.temporal_stability;
-    let exposure = sssr_current_exposure(settings, exposure_buffer.exposure);
+    let exposure = sssr_current_exposure(exposure_buffer.exposure);
 
     initialize_group_shared_memory(dispatch_thread_id, group_thread_id, screen_size);
     GroupMemoryBarrierWithGroupSync();

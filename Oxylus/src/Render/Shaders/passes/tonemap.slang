@@ -3,6 +3,7 @@ import gpu;
 import scene;
 
 import lens;
+import screen_effects;
 
 #include <passes/histogram.slang>
 #include <passes/color_grading_common.slang>
@@ -37,17 +38,6 @@ VertexOutput vs_main(u32 vertex_id : SV_VertexID) {
     return output;
 }
 
-func interleaved_gradient_noise(f32x2 p) -> f32 {
-    return frac(52.9829189 * frac(dot(p, f32x2(0.06711056, 0.00583715))));
-}
-
-// triangular noise one 8-bit step wide, in the encoded space the target quantizes in, so graded gradients don't band
-func dither_to_8bit(f32x3 color, f32x2 pixel) -> f32x3 {
-    let noise = interleaved_gradient_noise(pixel) + interleaved_gradient_noise(pixel + f32x2(47.0, 17.0)) - 1.0;
-    let encoded = com::linear_to_srgb(max(color, 0.0)) + noise / 255.0;
-    return com::srgb_to_linear(max(encoded, 0.0));
-}
-
 [[shader("fragment")]]
 f32x4 fs_main(VertexOutput input) {
     let source = input_image.SampleLevel(sampler, input.tex_coord, 0.0);
@@ -55,15 +45,10 @@ f32x4 fs_main(VertexOutput input) {
 
     if ((scene_flags & SceneFlags::HasChromaticAberration) != 0) {
         let rgmag = FfxLensGetRGMag(C.post_process_settings.chromatic_aberration_amount);
-        color = FfxLensSampleWithChromaticAberration(input_image, sampler, i32x2(input.position.xy), C.screen_size / 2, rgmag.x, rgmag.y);
+        color = FfxLensSampleWithChromaticAberration(input_image, sampler, input.tex_coord, rgmag.x, rgmag.y);
     }
 
-    if ((scene_flags & SceneFlags::HasEyeAdaptation) != 0) {
-        let exposure = histogram_luminance.exposure;
-        color *= exposure;
-    } else {
-        color *= C.post_process_settings.exposure;
-    }
+    color *= histogram_luminance.exposure;
 
     if ((scene_flags & SceneFlags::HasBloom) != 0) {
         let bloom = bloom_image.SampleLevel(sampler, input.tex_coord, 0.0).rgb;
@@ -77,39 +62,16 @@ f32x4 fs_main(VertexOutput input) {
     }
 
     if ((scene_flags & SceneFlags::HasVignette) != 0) {
-        FfxLensApplyVignette(i32x2(input.position.xy), C.screen_size / 2, color, C.post_process_settings.vignette_amount);
+        FfxLensApplyVignette(input.tex_coord, color, C.post_process_settings.vignette_amount);
     }
 
-    if ((scene_flags & SceneFlags::HasFilmGrain) != 0) {
-        FfxLensApplyFilmGrain(i32x2(input.position.xy),
-        color,
-        C.post_process_settings.film_grain_scale,
-        C.post_process_settings.film_grain_amount,
-        C.post_process_settings.film_grain_seed);
+    if ((scene_flags & SceneFlags::HasFXAA) != 0) {
+        // half of what is brighter than the screen may still be too bright for it, and the edge stays hard. The effects
+        // come after FXAA, which would take grain for edges
+        color = saturate(color);
+    } else {
+        color = apply_screen_effects(color, input.position.xy, C.screen_size, scene_flags, C.post_process_settings);
     }
-
-    if ((scene_flags & SceneFlags::HasLetterbox) != 0) {
-        let screen_aspect = f32(C.screen_size.x) / max(f32(C.screen_size.y), 1.0);
-        let target_aspect = C.post_process_settings.letterbox_aspect;
-        // fraction of the screen height one bar covers
-        let bar = saturate(target_aspect > 0.0
-            ? saturate(0.5 * (1.0 - screen_aspect / target_aspect)) * C.post_process_settings.letterbox_amount
-            : C.post_process_settings.letterbox_amount * 0.5);
-
-        // one pixel of feather at each edge, so the bar does not crawl while it animates
-        let feather = 1.0 / max(f32(C.screen_size.y), 1.0);
-        let v = input.tex_coord.y;
-        let inside = min(smoothstep(bar - feather, bar + feather, v),
-                         smoothstep(bar - feather, bar + feather, 1.0 - v));
-        color = lerp(C.post_process_settings.letterbox_color, color, inside);
-    }
-
-    // last, so it covers the bars too
-    if ((scene_flags & SceneFlags::HasScreenFade) != 0) {
-        color = lerp(color, C.post_process_settings.fade_color, saturate(C.post_process_settings.fade_amount));
-    }
-
-    color = dither_to_8bit(color, input.position.xy);
 
     let alpha = ((scene_flags & SceneFlags::TransparentBackground) != 0) ? source.a : 1.0;
     return f32x4(color, alpha);

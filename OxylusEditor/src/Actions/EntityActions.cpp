@@ -70,7 +70,6 @@ static auto apply_preset(flecs::entity entity, EntityPreset preset) -> void {
       entity.add<FogVolumeComponent>().get_mut<TransformComponent>().scale = glm::vec3(8.0f, 4.0f, 8.0f);
     } break;
     case EntityPreset::HeightFog     : entity.add<HeightFogComponent>(); break;
-    case EntityPreset::ProbeVolume   : entity.add<ProbeVolumeComponent>(); break;
     case EntityPreset::AudioSource   : entity.add<AudioSourceComponent>(); break;
     case EntityPreset::AudioListener : entity.add<AudioListenerComponent>(); break;
     case EntityPreset::ParticleSystem: entity.add<ParticleSystemComponent>(); break;

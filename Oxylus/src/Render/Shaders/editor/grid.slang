@@ -1,82 +1,58 @@
-module grid;
-
 import common;
-import scene;
 import gpu;
+import scene;
 
-#define EPSILON 0.00001
+// how far apart the lines are and how wide they are, both in world units
+static const f32 CELL_SIZE = 2.0;
+static const f32 LINE_WIDTH = 0.02;
 
-struct PushConstants {
-  f32x4x4 grid_transform;
-  f32 grid_scale;
-};
-[[vk::push_constant]] PushConstants C;
+[[vk::binding(0)]] ConstantBuffer<Camera> camera;
 
-struct ShaderParameters {
-  ConstantBuffer<Camera> camera;
-};
-
-struct Vertex {
-  f32x3 position : Position;
-  f32x2 uv : TEXCOORD0;
+struct VertexOutput {
+  f32x4 position : SV_Position;
+  f32x2 ground;
 };
 
-struct VOutput {
-  f32x4 Position : SV_Position;
-  f32x2 uv : TEXCOORD0;
-  f32x2 world_uv : TEXCOORD1;
-};
+// https://bgolus.medium.com/the-best-darn-grid-shader-yet-727f9278b9d8
+func pristine_grid(f32x2 uv, f32 line_width) -> f32 {
+  let uv_derivative = f32x2(length(f32x2(ddx(uv.x), ddy(uv.x))), length(f32x2(ddx(uv.y), ddy(uv.y))));
+  let draw_width = clamp(f32x2(line_width), uv_derivative, 0.5);
+  let line_aa = max(uv_derivative, 0.000001) * 1.5;
+  let grid_uv = 1.0 - abs(frac(uv) * 2.0 - 1.0);
+  var grid = smoothstep(draw_width + line_aa, draw_width - line_aa, grid_uv);
+  grid *= saturate(line_width / draw_width);
+  // lines closer together than pixels become an even gray instead of a moire pattern
+  grid = lerp(grid, line_width, saturate(uv_derivative * 2.0 - 1.0));
 
-float PristineGrid(float2 uv, float2 lineWidth) {
-    lineWidth = saturate(lineWidth);
-    float4 uvDDXY = float4(ddx(uv), ddy(uv));
-    float2 uvDeriv = float2(length(uvDDXY.xz), length(uvDDXY.yw));
-    bool2 invertLine = lineWidth > 0.5;
-    float2 targetWidth = select(invertLine, 1.0 - lineWidth, lineWidth);
-    float2 drawWidth = clamp(targetWidth, uvDeriv, 0.5);
-    float2 lineAA = max(uvDeriv, 0.000001) * 1.5;
-    float2 gridUV = abs(frac(uv) * 2.0 - 1.0);
-    gridUV = select(invertLine, gridUV, 1.0 - gridUV);
-    float2 grid2 = smoothstep(drawWidth + lineAA, drawWidth - lineAA, gridUV);
-    grid2 *= saturate(targetWidth / drawWidth);
-    grid2 = lerp(grid2, targetWidth, saturate(uvDeriv * 2.0 - 1.0));
-    grid2 = select(invertLine, 1.0 - grid2, grid2);
-    return lerp(grid2.x, 1.0, grid2.y);
+  return lerp(grid.x, 1.0, grid.y);
 }
 
+// two triangles that reach `distance` from the origin
 [[shader("vertex")]]
-VOutput vs_main(uniform ParameterBlock<ShaderParameters> params, Vertex inVertex) {
-  VOutput output;
+func vs_main(u32 vertex_id : SV_VertexID, uniform f32 distance) -> VertexOutput {
+  const f32x2 corners[6] = {
+    f32x2(-1.0, -1.0), f32x2(1.0, -1.0), f32x2(1.0, 1.0), f32x2(1.0, 1.0), f32x2(-1.0, 1.0), f32x2(-1.0, -1.0)
+  };
 
-  f32x4x4 mvp = mul(params.camera.projection_view, C.grid_transform);
-  output.Position = mul(mvp, f32x4(inVertex.position, 1.0));
-
-  output.world_uv = inVertex.uv;
-
-  f32 grid_scale = C.grid_scale;
-  output.uv = inVertex.uv * grid_scale;
+  VertexOutput output;
+  output.ground = corners[vertex_id] * distance;
+  output.position = mul(camera.projection_view, f32x4(output.ground.x, 0.0, output.ground.y, 1.0));
 
   return output;
 }
 
 [[shader("fragment")]]
-f32x4 fs_main(VOutput input) {
-  f32 line_width_x = 0.01f;
-  f32 line_width_y = 0.01f;
-  float grid = PristineGrid(input.uv, float2(line_width_x, line_width_y));
+func fs_main(VertexOutput input) -> f32x4 {
+  let alpha = pristine_grid(input.ground / CELL_SIZE, LINE_WIDTH / CELL_SIZE);
 
-  f32x3 color = f32x3(grid, grid, grid);
-
-  f32 axis_width = line_width_x / C.grid_scale;
-
-  f32 distToXAxis = abs(input.world_uv.y - 0.5);
-  if (distToXAxis < axis_width) {
-    color = f32x3(1.0, 0.0, 0.0); // Red for X axis
-  }
-  f32 distToZAxis = abs(input.world_uv.x - 0.5);
-  if (distToZAxis < axis_width) {
-    color = f32x3(0.0, 0.0, 1.0); // Blue for Z axis
+  // at least a pixel wide, or the axes would come and go in the distance
+  let axis_width = max(fwidth(input.ground), LINE_WIDTH);
+  var color = f32x3(1.0);
+  if (abs(input.ground.y) < axis_width.y) {
+    color = f32x3(1.0, 0.0, 0.0);
+  } else if (abs(input.ground.x) < axis_width.x) {
+    color = f32x3(0.0, 0.0, 1.0);
   }
 
-  return f32x4(color, grid);
+  return f32x4(color, alpha);
 }

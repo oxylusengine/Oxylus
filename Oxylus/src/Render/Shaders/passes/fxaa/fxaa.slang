@@ -4,11 +4,19 @@ module fxaa;
 
 import common;
 import gpu;
+import scene;
+import passes.screen_effects;
 
-struct ShaderParameters {
-  Image2D<f32x4> source_image_upsample;
-  Sampler sampler;
+[[vk::constant_id(0)]] const u32 scene_flags = 0;
+// tonemapped, but still linear
+[[vk::binding(0, 0)]] Image2D<f32x4> source_image;
+[[vk::binding(1, 0)]] Sampler sampler;
+
+struct PushConstants {
+  PostProcessSettings post_process_settings;
+  i32x2 screen_size;
 };
+[[vk::push_constant]] PushConstants C;
 
 #define EDGE_THRESHOLD_MIN 0.0312
 #define EDGE_THRESHOLD_MAX 0.125
@@ -16,21 +24,20 @@ struct ShaderParameters {
 #define ITERATIONS 12
 #define SUBPIXEL_QUALITY 0.75
 
-f32 rgb2luma(f32x3 rgb) { return sqrt(dot(rgb, f32x3(0.299, 0.587, 0.114))); }
+f32 rgb2luma(f32x3 rgb) { return sqrt(max(dot(rgb, f32x3(0.299, 0.587, 0.114)), 0.0)); }
 
-[[shader("fragment")]]
-func fs_main(VertexOutput input, uniform ParameterBlock<ShaderParameters> params, uniform f32x2 inverse_screen_size) -> f32x4 {
+func antialias(f32x2 tex_coord, f32x2 inverse_screen_size) -> f32x4 {
   // Alpha is untouched by the luma work below, so a transparent background survives.
-  f32x4 color_center = params.source_image_upsample.Sample(params.sampler, input.tex_coord);
+  f32x4 color_center = source_image.Sample(sampler, tex_coord);
 
   // Luma at the current fragment
   f32 luma_center = rgb2luma(color_center.rgb);
 
   // Luma at the four direct neighbours of the current fragment.
-  f32 luma_down = rgb2luma(params.source_image_upsample.Sample(params.sampler, input.tex_coord, i32x2(0, -1)).rgb);
-  f32 luma_up = rgb2luma(params.source_image_upsample.Sample(params.sampler, input.tex_coord, i32x2(0, 1)).rgb);
-  f32 luma_left = rgb2luma(params.source_image_upsample.Sample(params.sampler, input.tex_coord, i32x2(-1, 0)).rgb);
-  f32 luma_right = rgb2luma(params.source_image_upsample.Sample(params.sampler, input.tex_coord, i32x2(1, 0)).rgb);
+  f32 luma_down = rgb2luma(source_image.Sample(sampler, tex_coord, i32x2(0, -1)).rgb);
+  f32 luma_up = rgb2luma(source_image.Sample(sampler, tex_coord, i32x2(0, 1)).rgb);
+  f32 luma_left = rgb2luma(source_image.Sample(sampler, tex_coord, i32x2(-1, 0)).rgb);
+  f32 luma_right = rgb2luma(source_image.Sample(sampler, tex_coord, i32x2(1, 0)).rgb);
 
   // Find the maximum and minimum luma around the current fragment.
   f32 luma_min = min(luma_center, min(min(luma_down, luma_up), min(luma_left, luma_right)));
@@ -45,10 +52,10 @@ func fs_main(VertexOutput input, uniform ParameterBlock<ShaderParameters> params
   }
 
   // Query the 4 remaining corners lumas.
-  f32 luma_down_left = rgb2luma(params.source_image_upsample.Sample(params.sampler, input.tex_coord, i32x2(-1, -1)).rgb);
-  f32 luma_up_right = rgb2luma(params.source_image_upsample.Sample(params.sampler, input.tex_coord, i32x2(1, 1)).rgb);
-  f32 luma_up_left = rgb2luma(params.source_image_upsample.Sample(params.sampler, input.tex_coord, i32x2(-1, 1)).rgb);
-  f32 luma_down_right = rgb2luma(params.source_image_upsample.Sample(params.sampler, input.tex_coord, i32x2(1, -1)).rgb);
+  f32 luma_down_left = rgb2luma(source_image.Sample(sampler, tex_coord, i32x2(-1, -1)).rgb);
+  f32 luma_up_right = rgb2luma(source_image.Sample(sampler, tex_coord, i32x2(1, 1)).rgb);
+  f32 luma_up_left = rgb2luma(source_image.Sample(sampler, tex_coord, i32x2(-1, 1)).rgb);
+  f32 luma_down_right = rgb2luma(source_image.Sample(sampler, tex_coord, i32x2(1, -1)).rgb);
 
   // Combine the four edges lumas (using intermediary variables for future computations with the same values).
   f32 luma_down_up = luma_down + luma_up;
@@ -95,7 +102,7 @@ func fs_main(VertexOutput input, uniform ParameterBlock<ShaderParameters> params
   }
 
   // Shift UV in the correct direction by half a pixel.
-  f32x2 current_uv = input.tex_coord;
+  f32x2 current_uv = tex_coord;
   if (is_horizontal) {
     current_uv.y += step_length * 0.5;
   } else {
@@ -109,8 +116,8 @@ func fs_main(VertexOutput input, uniform ParameterBlock<ShaderParameters> params
   f32x2 uv2 = current_uv + offset * QUALITY(0);
 
   // Read the lumas at both current extremities of the exploration segment, and compute the delta wrt to the local average luma.
-  float luma_end1 = rgb2luma(params.source_image_upsample.Sample(params.sampler, uv1).rgb);
-  float luma_end2 = rgb2luma(params.source_image_upsample.Sample(params.sampler, uv2).rgb);
+  float luma_end1 = rgb2luma(source_image.Sample(sampler, uv1).rgb);
+  float luma_end2 = rgb2luma(source_image.Sample(sampler, uv2).rgb);
   luma_end1 -= luma_local_average;
   luma_end2 -= luma_local_average;
 
@@ -132,12 +139,12 @@ func fs_main(VertexOutput input, uniform ParameterBlock<ShaderParameters> params
     for (int i = 2; i < ITERATIONS; i++) {
       // If needed, read luma in 1st direction, compute delta.
       if (!reached1) {
-        luma_end1 = rgb2luma(params.source_image_upsample.Sample(params.sampler, uv1).rgb);
+        luma_end1 = rgb2luma(source_image.Sample(sampler, uv1).rgb);
         luma_end1 = luma_end1 - luma_local_average;
       }
       // If needed, read luma in opposite direction, compute delta.
       if (!reached2) {
-        luma_end2 = rgb2luma(params.source_image_upsample.Sample(params.sampler, uv2).rgb);
+        luma_end2 = rgb2luma(source_image.Sample(sampler, uv2).rgb);
         luma_end2 = luma_end2 - luma_local_average;
       }
       // If the luma deltas at the current extremities is larger than the local gradient, we have reached the side of the edge.
@@ -161,8 +168,8 @@ func fs_main(VertexOutput input, uniform ParameterBlock<ShaderParameters> params
   }
 
   // Compute the distances to each side edge of the edge (!).
-  float distance1 = is_horizontal ? (input.tex_coord.x - uv1.x) : (input.tex_coord.y - uv1.y);
-  float distance2 = is_horizontal ? (uv2.x - input.tex_coord.x) : (uv2.y - input.tex_coord.y);
+  float distance1 = is_horizontal ? (tex_coord.x - uv1.x) : (tex_coord.y - uv1.y);
+  float distance2 = is_horizontal ? (uv2.x - tex_coord.x) : (uv2.y - tex_coord.y);
 
   // In which direction is the side of the edge closer ?
   bool is_direction1 = distance1 < distance2;
@@ -200,7 +207,7 @@ func fs_main(VertexOutput input, uniform ParameterBlock<ShaderParameters> params
   final_offset = max(final_offset, sub_pixel_offset_final);
 
   // Compute the final UV coordinates.
-  f32x2 final_uv = input.tex_coord;
+  f32x2 final_uv = tex_coord;
   if (is_horizontal) {
     final_uv.y += final_offset * step_length;
   } else {
@@ -208,5 +215,11 @@ func fs_main(VertexOutput input, uniform ParameterBlock<ShaderParameters> params
   }
 
   // Read the color at the new UV coordinates, and use it.
-  return params.source_image_upsample.Sample(params.sampler, final_uv);
+  return source_image.Sample(sampler, final_uv);
+}
+
+[[shader("fragment")]]
+func fs_main(VertexOutput input) -> f32x4 {
+  let color = antialias(input.tex_coord, 1.0 / f32x2(C.screen_size));
+  return f32x4(apply_screen_effects(color.rgb, input.position.xy, C.screen_size, scene_flags, C.post_process_settings), color.a);
 }

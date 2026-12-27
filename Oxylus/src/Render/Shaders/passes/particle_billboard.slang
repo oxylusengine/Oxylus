@@ -3,6 +3,7 @@ import gpu;
 import scene;
 import particles;
 import fog;
+import reactive;
 
 #include <defines.slang>
 
@@ -23,8 +24,6 @@ struct VOutput {
     f32x4 position : SV_Position;
     f32x2 uv;
     f32x4 color;
-    f32 particle_depth;
-    f32 view_distance;
     f32 soft_distance;
     u32 material_index;
     u32 flags;
@@ -107,8 +106,6 @@ func vs_main(u32 vertex_id : SV_VertexID, u32 instance_id : SV_InstanceID) -> VO
     output.position = clip;
     output.uv = uv;
     output.color = particle_unpack_rgba8(particle.color);
-    output.particle_depth = clip.w > 0.0 ? clip.z / clip.w : 0.0;
-    output.view_distance = distance(camera.position.xyz, world);
     output.soft_distance = emitter.soft_particle_distance;
     output.material_index = emitter.material_index;
     output.flags = u32(emitter.flags);
@@ -116,23 +113,13 @@ func vs_main(u32 vertex_id : SV_VertexID, u32 instance_id : SV_InstanceID) -> VO
     return output;
 }
 
-// Alpha blended content has no usable motion vector, so instead of ghosting it is marked reactive
-// and the upscaler leans on the current frame in those pixels. The SDK asks that reactivity stay at
-// or below 0.9 so history is never fully discarded.
 struct FragmentOutput {
     f32x4 color : SV_Target0;
     f32 reactive : SV_Target1;
 };
 
 [[shader("fragment")]]
-FragmentOutput fs_main(VOutput input) {
-    let pixel = i32x2(input.position.xy);
-    let scene_depth = depth_image.Load(i32x3(pixel, 0)).r;
-
-    if (input.particle_depth < scene_depth) {
-        discard;
-    }
-
+func fs_main(VOutput input) -> FragmentOutput {
     let material = C.materials[input.material_index];
 
     UVGradient grad;
@@ -143,23 +130,23 @@ FragmentOutput fs_main(VOutput input) {
 
     var color = material.sample_albedo_color(grad) * input.color;
 
+    let screen_uv = input.position.xy / max(camera.resolution, f32x2(1.0));
+    let position = camera.unproject_uv(screen_uv, input.position.z);
     if (HAS_FLAG(input.flags, ParticleEmitterFlags.SoftParticles) && input.soft_distance > 0.0) {
-        let surface = camera.unproject_uv(input.position.xy / max(camera.resolution, f32x2(1.0)), scene_depth);
-        let separation = distance(surface, camera.position.xyz) - input.view_distance;
-        color.a *= saturate(separation / input.soft_distance);
+        let surface = camera.unproject_uv(screen_uv, depth_image.Load(i32x3(i32x2(input.position.xy), 0)));
+        color.a *= saturate(distance(surface, position) / input.soft_distance);
     }
 
     if (color.a <= 0.001) {
         discard;
     }
 
-    // captured before the additive path zeroes alpha, so additive particles still register
-    let coverage = color.a;
+    FragmentOutput output;
+    output.reactive = to_reactive(color.a);
 
     color.rgb *= color.a;
     // what lies behind is already fogged. An additive particle covers nothing, so it only loses light to the fog
-    let screen_uv = input.position.xy / max(camera.resolution, f32x2(1.0));
-    let fog = evaluate_fog(camera, camera.unproject_uv(screen_uv, input.position.z), screen_uv, froxels, froxel_sampler);
+    let fog = evaluate_fog(camera, position, screen_uv, froxels, froxel_sampler);
     color.rgb *= fog.transmittance;
     if (HAS_FLAG(input.flags, ParticleEmitterFlags.Additive)) {
         color.a = 0.0;
@@ -167,9 +154,7 @@ FragmentOutput fs_main(VOutput input) {
         color.rgb += fog.inscatter * color.a;
     }
 
-    FragmentOutput output;
     output.color = color;
-    output.reactive = min(coverage, 0.9);
 
     return output;
 }

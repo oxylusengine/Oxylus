@@ -2,12 +2,6 @@ import rmvsm;
 import common;
 import cull;
 
-[[vk::constant_id(50)]] const i32 VSM_POINT_SPOT_VIRTUAL_SIZE = 4096;
-[[vk::constant_id(51)]] const i32 VSM_POINT_SPOT_PAGE_TABLE_SIZE = 32;
-[[vk::constant_id(52)]] const i32 VSM_POINT_SPOT_MIP_COUNT = 6;
-[[vk::constant_id(53)]] const i32 VSM_PAGE_SIZE = 128;
-[[vk::constant_id(54)]] const i32 VSM_PHYSICAL_PAGE_TABLE_SIZE = 8192;
-
 func test_pointspot_pages(in ScreenAabb screen_aabb, Texture2DArray<u8> hpb, u32 layer, i32 mip) -> bool {
     let mip_table_size = VSM_POINT_SPOT_PAGE_TABLE_SIZE >> mip;
     let min_page = clamp(i32x2(screen_aabb.min.xy * f32(mip_table_size)), 0, mip_table_size - 1);

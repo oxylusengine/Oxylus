@@ -89,7 +89,8 @@ func cs_main(u32x3 thread_id : SV_DispatchThreadID) -> void {
         particle.life_remaining -= delta_time;
         alive = particle.life_remaining > 0.0;
 
-        if (alive) {
+        // some programs move particles by the frame, which has to stop with the clock too
+        if (alive && delta_time > 0.0) {
             let age = saturate(1.0 - particle.life_remaining / max(particle.life_total, 1e-5));
 
             var vm = ParticleVM(particle, emitter, age);

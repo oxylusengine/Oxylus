@@ -250,7 +250,7 @@ auto LoadingPanel::on_update(this LoadingPanel& self) -> void {
   }
 }
 
-auto LoadingPanel::on_render(this LoadingPanel& self, const SwapchainInfo&) -> void {
+auto LoadingPanel::on_render(this LoadingPanel& self, gir::Module&) -> void {
   ZoneScoped;
 
   if (self.visible && !ImGui::IsPopupOpen("ProjectLoading"))

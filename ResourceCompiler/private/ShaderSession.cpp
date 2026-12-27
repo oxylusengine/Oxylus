@@ -97,7 +97,7 @@ auto ShaderSession::compile_shader(this ShaderSession& self, const ShaderCompile
     // the codegen below is safe to run concurrently, and only on a fully linked component type
     auto linked_program = Slang::ComPtr<slang::IComponentType>();
     auto stage = ShaderStage::None;
-    auto layout = vir::ShaderLayout{};
+    auto layout = ShaderLayout{};
     {
       auto front_end_lock = std::unique_lock(self.front_end_mutex);
 
@@ -146,6 +146,10 @@ auto ShaderSession::compile_shader(this ShaderSession& self, const ShaderCompile
       auto* entry_point_layout = linked_program->getLayout();
       auto* entry_point_reflection = entry_point_layout->getEntryPointByIndex(0);
       stage = to_shader_stage(entry_point_reflection->getStage());
+      if (stage == ShaderStage::None) {
+        diag.errors.emplace_back(fmt::format("{}: its stage has no Vulkan pipeline stage.", ep_prefix));
+        return nullopt;
+      }
 
       auto reflected = reflect_shader_layout(linked_program, entry_point_name);
       if (!reflected) {

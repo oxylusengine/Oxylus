@@ -3,12 +3,15 @@ import gpu;
 import scene;
 import particles;
 import fog;
+import reactive;
 
 #include <defines.slang>
 
 struct PushConstants {
     Material* materials;
-    Mesh* mesh;
+    // the ones of all emitters that draw one
+    Mesh* meshes;
+    u32 mesh_index;
     u32 emitter_index;
 };
 [[vk::push_constant]] PushConstants C;
@@ -17,7 +20,6 @@ struct PushConstants {
 [[vk::binding(1, 0)]] StructuredBuffer<Particle> particles;
 [[vk::binding(2, 0)]] StructuredBuffer<ParticleEmitter> emitters;
 [[vk::binding(3, 0)]] ConstantBuffer<Camera> camera;
-[[vk::binding(4, 0)]] Image2D<f32> depth_image;
 [[vk::binding(5, 0)]] Texture3D<f32x4> froxels;
 [[vk::binding(6, 0)]] SamplerState froxel_sampler;
 
@@ -26,7 +28,6 @@ struct VOutput {
     f32x2 uv;
     f32x3 normal;
     f32x4 color;
-    f32 particle_depth;
     u32 material_index;
     u32 flags;
 };
@@ -53,8 +54,9 @@ func vs_main(u32 vertex_index : SV_VertexID, u32 instance_id : SV_InstanceID) ->
 
     let emitter = emitters[particle.emitter_index];
 
-    let local_position = C.mesh.decode_position(vertex_index);
-    let local_normal = C.mesh.decode_normal(vertex_index);
+    let mesh = C.meshes[C.mesh_index];
+    let local_position = mesh.decode_position(vertex_index);
+    let local_normal = mesh.decode_normal(vertex_index);
 
     let basis = particle_basis(particle);
     var world = mul(local_position, basis) + particle.position;
@@ -68,33 +70,22 @@ func vs_main(u32 vertex_index : SV_VertexID, u32 instance_id : SV_InstanceID) ->
     let clip = camera.jitter_clip(mul(camera.projection_view, f32x4(world, 1.0)));
 
     output.position = clip;
-    output.uv = C.mesh.texture_coords == nullptr ? f32x2(0.0) : C.mesh.decode_texcoord(vertex_index);
+    output.uv = mesh.texture_coords == nullptr ? f32x2(0.0) : mesh.decode_texcoord(vertex_index);
     output.normal = normal;
     output.color = particle_unpack_rgba8(particle.color);
-    output.particle_depth = clip.w > 0.0 ? clip.z / clip.w : 0.0;
     output.material_index = emitter.material_index;
     output.flags = u32(emitter.flags);
 
     return output;
 }
 
-// Alpha blended content has no usable motion vector, so instead of ghosting it is marked reactive
-// and the upscaler leans on the current frame in those pixels. The SDK asks that reactivity stay at
-// or below 0.9 so history is never fully discarded.
 struct FragmentOutput {
     f32x4 color : SV_Target0;
     f32 reactive : SV_Target1;
 };
 
 [[shader("fragment")]]
-FragmentOutput fs_main(VOutput input) {
-    let pixel = i32x2(input.position.xy);
-    let scene_depth = depth_image.Load(i32x3(pixel, 0)).r;
-
-    if (input.particle_depth < scene_depth) {
-        discard;
-    }
-
+func fs_main(VOutput input) -> FragmentOutput {
     let material = C.materials[input.material_index];
 
     UVGradient grad;
@@ -112,8 +103,8 @@ FragmentOutput fs_main(VOutput input) {
         discard;
     }
 
-    // captured before the additive path zeroes alpha, so additive particles still register
-    let coverage = color.a;
+    FragmentOutput output;
+    output.reactive = to_reactive(color.a);
 
     color.rgb *= color.a;
     // what lies behind is already fogged. An additive particle covers nothing, so it only loses light to the fog
@@ -126,9 +117,7 @@ FragmentOutput fs_main(VOutput input) {
         color.rgb += fog.inscatter * color.a;
     }
 
-    FragmentOutput output;
     output.color = color;
-    output.reactive = min(coverage, 0.9);
 
     return output;
 }

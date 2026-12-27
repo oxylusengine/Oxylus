@@ -12,7 +12,7 @@
 
 namespace ox {
 class AudioSource;
-class Texture;
+struct Texture;
 struct Skeleton;
 struct AnimationClip;
 struct Model;
@@ -232,15 +232,6 @@ struct ContactShadowsComponent {
   f32 strength = 1.0f;
 };
 
-OX_COMPONENT()
-struct ProbeVolumeComponent {
-  glm::uvec3 probe_counts = {32, 32, 32};
-  glm::vec3 probe_range = {64.0f, 64.0f, 64.0f};
-  u32 cascade_count = 6;
-  f32 cascade_blend = 0.3f;
-  bool follow_camera = true;
-};
-
 // projects `material` along the entity's -Z through a unit box scaled by its transform
 OX_COMPONENT()
 struct DecalComponent {
@@ -414,7 +405,7 @@ struct FilmGrainComponent {
 
 OX_COMPONENT()
 struct LetterboxComponent {
-  // fraction of screen height covered by each bar, and the scale applied to the aspect-derived size
+  // fraction of screen height covered by both bars together, and the scale applied to the aspect-derived size
   f32 amount = 1.0f;
   // when > 0, bars are sized to frame the image to this aspect instead of using `amount` directly
   f32 target_aspect = 2.39f;

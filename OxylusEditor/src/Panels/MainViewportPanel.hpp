@@ -27,7 +27,7 @@ public:
   auto add_viewport(this MainViewportPanel& self) -> ViewportPanel*;
 
   auto on_update(this MainViewportPanel& self) -> void {}
-  auto on_render(this MainViewportPanel& self, const SwapchainInfo& swapchain_info) -> void;
+  auto on_render(this MainViewportPanel& self, gir::Module& module) -> void;
 
   void update(this MainViewportPanel& self, const Timestep& timestep, SceneHierarchyPanel* sh);
 

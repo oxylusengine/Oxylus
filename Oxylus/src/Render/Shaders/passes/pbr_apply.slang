@@ -86,7 +86,8 @@ func fs_main(
     let roughness = clamp(metallic_roughness.g, 0.045, 1.0);
 
     let baked_occlusion = albedo_occlusion.a;
-    let screen_space_occlusion = gtao_image.Load(pixel_pos).r;
+    let has_gtao = (scene_flags & SceneFlags::HasGTAO) != 0;
+    let screen_space_occlusion = has_gtao ? gtao_image.Load(pixel_pos).r : 1.0;
     let occlusion = baked_occlusion * screen_space_occlusion;
 
     let R = reflect(-V, N);
@@ -103,25 +104,22 @@ func fs_main(
         (world_position - camera.position.xyz) * CAMERA_SCALE_UNIT);
     let aerial_perspective_contribution = aerial_perspective.rgb * aerial_perspective.a;
 
-    var indirect_illuminance = f32x3(0.0);
-    if ((scene_flags & SceneFlags::HasDDGI) == 0) {
-        let diffuse_sample = sky_cubemap.SampleLevel(linear_clamp_sampler, N, 0.0);
-        let diffuse_sky = diffuse_sample.rgb * diffuse_sample.a * horizon_darkening;
+    let diffuse_sample = sky_cubemap.SampleLevel(linear_clamp_sampler, N, 0.0);
+    let diffuse_sky = diffuse_sample.rgb * diffuse_sample.a * horizon_darkening;
 
-        let dielectric_F0 = f32x3(0.04);
-        let F0 = lerp(dielectric_F0, albedo_color, metallic);
+    let dielectric_F0 = f32x3(0.04);
+    let F0 = lerp(dielectric_F0, albedo_color, metallic);
 
-        let kS = F0 * AB.x + AB.y;
-        let kD = (1.0 - metallic) * (1.0 - kS);
+    let kS = F0 * AB.x + AB.y;
+    let kD = (1.0 - metallic) * (1.0 - kS);
 
-        let spec_occlusion = specular_occlusion_horizon(NoV, occlusion, roughness);
+    let spec_occlusion = specular_occlusion_horizon(NoV, occlusion, roughness);
 
-        let ibl_diffuse = kD * diffuse_sky * albedo_color;
-        let specular_sky = sky_cubemap_specular(sky_cubemap, linear_clamp_sampler, N, R, roughness, horizon_darkening);
-        let is_sssr = (scene_flags & SceneFlags::HasSSSR) != 0;
-        let ibl_specular = is_sssr ? f32x3(0.0) : kS * specular_sky * spec_occlusion;
-        indirect_illuminance = (ibl_diffuse * occlusion) + ibl_specular;
-    }
+    let ibl_diffuse = kD * diffuse_sky * albedo_color;
+    let specular_sky = sky_cubemap_specular(sky_cubemap, linear_clamp_sampler, N, R, roughness, horizon_darkening);
+    let is_sssr = (scene_flags & SceneFlags::HasSSSR) != 0;
+    let ibl_specular = is_sssr ? f32x3(0.0) : kS * specular_sky * spec_occlusion;
+    let indirect_illuminance = (ibl_diffuse * occlusion) + ibl_specular;
 
     let horizon_fade = 1.3;
     var horizon = saturate(1.0 + horizon_fade * dot(R, smooth_normal));

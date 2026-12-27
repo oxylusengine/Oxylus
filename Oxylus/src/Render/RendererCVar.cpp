@@ -45,7 +45,7 @@ auto RendererCVar::init(this RendererCVar& self) -> void {
     "0: None, 1: Triangles, 2: Meshlets, 3: Overdraw, 4: Materials, 5: Mesh Instances, 6: Mesh LoDs, 7: Albedo Color, "
     "8: Normal Color, 9: Emissive Color, 10: Metallic Color, 11: Roughness Color, 12: Baked Ambient Occlusion, 13: "
     "Screen Space Ambient Occlusion, 14: Geometric Normal, 15: Virtual Shadowmaps, 16: Virtual Shadowmaps "
-    "(Point/Spot), 17: DDGI Probes",
+    "(Point/Spot)",
     0
   );
   self.cvar_culling_frustum.init(self.system, "rr.culling_frustum", "Frustum Culling", 1);
@@ -82,7 +82,7 @@ auto RendererCVar::init(this RendererCVar& self) -> void {
   self.cvar_rt_skinned_rebuild_budget.init(
     self.system,
     "rr.rt_skinned_rebuild_budget",
-    "triangles a frame may spend rebuilding skinned acceleration structures, 0 for no cap",
+    "triangles a frame may spend rebuilding skinned acceleration structures, 0 for no cap. One build always runs",
     50000
   );
   self.cvar_rt_skinned_max_refits.init(
@@ -97,12 +97,6 @@ auto RendererCVar::init(this RendererCVar& self) -> void {
     "triangles a frame may spend building static mesh acceleration structures, 0 for no cap. One build always runs",
     100000
   );
-
-  self.cvar_rtao_enable
-    .init(self.system, "pp.rtao", "trace ambient occlusion against the scene TLAS instead of screen space", 0);
-  self.cvar_rtao_ray_count.init(self.system, "pp.rtao_ray_count", "rays traced per pixel", 2);
-  self.cvar_rtao_radius.init(self.system, "pp.rtao_radius", "rtao world space ray length", 1.0f);
-  self.cvar_rtao_power.init(self.system, "pp.rtao_power", "rtao final power", 1.0f);
 
   self.cvar_sssr_enable.init(self.system, "rr.sssr", "enable stochastic screen space reflections", 0);
   self.cvar_sssr_roughness_threshold
@@ -123,65 +117,6 @@ auto RendererCVar::init(this RendererCVar& self) -> void {
     .init(self.system, "sssr.variance_threshold", "variance above which a pixel gets an extra ray", 0.0f);
   self.cvar_sssr_temporal_stability
     .init(self.system, "sssr.temporal_stability", "how strongly the temporal pass favours history", 0.7f);
-
-  self.cvar_ddgi_enable.init(self.system, "rr.ddgi", "enable dynamic diffuse global illumination probe volumes", 1);
-  self.cvar_ddgi_rays_per_probe
-    .init(self.system, "rr.ddgi_rays_per_probe", "rays traced per probe each frame", GPU::DDGI_RAYS_PER_PROBE);
-  self.cvar_ddgi_max_ray_distance.init(
-    self.system,
-    "rr.ddgi_max_ray_distance",
-    "world space length of a cascade 0 probe ray, doubled per cascade",
-    50.0f
-  );
-  self.cvar_ddgi_max_ray_radiance
-    .init(self.system, "rr.ddgi_max_ray_radiance", "luminance cap on a single probe ray, tames fireflies", 25.0f);
-  self.cvar_ddgi_update_max_interval
-    .init(self.system, "rr.ddgi_update_max_interval", "most frames a probe may go without being retraced", 8);
-  self.cvar_ddgi_update_full_rate_distance.init(
-    self.system,
-    "rr.ddgi_update_full_rate_distance",
-    "probes within this distance of the camera retrace every frame",
-    10.0f
-  );
-  self.cvar_ddgi_distance_culling.init(
-    self.system,
-    "rr.ddgi_distance_culling",
-    "deactivate probes far from meshes and reuse cached probe radiance for far ray hits",
-    1
-  );
-  self.cvar_ddgi_probe_relocation
-    .init(self.system, "rr.ddgi_probe_relocation", "move probes out of the geometry they are buried in", 1);
-  self.cvar_ddgi_min_frontface_distance
-    .init(self.system, "rr.ddgi_min_frontface_distance", "how far a probe keeps off a surface, in world units", 0.5f);
-  self.cvar_ddgi_shadow_ray_offset
-    .init(self.system, "rr.ddgi_shadow_ray_offset", "surface bias used for DDGI shadow visibility", 0.05f);
-  self.cvar_ddgi_normal_bias
-    .init(self.system, "rr.ddgi_normal_bias", "probe lookup offset along the normal, in probe spacings", 0.25f);
-  self.cvar_ddgi_view_bias
-    .init(self.system, "rr.ddgi_view_bias", "probe lookup offset toward the camera, in probe spacings", 0.1f);
-  self.cvar_ddgi_intensity.init(self.system, "rr.ddgi_intensity", "scales the probe indirect diffuse", 1.0f);
-  self.cvar_ddgi_hysteresis
-    .init(self.system, "rr.ddgi_hysteresis", "how much of a probe's history survives each update", 0.97f);
-  self.cvar_ddgi_max_brightness_step.init(
-    self.system,
-    "rr.ddgi_max_brightness_step",
-    "how far a probe may brighten in one update before the step is quartered, tames emissive flicker",
-    0.1f
-  );
-  self.cvar_ddgi_firefly_ratio.init(
-    self.system,
-    "rr.ddgi_firefly_ratio",
-    "how many times its own value a probe texel lets one ray carry before clamping it",
-    32.0f
-  );
-  self.cvar_ddgi_hysteresis_dark_bias.init(
-    self.system,
-    "rr.ddgi_hysteresis_dark_bias",
-    "encoded irradiance below which a texel stops treating a brightness swing as a lighting change",
-    0.15f
-  );
-  self.cvar_ddgi_probe_debug_radius
-    .init(self.system, "rr.ddgi_probe_debug_radius", "world space radius of debug drawn probes", 0.1f);
 
   self.cvar_bloom_enable.init(self.system, "pp.bloom", "use bloom", 1);
   self.cvar_bloom_threshold.init(self.system, "pp.bloom_threshold", "bloom threshold", 1.0f);
@@ -249,13 +184,6 @@ auto RendererCVar::to_json(this const RendererCVar& self, JsonWriter& writer) ->
   writer["static_build_budget"] = self.cvar_rt_static_build_budget.get();
   writer.end_obj();
 
-  writer["rtao"].begin_obj();
-  writer["enabled"] = self.cvar_rtao_enable.as_bool();
-  writer["ray_count"] = self.cvar_rtao_ray_count.get();
-  writer["radius"] = self.cvar_rtao_radius.get();
-  writer["power"] = self.cvar_rtao_power.get();
-  writer.end_obj();
-
   writer["sssr"].begin_obj();
   writer["enabled"] = self.cvar_sssr_enable.as_bool();
   writer["roughness_threshold"] = self.cvar_sssr_roughness_threshold.get();
@@ -267,27 +195,6 @@ auto RendererCVar::to_json(this const RendererCVar& self, JsonWriter& writer) ->
   writer["temporal_variance_guided"] = self.cvar_sssr_temporal_variance_guided.as_bool();
   writer["variance_threshold"] = self.cvar_sssr_variance_threshold.get();
   writer["temporal_stability"] = self.cvar_sssr_temporal_stability.get();
-  writer.end_obj();
-
-  writer["ddgi"].begin_obj();
-  writer["enabled"] = self.cvar_ddgi_enable.as_bool();
-  writer["rays_per_probe"] = self.cvar_ddgi_rays_per_probe.get();
-  writer["max_ray_distance"] = self.cvar_ddgi_max_ray_distance.get();
-  writer["max_ray_radiance"] = self.cvar_ddgi_max_ray_radiance.get();
-  writer["update_max_interval"] = self.cvar_ddgi_update_max_interval.get();
-  writer["update_full_rate_distance"] = self.cvar_ddgi_update_full_rate_distance.get();
-  writer["probe_relocation"] = self.cvar_ddgi_probe_relocation.as_bool();
-  writer["min_frontface_distance"] = self.cvar_ddgi_min_frontface_distance.get();
-  writer["shadow_ray_offset"] = self.cvar_ddgi_shadow_ray_offset.get();
-  writer["normal_bias"] = self.cvar_ddgi_normal_bias.get();
-  writer["view_bias"] = self.cvar_ddgi_view_bias.get();
-  writer["hysteresis"] = self.cvar_ddgi_hysteresis.get();
-  writer["max_brightness_step"] = self.cvar_ddgi_max_brightness_step.get();
-  writer["firefly_ratio"] = self.cvar_ddgi_firefly_ratio.get();
-  writer["hysteresis_dark_bias"] = self.cvar_ddgi_hysteresis_dark_bias.get();
-  writer["intensity"] = self.cvar_ddgi_intensity.get();
-  writer["probe_debug_radius"] = self.cvar_ddgi_probe_debug_radius.get();
-  writer["distance_culling"] = self.cvar_ddgi_distance_culling.as_bool();
   writer.end_obj();
 
   writer["bloom"].begin_obj();
@@ -358,14 +265,6 @@ auto RendererCVar::from_json(this const RendererCVar& self, simdjson::ondemand::
     read(raytracing_obj, "static_build_budget", self.cvar_rt_static_build_budget);
   }
 
-  auto rtao_obj = json["rtao"];
-  if (!rtao_obj.error()) {
-    read(rtao_obj, "enabled", self.cvar_rtao_enable);
-    read(rtao_obj, "ray_count", self.cvar_rtao_ray_count);
-    read(rtao_obj, "radius", self.cvar_rtao_radius);
-    read(rtao_obj, "power", self.cvar_rtao_power);
-  }
-
   auto sssr_obj = json["sssr"];
   if (!sssr_obj.error()) {
     read(sssr_obj, "enabled", self.cvar_sssr_enable);
@@ -378,28 +277,6 @@ auto RendererCVar::from_json(this const RendererCVar& self, simdjson::ondemand::
     read(sssr_obj, "temporal_variance_guided", self.cvar_sssr_temporal_variance_guided);
     read(sssr_obj, "variance_threshold", self.cvar_sssr_variance_threshold);
     read(sssr_obj, "temporal_stability", self.cvar_sssr_temporal_stability);
-  }
-
-  auto ddgi_obj = json["ddgi"];
-  if (!ddgi_obj.error()) {
-    read(ddgi_obj, "enabled", self.cvar_ddgi_enable);
-    read(ddgi_obj, "rays_per_probe", self.cvar_ddgi_rays_per_probe);
-    read(ddgi_obj, "max_ray_distance", self.cvar_ddgi_max_ray_distance);
-    read(ddgi_obj, "max_ray_radiance", self.cvar_ddgi_max_ray_radiance);
-    read(ddgi_obj, "update_max_interval", self.cvar_ddgi_update_max_interval);
-    read(ddgi_obj, "update_full_rate_distance", self.cvar_ddgi_update_full_rate_distance);
-    read(ddgi_obj, "probe_relocation", self.cvar_ddgi_probe_relocation);
-    read(ddgi_obj, "min_frontface_distance", self.cvar_ddgi_min_frontface_distance);
-    read(ddgi_obj, "shadow_ray_offset", self.cvar_ddgi_shadow_ray_offset);
-    read(ddgi_obj, "normal_bias", self.cvar_ddgi_normal_bias);
-    read(ddgi_obj, "view_bias", self.cvar_ddgi_view_bias);
-    read(ddgi_obj, "hysteresis", self.cvar_ddgi_hysteresis);
-    read(ddgi_obj, "max_brightness_step", self.cvar_ddgi_max_brightness_step);
-    read(ddgi_obj, "firefly_ratio", self.cvar_ddgi_firefly_ratio);
-    read(ddgi_obj, "hysteresis_dark_bias", self.cvar_ddgi_hysteresis_dark_bias);
-    read(ddgi_obj, "intensity", self.cvar_ddgi_intensity);
-    read(ddgi_obj, "probe_debug_radius", self.cvar_ddgi_probe_debug_radius);
-    read(ddgi_obj, "distance_culling", self.cvar_ddgi_distance_culling);
   }
 
   auto bloom_obj = json["bloom"];

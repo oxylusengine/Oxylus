@@ -1,466 +1,411 @@
+#include "Render/Passes/Transparency.hpp"
+
+#include <algorithm>
 #include <ankerl/svector.h>
-#include <ranges>
-#include <vir/RenderGraph.hpp>
-#include <vir/Types.hpp>
+#include <gir/gir.hpp>
+#include <utility>
 
 #include "Asset/Texture.hpp"
-#include "Core/Enum.hpp"
+#include "Render/Passes/CullGeometry.hpp"
+#include "Render/Passes/Lighting.hpp"
+#include "Render/Passes/Upscale.hpp"
 #include "Render/RenderContext.hpp"
-#include "Render/RendererInstance.hpp"
+#include "Render/Utils/FilledBuffer.hpp"
 #include "Render/Utils/PushConstants.hpp"
 #include "Render/Utils/Samplers.hpp"
 
 namespace ox {
-constexpr static auto TRANSIENT_BUFFER_USAGE = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-                                               VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
-                                               VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
-
-static constexpr auto TRANSPARENCY_RASTERIZATION = vir::RasterizationState{
-  .cull_mode = VK_CULL_MODE_NONE,
-  .front_face = VK_FRONT_FACE_COUNTER_CLOCKWISE,
+// adds up
+constexpr static auto ACCUMULATION_BLEND = gir::ColorBlendState{
+  .is_blend_enabled = true,
+  .src_color_factor = gir::BlendFactor::One,
+  .dst_color_factor = gir::BlendFactor::One,
+  .src_alpha_factor = gir::BlendFactor::One,
+  .dst_alpha_factor = gir::BlendFactor::One,
 };
-static constexpr auto TRANSPARENCY_DEPTH = vir::DepthState{
+// every surface lets through what its alpha leaves
+constexpr static auto REVEALAGE_BLEND = gir::ColorBlendState{
+  .is_blend_enabled = true,
+  .src_color_factor = gir::BlendFactor::Zero,
+  .dst_color_factor = gir::BlendFactor::OneMinusSrcColor,
+};
+// they are hidden by what is opaque, but not by each other
+constexpr static auto BLEND_DEPTH = gir::DepthState{
   .is_test_enabled = true,
   .is_write_enabled = false,
-  .compare_op = VK_COMPARE_OP_GREATER_OR_EQUAL,
+  .compare_op = gir::CompareOp::GreaterOrEqual,
 };
-static constexpr auto ACCUMULATION_BLEND = vir::ColorBlendAttachmentState{
-  .is_blend_enabled = true,
-  .src_color_blend_factor = VK_BLEND_FACTOR_ONE,
-  .dst_color_blend_factor = VK_BLEND_FACTOR_ONE,
-  .color_blend_op = VK_BLEND_OP_ADD,
-  .src_alpha_blend_factor = VK_BLEND_FACTOR_ONE,
-  .dst_alpha_blend_factor = VK_BLEND_FACTOR_ONE,
-  .alpha_blend_op = VK_BLEND_OP_ADD,
-};
-static constexpr auto REVEALAGE_BLEND = vir::ColorBlendAttachmentState{
-  .is_blend_enabled = true,
-  .src_color_blend_factor = VK_BLEND_FACTOR_ZERO,
-  .dst_color_blend_factor = VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR,
-  .color_blend_op = VK_BLEND_OP_ADD,
-  .src_alpha_blend_factor = VK_BLEND_FACTOR_ZERO,
-  .dst_alpha_blend_factor = VK_BLEND_FACTOR_ONE,
-  .alpha_blend_op = VK_BLEND_OP_ADD,
-};
+// the shader blurs no further than this
+constexpr static auto MAX_TRANSMISSION_LEVELS = 8_u32;
 
-struct TransparencyBinding {
-  vir::ValueID* value = nullptr;
-  vir::Access access = vir::Access::Empty;
-};
+static auto create_blended_surfaces(gir::Module& module, const gir::Extent3D& extent) -> BlendedSurfaces {
+  const auto surfaces = BlendedSurfaces{
+    .accumulation = module.transient_image({
+      .extent = extent,
+      .format = gir::Format::RGBA16Float,
+      .usage = gir::ImageUsage::ColorAttachment | gir::ImageUsage::Sampled | gir::ImageUsage::TransferDst,
+      .name = "blend accumulation",
+    }),
+    .revealage = module.transient_image({
+      .extent = extent,
+      .format = gir::Format::R8Unorm,
+      .usage = gir::ImageUsage::ColorAttachment | gir::ImageUsage::Sampled | gir::ImageUsage::TransferDst,
+      .name = "blend revealage",
+    }),
+  };
+  module.clear(surfaces.accumulation, gir::ClearValue::color(0.0f, 0.0f, 0.0f, 0.0f))
+    .clear(surfaces.revealage, gir::ClearValue::color(1.0f, 1.0f, 1.0f, 1.0f));
 
-// the ddgi fields trail the forward push, a frame without ddgi pushes zeros its shaders never read
-static constexpr auto DDGI_PUSH_OFFSET = 48_u32;
-
-static auto push_ddgi_apply(vir::Module& module, const FrameRecording& recording, u32 offset) -> void {
-  if (recording.shape.has_ddgi) {
-    module.push_constants_from_at(offset, recording.prepared.ddgi.apply_push);
-    return;
-  }
-
-  module.push_constants_at(offset, std::array<u32, 7>{});
+  return surfaces;
 }
 
-auto RendererInstance::draw_transparency(
-  this RendererInstance& self, vir::Module& module, FrameRecording& recording, TransparencyContext& context
-) -> void {
+auto accumulate_blended_surfaces(
+  gir::Module& module,
+  RenderContext& render_context,
+  const SceneValues& scene,
+  const LightingValues& lighting,
+  const VisibleGeometry& visible,
+  gir::ValueId depth,
+  gir::ValueId refractor_depth
+) -> BlendedLayers {
   ZoneScoped;
-  auto& prepared = recording.prepared;
-  auto& values = recording.values;
-  const auto& shape = recording.shape;
 
-  auto& render_context = *self.renderer.render_context;
-  const auto render_extent = vir::Extent3D{shape.render_size.x, shape.render_size.y, 1};
-  const auto zero = vir::ClearValue::rgba_f32(0.0f, 0.0f, 0.0f, 0.0f);
-  const auto white = vir::ClearValue::rgba_f32(1.0f, 1.0f, 1.0f, 1.0f);
-  const auto linear_clamped = render_context.cached_sampler_handle(LinearSamplerClamped);
-  const auto nearest_clamped = render_context.cached_sampler_handle(NearestSamplerClamped);
-  const auto scene_flags = std::to_underlying(shape.scene_flags);
-  const auto has_directional_shadows = static_cast<u32>(shape.has_directional_shadows && shape.has_meshes);
-  // fragments pick the rear or front pair against the refractors' depth, which only exists next to refractors
-  const auto is_split = static_cast<u32>(context.refractor_depth_attachment != vir::ValueID::Invalid);
+  const auto extent = module.image_info(depth).extent;
+  const auto has_refractors = refractor_depth != gir::ValueId::Invalid;
+  auto layers = BlendedLayers{.back = create_blended_surfaces(module, extent)};
 
-  context.accumulation_attachment = module.transient_image(
-    {.extent = render_extent, .format = vir::Format::RGBA16Sfloat, .name = "wboit accumulation"}
-  );
-  context.accumulation_attachment = module.clear(context.accumulation_attachment, zero);
-  context.revealage_attachment = module.transient_image(
-    {.extent = render_extent, .format = vir::Format::R8Unorm, .name = "wboit revealage"}
-  );
-  context.revealage_attachment = module.clear(context.revealage_attachment, white);
+  const auto& [flags, settings, lights, shadows, sky, froxels] = lighting;
+  auto accesses = ankerl::svector<gir::ResourceAccess, 32>{
+    {layers.back.accumulation, gir::Access::ColorRW},
+    {layers.back.revealage, gir::Access::ColorRW},
+    {depth, gir::Access::DepthStencilRead | gir::Access::FragmentSampled},
+    {visible.draw_command, gir::Access::IndirectRead},
+    {scene.camera, gir::Access::FragmentUniformRead},
+    {scene.materials, gir::Access::FragmentRead},
+    {settings, gir::Access::FragmentRead},
+    {lights.lights, gir::Access::FragmentRead},
+    {lights.grid, gir::Access::FragmentRead},
+    {shadows.sun_pages, gir::Access::FragmentSampled},
+    {shadows.pointspot_pages, gir::Access::FragmentSampled},
+    {shadows.physical_pages, gir::Access::FragmentSampled},
+    {shadows.clipmaps, gir::Access::FragmentRead},
+    {shadows.pointspot_views, gir::Access::FragmentRead},
+    {sky.environment, gir::Access::FragmentRead},
+    {sky.transmittance, gir::Access::FragmentSampled},
+    {sky.aerial_perspective, gir::Access::FragmentSampled},
+    {sky.cubemap, gir::Access::FragmentSampled},
+    {froxels, gir::Access::FragmentSampled},
+  };
+  if (has_refractors) {
+    layers.front = create_blended_surfaces(module, extent);
+    accesses.push_back({layers.front.accumulation, gir::Access::ColorRW});
+    accesses.push_back({layers.front.revealage, gir::Access::ColorRW});
+    accesses.push_back({refractor_depth, gir::Access::FragmentSampled});
+  }
 
-  if (is_split) {
-    context.accumulation_front_attachment = module.transient_image(
-      {.extent = render_extent, .format = vir::Format::RGBA16Sfloat, .name = "wboit accumulation front"}
+  auto pipeline = has_refractors ? "transparent_forward_split" : "transparent_forward";
+  auto cull_camera = gir::ValueId::Invalid;
+  if (visible.tasks) {
+    pipeline = has_refractors ? "transparent_forward_split_ms" : "transparent_forward_ms";
+    // the lighting leaves no room for it in the push constants
+    cull_camera = filled_buffer(module, gir::BufferUsage::Storage, visible.tasks->cull_camera, "blend cull camera");
+    accesses.insert(
+      accesses.end(),
+      {{cull_camera, gir::Access::TaskRead},
+       {visible.tasks->counts, gir::Access::TaskRead},
+       {visible.tasks->hiz, gir::Access::TaskSampled},
+       {visible.meshlet_instances, gir::Access::TaskRead | gir::Access::MeshRead},
+       {scene.camera, gir::Access::MeshUniformRead},
+       {scene.meshes, gir::Access::TaskRead | gir::Access::MeshRead},
+       {scene.skinned_vertices, gir::Access::MeshRead},
+       {scene.mesh_instances, gir::Access::TaskRead | gir::Access::MeshRead},
+       {scene.transforms, gir::Access::TaskRead | gir::Access::MeshRead},
+       {scene.materials, gir::Access::TaskRead | gir::Access::MeshRead}}
     );
-    context.accumulation_front_attachment = module.clear(context.accumulation_front_attachment, zero);
-    context.revealage_front_attachment = module.transient_image(
-      {.extent = render_extent, .format = vir::Format::R8Unorm, .name = "wboit revealage front"}
-    );
-    context.revealage_front_attachment = module.clear(context.revealage_front_attachment, white);
   } else {
-    context.refractor_depth_attachment = module.transient_image(
-      {.extent = {1, 1, 1}, .format = vir::Format::R32Sfloat, .name = "transparency unused refractor depth"}
+    accesses.insert(
+      accesses.end(),
+      {{visible.indices, gir::Access::IndexRead},
+       {visible.meshlet_instances, gir::Access::VertexRead},
+       {scene.camera, gir::Access::VertexUniformRead},
+       {scene.meshes, gir::Access::VertexRead},
+       {scene.skinned_vertices, gir::Access::VertexRead},
+       {scene.mesh_instances, gir::Access::VertexRead},
+       {scene.transforms, gir::Access::VertexRead}}
     );
   }
 
-  // forward shading pushes its addresses from here, the mesh path puts the cull camera in front of them
-  const auto push_base = shape.use_mesh_shaders ? 8_u32 : 0_u32;
-
-  // the targets after the revealage are the front pair, which only exists next to refractors
-  auto bindings = ankerl::svector<TransparencyBinding, 40>{};
-  auto cull_camera = vir::ValueID::Invalid;
-  if (shape.use_mesh_shaders) {
-    cull_camera = module.transient_buffer({
-      .size = sizeof(GPU::CullCamera),
-      .usage = TRANSIENT_BUFFER_USAGE,
-      .location = vir::MemoryLocation::GpuOnly,
-      .name = "transparency cull camera",
-    });
-    cull_camera = module.update_buffer_from(cull_camera, prepared.cull.camera);
-    static constexpr auto scene_access = vir::Access::TaskRead | vir::Access::MeshRead;
-    bindings = {
-      {&context.draw_cmd_buffer, vir::Access::IndirectRead},
-      {&context.hiz_attachment, vir::Access::TaskSampled},
-      {&context.visibility_buffer, vir::Access::TaskRead},
-      {&cull_camera, vir::Access::TaskRead},
-      {&values.camera, vir::Access::MeshUniformRead | vir::Access::FragmentUniformRead},
-      {&values.meshes, scene_access},
-      {&values.mesh_instances, scene_access},
-      {&values.transparent_meshlet_instances, scene_access},
-      {&values.transforms_world, scene_access},
-      {&values.skinned_vertices, vir::Access::MeshRead},
-      {&values.materials, scene_access | vir::Access::FragmentRead},
-    };
-  } else {
-    bindings = {
-      {&context.draw_cmd_buffer, vir::Access::IndirectRead},
-      {&values.reordered_indices, vir::Access::IndexRead},
-      {&values.camera, vir::Access::VertexUniformRead | vir::Access::FragmentUniformRead},
-      {&values.meshes, vir::Access::VertexRead},
-      {&values.mesh_instances, vir::Access::VertexRead},
-      {&values.transparent_meshlet_instances, vir::Access::VertexRead},
-      {&values.transforms_world, vir::Access::VertexRead},
-      {&values.skinned_vertices, vir::Access::VertexRead},
-      {&values.materials, vir::Access::FragmentRead},
-    };
+  auto pass = //
+    module.begin_rendering(accesses)
+      .with_name("accumulate blended surfaces")
+      .bind_graphics_pipeline(render_context.pipeline(pipeline))
+      .set_depth(BLEND_DEPTH)
+      .set_color_blend(0, ACCUMULATION_BLEND)
+      .set_color_blend(1, REVEALAGE_BLEND)
+      .set_viewport(0, gir::Rect2DSpec::framebuffer())
+      .set_scissor(0, gir::Rect2DSpec::framebuffer());
+  // the other pipeline has neither
+  if (has_refractors) {
+    pass.set_color_blend(2, ACCUMULATION_BLEND).set_color_blend(3, REVEALAGE_BLEND).bind_image(0, 20, refractor_depth);
   }
 
-  for (const auto& binding : std::array{
-         TransparencyBinding{&context.environment_buffer, vir::Access::FragmentRead},
-         TransparencyBinding{&context.lighting_buffer, vir::Access::FragmentRead},
-         TransparencyBinding{&values.lights, vir::Access::FragmentRead},
-         TransparencyBinding{&context.light_grid_buffer, vir::Access::FragmentRead},
-         TransparencyBinding{&context.pointspot_views_buffer, vir::Access::FragmentRead},
-         TransparencyBinding{&context.directional_clipmaps_buffer, vir::Access::FragmentRead},
-         TransparencyBinding{&context.vsm_page_table_attachment, vir::Access::FragmentSampled},
-         TransparencyBinding{&context.pointspot_page_table_attachment, vir::Access::FragmentSampled},
-         TransparencyBinding{&context.vsm_physical_pages_attachment, vir::Access::FragmentSampled},
-         TransparencyBinding{&context.sky_transmittance_lut_attachment, vir::Access::FragmentSampled},
-         TransparencyBinding{&context.sky_aerial_perspective_lut_attachment, vir::Access::FragmentSampled},
-         TransparencyBinding{&context.sky_cubemap_attachment, vir::Access::FragmentSampled},
-         TransparencyBinding{&context.probe_volumes_buffer, vir::Access::FragmentRead},
-         TransparencyBinding{&context.probe_states_buffer, vir::Access::FragmentRead},
-         TransparencyBinding{&context.irradiance_attachment, vir::Access::FragmentSampled},
-         TransparencyBinding{&context.distance_attachment, vir::Access::FragmentSampled},
-         TransparencyBinding{&context.froxel_attachment, vir::Access::FragmentSampled},
-         TransparencyBinding{&context.accumulation_attachment, vir::Access::ColorRW},
-         TransparencyBinding{&context.revealage_attachment, vir::Access::ColorRW},
-       }) {
-    bindings.push_back(binding);
-  }
-
-  if (is_split) {
-    bindings.push_back({&context.accumulation_front_attachment, vir::Access::ColorRW});
-    bindings.push_back({&context.revealage_front_attachment, vir::Access::ColorRW});
-  }
-
-  bindings.push_back({&context.refractor_depth_attachment, vir::Access::FragmentSampled});
-  bindings.push_back({&context.depth_attachment, vir::Access::DepthStencilRead | vir::Access::FragmentSampled});
-
-  auto accesses = ankerl::svector<vir::ResourceAccess, 40>{};
-  for (const auto& binding : bindings) {
-    accesses.push_back({*binding.value, binding.access});
-  }
-
-  auto& pass = bind_vsm_pointspot_spec_constants(module.begin_rendering(std::span<const vir::ResourceAccess>(accesses)))
-                 .with_name(shape.use_mesh_shaders ? "transparency accumulate ms" : "transparency accumulate")
-                 .bind_graphics_pipeline(
-                   render_context.pipeline(shape.use_mesh_shaders ? "transparent_forward_ms" : "transparent_forward")
-                 )
-                 .set_rasterization(TRANSPARENCY_RASTERIZATION)
-                 .set_depth(TRANSPARENCY_DEPTH)
-                 .set_color_blend(0, ACCUMULATION_BLEND)
-                 .set_color_blend(1, REVEALAGE_BLEND)
-                 .set_viewport(0, vir::Rect2D::framebuffer())
-                 .set_scissor(0, vir::Rect2D::framebuffer())
-                 .bind_sampler(0, 0, linear_clamped)
-                 .bind_sampler(0, 1, nearest_clamped)
-                 .bind_buffer(0, 2, values.camera)
-                 .bind_buffer(0, 3, values.materials)
-                 .bind_image(0, 4, context.vsm_page_table_attachment)
-                 .bind_image(0, 5, context.pointspot_page_table_attachment)
-                 .bind_image(0, 6, context.vsm_physical_pages_attachment)
-                 .bind_image(0, 7, context.sky_transmittance_lut_attachment)
-                 .bind_image(0, 8, context.sky_aerial_perspective_lut_attachment)
-                 .bind_image(0, 9, context.sky_cubemap_attachment)
-                 .bind_buffer(0, 10, context.probe_volumes_buffer)
-                 .bind_buffer(0, 11, context.probe_states_buffer)
-                 .bind_image(0, 12, context.irradiance_attachment)
-                 .bind_image(0, 13, context.distance_attachment)
-                 .bind_buffer(0, 14, values.meshes)
-                 .bind_buffer(0, 15, values.mesh_instances)
-                 .bind_buffer(0, 16, values.transparent_meshlet_instances)
-                 .bind_buffer(0, 17, values.transforms_world)
-                 .bind_image(0, 20, context.refractor_depth_attachment)
-                 .bind_image(0, 23, context.depth_attachment)
-                 .bind_image(0, 24, context.froxel_attachment)
-                 .push_constant_address(push_base + 0, context.environment_buffer)
-                 .push_constant_address(push_base + 8, context.lighting_buffer)
-                 .push_constant_address(push_base + 16, values.lights)
-                 .push_constant_address(push_base + 24, context.light_grid_buffer)
-                 .push_constant_address(push_base + 32, context.pointspot_views_buffer)
-                 .push_constant_address(push_base + 40, context.directional_clipmaps_buffer)
-                 .specialize_constant(0, scene_flags)
-                 .specialize_constant(1, has_directional_shadows)
-                 .specialize_constant(3, is_split);
-
-  if (is_split) {
-    pass.set_color_blend(2, ACCUMULATION_BLEND).set_color_blend(3, REVEALAGE_BLEND);
-  }
-
-  push_ddgi_apply(module, recording, push_base + DDGI_PUSH_OFFSET);
-
-  if (shape.use_mesh_shaders) {
-    pass.bind_image(0, 18, context.hiz_attachment)
-      .bind_sampler(0, 25, render_context.cached_sampler_handle(MinReductionSamplerClamped))
-      .bind_buffer(0, 19, context.visibility_buffer)
+  // the address of the cull camera goes in front of the others
+  const auto addresses = visible.tasks ? 8_u32 : 0_u32;
+  pass.bind_sampler(0, 0, render_context.sampler_handle(LinearSamplerClamped))
+    .bind_sampler(0, 1, render_context.sampler_handle(NearestSamplerClamped))
+    .bind_buffer(0, 2, scene.camera)
+    .bind_buffer(0, 3, scene.materials)
+    .bind_image(0, 4, shadows.sun_pages)
+    .bind_image(0, 5, shadows.pointspot_pages)
+    .bind_image(0, 6, shadows.physical_pages)
+    .bind_image(0, 7, sky.transmittance)
+    .bind_image(0, 8, sky.aerial_perspective)
+    .bind_image(0, 9, sky.cubemap)
+    .bind_buffer(0, 14, scene.meshes)
+    .bind_buffer(0, 15, scene.mesh_instances)
+    .bind_buffer(0, 16, visible.meshlet_instances)
+    .bind_buffer(0, 17, scene.transforms)
+    .bind_image(0, 23, depth)
+    .bind_image(0, 24, froxels)
+    .specialize_constant(0, std::to_underlying(flags))
+    .specialize_constant(1, shadows.has_sun ? 1_u32 : 0_u32)
+    .push_constant_address(addresses, sky.environment)
+    .push_constant_address(addresses + 8, settings)
+    .push_constant_address(addresses + 16, lights.lights)
+    .push_constant_address(addresses + 24, lights.grid)
+    .push_constant_address(addresses + 32, shadows.pointspot_views)
+    .push_constant_address(addresses + 40, shadows.clipmaps);
+  if (visible.tasks) {
+    pass.bind_image(0, 18, visible.tasks->hiz)
+      .bind_buffer(0, 19, visible.tasks->counts)
+      .bind_sampler(0, 25, render_context.sampler_handle(MinReductionSamplerClamped))
+      .specialize_constant(2, std::to_underlying(visible.tasks->flags))
       .push_constant_address(0, cull_camera)
-      .specialize_constant(2, std::to_underlying(GPU::CullFlag::Transparent | GPU::CullFlag::TestFrustum))
-      .draw_mesh_tasks_indirect(context.draw_cmd_buffer, 1);
+      .draw_mesh_tasks_indirect(visible.draw_command, 1);
   } else {
-    pass.bind_index_buffer(values.reordered_indices, VK_INDEX_TYPE_UINT32)
-      .draw_indexed_indirect(context.draw_cmd_buffer, 1);
+    pass.bind_index_buffer(visible.indices, gir::IndexType::U32).draw_indexed_indirect(visible.draw_command, 1);
   }
+  pass.end_rendering();
 
-  const auto results = pass.end_rendering_values();
-  for (const auto& [binding, result] : std::views::zip(bindings, results)) {
-    *binding.value = result;
-  }
+  return layers;
 }
 
-auto RendererInstance::resolve_transparency(
-  vir::Module& module, RenderContext& render_context, TransparencyContext& context
+auto resolve_blended_surfaces(
+  gir::Module& module,
+  const RenderContext& render_context,
+  const BlendedSurfaces& surfaces,
+  const SceneColor& scene_color
 ) -> void {
   ZoneScoped;
 
-  std::tie(
-    context.final_attachment,
-    context.reactive_mask_attachment,
-    context.accumulation_attachment,
-    context.revealage_attachment
-  ) = std::tuple_cat( //
-    module
-      .begin_rendering(
-        {{context.final_attachment, vir::Access::ColorRW},
-         {context.reactive_mask_attachment, vir::Access::ColorRW},
-         {context.accumulation_attachment, vir::Access::FragmentSampled},
-         {context.revealage_attachment, vir::Access::FragmentSampled}}
-      )
-      .with_name("transparency resolve")
-      .bind_graphics_pipeline(render_context.pipeline("wboit_resolve"))
-      .set_color_blend(0, vir::BlendPreset::PremultipliedAlphaBlend)
-      .set_color_blend(1, reactive_mask_blend_state())
-      .set_viewport(0, vir::Rect2D::framebuffer())
-      .set_scissor(0, vir::Rect2D::framebuffer())
-      .bind_image(0, 0, context.accumulation_attachment)
-      .bind_image(0, 1, context.revealage_attachment)
-      .draw(3, 1)
-      .end_rendering()
-  );
+  module //
+    .begin_rendering(
+      {{scene_color.color, gir::Access::ColorRW},
+       {scene_color.reactive, gir::Access::ColorRW},
+       {surfaces.accumulation, gir::Access::FragmentSampled},
+       {surfaces.revealage, gir::Access::FragmentSampled}}
+    )
+    .with_name("resolve blended surfaces")
+    .bind_graphics_pipeline(render_context.pipeline("wboit_resolve"))
+    .set_color_blend(0, gir::BlendPreset::PremultipliedAlphaBlend)
+    .set_color_blend(1, REACTIVE_BLEND)
+    .set_viewport(0, gir::Rect2DSpec::framebuffer())
+    .set_scissor(0, gir::Rect2DSpec::framebuffer())
+    .bind_image(0, 0, surfaces.accumulation)
+    .bind_image(0, 1, surfaces.revealage)
+    .draw(3, 1)
+    .end_rendering();
 }
 
-auto RendererInstance::build_transmission_source(
-  vir::Module& module, RenderContext& render_context, vir::ValueID final_attachment
-) -> std::pair<vir::ValueID, vir::ValueID> {
+// a copy of the lit scene that gets blurrier with every level, because a pass can't sample what it draws into
+static auto create_transmission_source(gir::Module& module, RenderContext& render_context, gir::ValueId color)
+  -> gir::ValueId {
   ZoneScoped;
 
-  const auto extent = module.image_extent(final_attachment).value_or(vir::Extent3D{1, 1, 1});
-  // refractor_shade samples up to mip 7
-  const auto level_count = std::min(Texture::calculate_mip_count(extent), 8_u32);
-
-  // always rgba16f, the hdr target's B10G11R11 has no portable storage write and can't be copied into this
-  auto transmission = module.transient_image({
-    .extent = extent,
-    .format = vir::Format::RGBA16Sfloat,
+  const auto info = module.image_info(color);
+  const auto level_count = std::min(Texture::calculate_mip_count(info.extent), MAX_TRANSMISSION_LEVELS);
+  const auto levels = module.transient_image({
+    .extent = info.extent,
+    .format = info.format,
+    .usage = gir::ImageUsage::Storage | gir::ImageUsage::Sampled | gir::ImageUsage::TransferDst,
     .mip_levels = level_count,
     .name = "transmission source",
   });
-
-  auto destination_mip = module.mip(transmission, 0);
-  std::tie(final_attachment, destination_mip) = std::tuple_cat( //
-    module
-      .begin_compute({{final_attachment, vir::Access::ComputeSampled}, {destination_mip, vir::Access::ComputeWrite}})
-      .with_name("transmission copy")
-      .bind_compute_pipeline(render_context.pipeline("transmission_downsample"))
-      .specialize_constant(0, true)
-      .bind_image(0, 0, destination_mip)
-      .bind_image(0, 1, final_attachment)
-      .bind_sampler(0, 2, render_context.cached_sampler_handle(LinearSamplerClamped))
-      .push_constants(PushConstants(extent.width, extent.height))
-      .dispatch_invocations(extent.width, extent.height, 1)
-      .end_compute()
-  );
-  transmission = module.whole(destination_mip);
+  module.copy_image(color, module.mip(levels, 0));
 
   for (auto level = 1_u32; level < level_count; level++) {
-    const auto mip_width = std::max(1_u32, extent.width >> level);
-    const auto mip_height = std::max(1_u32, extent.height >> level);
-    auto source_mip = module.mip(transmission, level - 1);
-    destination_mip = module.mip(transmission, level);
-    std::tie(source_mip, destination_mip) = std::tuple_cat( //
-      module.begin_compute({{source_mip, vir::Access::ComputeSampled}, {destination_mip, vir::Access::ComputeWrite}})
-        .with_name("transmission downsample")
-        .bind_compute_pipeline(render_context.pipeline("transmission_downsample"))
-        .specialize_constant(0, false)
-        .bind_image(0, 0, destination_mip)
-        .bind_image(0, 1, source_mip)
-        .bind_sampler(0, 2, render_context.cached_sampler_handle(LinearSamplerClamped))
-        .push_constants(PushConstants(mip_width, mip_height))
-        .dispatch_invocations(mip_width, mip_height, 1)
-        .end_compute()
-    );
-    transmission = module.whole(destination_mip);
+    const auto source = module.mip(levels, level - 1);
+    const auto target = module.mip(levels, level);
+    const auto target_extent = module.image_info(target).extent;
+    module //
+      .begin_compute({{source, gir::Access::ComputeSampled}, {target, gir::Access::ComputeWrite}})
+      .with_name("downsample transmission source")
+      .bind_compute_pipeline(render_context.pipeline("transmission_downsample"))
+      .bind_image(0, 0, target)
+      .bind_image(0, 1, source)
+      .bind_sampler(0, 2, render_context.sampler_handle(LinearSamplerClamped))
+      .push_constants(PushConstants(target_extent.width, target_extent.height))
+      .dispatch_invocations_per_pixel(target)
+      .end_compute();
   }
 
-  return {final_attachment, transmission};
+  return levels;
 }
 
-auto RendererInstance::shade_refractors(
-  this RendererInstance& self, vir::Module& module, FrameRecording& recording, TransparencyContext& context
+auto draw_refractors(
+  gir::Module& module,
+  RenderContext& render_context,
+  const SceneValues& scene,
+  const LightingValues& lighting,
+  const VisBuffer& refractors,
+  gir::ValueId reflections,
+  gir::ValueId depth,
+  const SceneColor& scene_color
 ) -> void {
   ZoneScoped;
-  auto& values = recording.values;
-  const auto& shape = recording.shape;
 
-  auto& render_context = *self.renderer.render_context;
-  const auto linear_clamped = render_context.cached_sampler_handle(LinearSamplerClamped);
-  const auto nearest_clamped = render_context.cached_sampler_handle(NearestSamplerClamped);
-  const auto scene_flags = std::to_underlying(shape.scene_flags);
-  const auto has_directional_shadows = static_cast<u32>(shape.has_directional_shadows && shape.has_meshes);
+  const auto transmission_source = create_transmission_source(module, render_context, scene_color.color);
 
-  if (context.refractor_reflection_attachment == vir::ValueID::Invalid) {
-    context.refractor_reflection_attachment = module.clear(
-      module.transient_image({.extent = {1, 1, 1}, .format = vir::Format::RGBA16Uint, .name = "refractor reflection"}),
-      vir::ClearValue::rgba_u32(0, 0, 0, 0)
-    );
+  const auto& [flags, settings, lights, shadows, sky, froxels] = lighting;
+  if (reflections == gir::ValueId::Invalid) {
+    // nothing else has the right format to stand in for them
+    reflections = module.transient_image({
+      .extent = {1, 1, 1},
+      .format = gir::Format::RGBA16Uint,
+      .usage = gir::ImageUsage::Sampled | gir::ImageUsage::TransferDst,
+      .name = "no reflections",
+    });
+    module.clear(reflections, gir::ClearValue::color_u32({0, 0, 0, 0}));
   }
 
-  auto pass =                          //
-    bind_vsm_pointspot_spec_constants( //
-      module.begin_rendering(
-        {{context.final_attachment, vir::Access::ColorRW},
-         {context.reactive_mask_attachment, vir::Access::ColorRW},
-         {values.camera, vir::Access::FragmentUniformRead},
-         {values.meshes, vir::Access::FragmentRead},
-         {values.mesh_instances, vir::Access::FragmentRead},
-         {values.transparent_meshlet_instances, vir::Access::FragmentRead},
-         {values.transforms_world, vir::Access::FragmentRead},
-         {values.materials, vir::Access::FragmentRead},
-         {context.environment_buffer, vir::Access::FragmentRead},
-         {context.lighting_buffer, vir::Access::FragmentRead},
-         {values.lights, vir::Access::FragmentRead},
-         {context.light_grid_buffer, vir::Access::FragmentRead},
-         {context.pointspot_views_buffer, vir::Access::FragmentRead},
-         {context.directional_clipmaps_buffer, vir::Access::FragmentRead},
-         {context.vsm_page_table_attachment, vir::Access::FragmentSampled},
-         {context.pointspot_page_table_attachment, vir::Access::FragmentSampled},
-         {context.vsm_physical_pages_attachment, vir::Access::FragmentSampled},
-         {context.sky_transmittance_lut_attachment, vir::Access::FragmentSampled},
-         {context.sky_aerial_perspective_lut_attachment, vir::Access::FragmentSampled},
-         {context.sky_cubemap_attachment, vir::Access::FragmentSampled},
-         {context.probe_volumes_buffer, vir::Access::FragmentRead},
-         {context.probe_states_buffer, vir::Access::FragmentRead},
-         {context.irradiance_attachment, vir::Access::FragmentSampled},
-         {context.distance_attachment, vir::Access::FragmentSampled},
-         {context.refractor_visbuffer_attachment, vir::Access::FragmentSampled},
-         {context.refractor_depth_attachment, vir::Access::FragmentSampled},
-         {context.depth_attachment, vir::Access::FragmentSampled},
-         {context.transmission_attachment, vir::Access::FragmentSampled},
-         {context.refractor_reflection_attachment, vir::Access::FragmentSampled},
-         {context.froxel_attachment, vir::Access::FragmentSampled}}
-      )
+  module //
+    .begin_rendering(
+      {{scene_color.color, gir::Access::ColorRW},
+       {scene_color.reactive, gir::Access::ColorRW},
+       {depth, gir::Access::FragmentSampled},
+       {refractors.ids, gir::Access::FragmentSampled},
+       {refractors.depth, gir::Access::FragmentSampled},
+       {refractors.meshlet_instances, gir::Access::FragmentRead},
+       {transmission_source, gir::Access::FragmentSampled},
+       {reflections, gir::Access::FragmentSampled},
+       {scene.camera, gir::Access::FragmentUniformRead},
+       {scene.meshes, gir::Access::FragmentRead},
+       {scene.skinned_vertices, gir::Access::FragmentRead},
+       {scene.mesh_instances, gir::Access::FragmentRead},
+       {scene.transforms, gir::Access::FragmentRead},
+       {scene.materials, gir::Access::FragmentRead},
+       {settings, gir::Access::FragmentRead},
+       {lights.lights, gir::Access::FragmentRead},
+       {lights.grid, gir::Access::FragmentRead},
+       {shadows.sun_pages, gir::Access::FragmentSampled},
+       {shadows.pointspot_pages, gir::Access::FragmentSampled},
+       {shadows.physical_pages, gir::Access::FragmentSampled},
+       {shadows.clipmaps, gir::Access::FragmentRead},
+       {shadows.pointspot_views, gir::Access::FragmentRead},
+       {sky.environment, gir::Access::FragmentRead},
+       {sky.transmittance, gir::Access::FragmentSampled},
+       {sky.aerial_perspective, gir::Access::FragmentSampled},
+       {sky.cubemap, gir::Access::FragmentSampled},
+       {froxels, gir::Access::FragmentSampled}}
     )
-      .with_name("refractor shade")
-      .bind_graphics_pipeline(render_context.pipeline("refractor_shade"))
-      .set_color_blend(0, vir::ColorBlendAttachmentState{})
-      .set_color_blend(1, reactive_mask_blend_state())
-      .set_viewport(0, vir::Rect2D::framebuffer())
-      .set_scissor(0, vir::Rect2D::framebuffer())
-      .bind_sampler(0, 0, linear_clamped)
-      .bind_sampler(0, 1, nearest_clamped)
-      .bind_buffer(0, 2, values.camera)
-      .bind_buffer(0, 3, values.materials)
-      .bind_image(0, 4, context.vsm_page_table_attachment)
-      .bind_image(0, 5, context.pointspot_page_table_attachment)
-      .bind_image(0, 6, context.vsm_physical_pages_attachment)
-      .bind_image(0, 7, context.sky_transmittance_lut_attachment)
-      .bind_image(0, 8, context.sky_aerial_perspective_lut_attachment)
-      .bind_image(0, 9, context.sky_cubemap_attachment)
-      .bind_buffer(0, 10, context.probe_volumes_buffer)
-      .bind_buffer(0, 11, context.probe_states_buffer)
-      .bind_image(0, 12, context.irradiance_attachment)
-      .bind_image(0, 13, context.distance_attachment)
-      .bind_buffer(0, 14, values.meshes)
-      .bind_buffer(0, 15, values.mesh_instances)
-      .bind_buffer(0, 16, values.transparent_meshlet_instances)
-      .bind_buffer(0, 17, values.transforms_world)
-      .bind_image(0, 18, context.refractor_visbuffer_attachment)
-      .bind_image(0, 20, context.refractor_depth_attachment)
-      .bind_image(0, 21, context.transmission_attachment)
-      .bind_image(0, 22, context.refractor_reflection_attachment)
-      .bind_image(0, 23, context.depth_attachment)
-      .bind_image(0, 24, context.froxel_attachment)
-      .push_constant_address(0, context.environment_buffer)
-      .push_constant_address(8, context.lighting_buffer)
-      .push_constant_address(16, values.lights)
-      .push_constant_address(24, context.light_grid_buffer)
-      .push_constant_address(32, context.pointspot_views_buffer)
-      .push_constant_address(40, context.directional_clipmaps_buffer)
-      .specialize_constant(0, scene_flags)
-      .specialize_constant(1, has_directional_shadows);
-  push_ddgi_apply(module, recording, DDGI_PUSH_OFFSET);
+    .with_name("draw refractors")
+    .bind_graphics_pipeline(render_context.pipeline("refractor_shade"))
+    .set_color_blend(1, REACTIVE_BLEND)
+    .set_viewport(0, gir::Rect2DSpec::framebuffer())
+    .set_scissor(0, gir::Rect2DSpec::framebuffer())
+    .bind_sampler(0, 0, render_context.sampler_handle(LinearSamplerClamped))
+    .bind_sampler(0, 1, render_context.sampler_handle(NearestSamplerClamped))
+    .bind_buffer(0, 2, scene.camera)
+    .bind_buffer(0, 3, scene.materials)
+    .bind_image(0, 4, shadows.sun_pages)
+    .bind_image(0, 5, shadows.pointspot_pages)
+    .bind_image(0, 6, shadows.physical_pages)
+    .bind_image(0, 7, sky.transmittance)
+    .bind_image(0, 8, sky.aerial_perspective)
+    .bind_image(0, 9, sky.cubemap)
+    .bind_buffer(0, 14, scene.meshes)
+    .bind_buffer(0, 15, scene.mesh_instances)
+    .bind_buffer(0, 16, refractors.meshlet_instances)
+    .bind_buffer(0, 17, scene.transforms)
+    .bind_image(0, 18, refractors.ids)
+    .bind_image(0, 20, refractors.depth)
+    .bind_image(0, 21, transmission_source)
+    .bind_image(0, 22, reflections)
+    .bind_image(0, 23, depth)
+    .bind_image(0, 24, froxels)
+    .specialize_constant(0, std::to_underlying(flags))
+    .specialize_constant(1, shadows.has_sun ? 1_u32 : 0_u32)
+    .push_constant_address(0, sky.environment)
+    .push_constant_address(8, settings)
+    .push_constant_address(16, lights.lights)
+    .push_constant_address(24, lights.grid)
+    .push_constant_address(32, shadows.pointspot_views)
+    .push_constant_address(40, shadows.clipmaps)
+    .draw(3, 1)
+    .end_rendering();
+}
 
-  std::tie(
-    context.final_attachment,
-    context.reactive_mask_attachment,
-    values.camera,
-    values.meshes,
-    values.mesh_instances,
-    values.transparent_meshlet_instances,
-    values.transforms_world,
-    values.materials,
-    context.environment_buffer,
-    context.lighting_buffer,
-    values.lights,
-    context.light_grid_buffer,
-    context.pointspot_views_buffer,
-    context.directional_clipmaps_buffer,
-    context.vsm_page_table_attachment,
-    context.pointspot_page_table_attachment,
-    context.vsm_physical_pages_attachment,
-    context.sky_transmittance_lut_attachment,
-    context.sky_aerial_perspective_lut_attachment,
-    context.sky_cubemap_attachment,
-    context.probe_volumes_buffer,
-    context.probe_states_buffer,
-    context.irradiance_attachment,
-    context.distance_attachment,
-    context.refractor_visbuffer_attachment,
-    context.refractor_depth_attachment,
-    context.depth_attachment,
-    context.transmission_attachment,
-    context.refractor_reflection_attachment,
-    context.froxel_attachment
-  ) = std::tuple_cat(pass.draw(3, 1).end_rendering());
+auto draw_transparency_view(
+  gir::Module& module,
+  const RenderContext& render_context,
+  const SceneValues& scene,
+  const BlendedLayers& blended,
+  const option<VisBuffer>& refractors,
+  gir::ValueId reactive,
+  gir::ValueId target,
+  GPU::DebugView view
+) -> void {
+  ZoneScoped;
+
+  // the shader has bindings for every view at once, these are for the ones that aren't shown
+  const auto white = module.transient_image({
+    .extent = {1, 1, 1},
+    .format = gir::Format::R8Unorm,
+    .usage = gir::ImageUsage::Sampled | gir::ImageUsage::TransferDst,
+    .name = "white",
+  });
+  const auto no_ids = module.transient_image({
+    .extent = {1, 1, 1},
+    .format = gir::Format::R32Uint,
+    .usage = gir::ImageUsage::Sampled | gir::ImageUsage::TransferDst,
+    .name = "no refractors",
+  });
+  module.clear(white, gir::ClearValue::color(1.0f, 1.0f, 1.0f, 1.0f))
+    .clear(no_ids, gir::ClearValue::color_u32({~0_u32, ~0_u32, ~0_u32, ~0_u32}));
+  const auto or_white = [white](gir::ValueId image) -> gir::ValueId {
+    return image != gir::ValueId::Invalid ? image : white;
+  };
+  const auto back = or_white(blended.back.revealage);
+  const auto front = or_white(blended.front.revealage);
+  const auto reactive_or_white = or_white(reactive);
+  const auto ids = refractors ? refractors->ids : no_ids;
+  const auto refractor_depth = refractors ? refractors->depth : white;
+  const auto meshlet_instances = refractors ? refractors->meshlet_instances : scene.mesh_instances;
+
+  module //
+    .begin_rendering(
+      {{target, gir::Access::ColorRW},
+       {scene.camera, gir::Access::FragmentUniformRead},
+       {back, gir::Access::FragmentSampled},
+       {front, gir::Access::FragmentSampled},
+       {ids, gir::Access::FragmentSampled},
+       {refractor_depth, gir::Access::FragmentSampled},
+       {reactive_or_white, gir::Access::FragmentSampled},
+       {meshlet_instances, gir::Access::FragmentRead}}
+    )
+    .with_name("transparency view")
+    .bind_graphics_pipeline(render_context.pipeline("transparency_debug"))
+    .set_viewport(0, gir::Rect2DSpec::framebuffer())
+    .set_scissor(0, gir::Rect2DSpec::framebuffer())
+    .bind_buffer(0, 0, scene.camera)
+    .bind_image(0, 1, back)
+    .bind_image(0, 2, front)
+    .bind_image(0, 3, ids)
+    .bind_image(0, 4, refractor_depth)
+    .bind_image(0, 5, reactive_or_white)
+    .bind_buffer(0, 6, meshlet_instances)
+    .push_constants(PushConstants(std::to_underlying(view)))
+    .draw(3, 1)
+    .end_rendering();
 }
 } // namespace ox

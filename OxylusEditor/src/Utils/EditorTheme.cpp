@@ -7,7 +7,6 @@
 #include <implot.h>
 #include <memory>
 #include <span>
-#include <vir/Types.hpp>
 
 #include "Asset/Texture.hpp"
 #include "Core/App.hpp"
@@ -29,11 +28,11 @@ auto EditorTheme::init(this EditorTheme& self) -> void {
   ZoneScoped;
 
   self.engine_banner = std::make_unique<Texture>(Texture::create({
-    .format = vir::Format::RGBA8Srgb,
+    .format = gir::Format::RGBA8Srgb,
     .extent = {.width = editor_bannerWidth, .height = editor_bannerHeight, .depth = 1},
-    .usage = vir::ImageUsageFlags::Sampled,
+    .usage = gir::ImageUsage::Sampled,
   }));
-  self.engine_banner->upload(std::span(editor_banner), vir::Access::FragmentSampled);
+  self.engine_banner->upload(std::span(editor_banner), gir::Access::FragmentSampled);
 
   auto& vfs = App::get_vfs();
   auto regular_font_path = vfs.resolve_physical_dir(VFS::APP_DIR, "Fonts/FiraSans-Regular.ttf");
@@ -91,7 +90,6 @@ auto EditorTheme::init(this EditorTheme& self) -> void {
   self.component_icon_map[typeid(SpriteAnimationComponent).hash_code()] = ICON_MDI_SHAPE_SQUARE_PLUS;
   self.component_icon_map[typeid(AtmosphereComponent).hash_code()] = ICON_MDI_WEATHER_CLOUDY;
   self.component_icon_map[typeid(AutoExposureComponent).hash_code()] = ICON_MDI_CAMERA_ENHANCE;
-  self.component_icon_map[typeid(ProbeVolumeComponent).hash_code()] = ICON_MDI_GRID;
   self.component_icon_map[typeid(DecalComponent).hash_code()] = ICON_MDI_STICKER;
   self.component_icon_map[typeid(HeightFogComponent).hash_code()] = ICON_MDI_WEATHER_FOG;
   self.component_icon_map[typeid(FogVolumeComponent).hash_code()] = ICON_MDI_CLOUD_OUTLINE;

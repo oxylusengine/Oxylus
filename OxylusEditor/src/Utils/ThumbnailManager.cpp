@@ -5,15 +5,12 @@
 #include <atomic>
 #include <basisu/encoder/basisu_enc.h>
 #include <cstring>
+#include <gir/vulkan.hpp>
 #include <glm/common.hpp>
 #include <glm/geometric.hpp>
 #include <glm/gtx/quaternion.hpp>
 #include <limits>
 #include <numbers>
-#include <vir/Allocator.hpp>
-#include <vir/Context.hpp>
-#include <vir/Module.hpp>
-#include <vir/Types.hpp>
 
 #include "Asset/AssetImporter.hpp"
 #include "Asset/AssetManager.hpp"
@@ -475,11 +472,6 @@ auto ThumbnailManager::release_asset(this ThumbnailManager& self, const UUID& uu
 auto ThumbnailManager::update(this ThumbnailManager& self) -> void {
   ZoneScoped;
 
-  // renders need a frame to allocate from, which the editor has started by now
-  if (App::get_rendercontext().frame == nullptr) {
-    return;
-  }
-
   // `Editor::update` runs this ahead of every panel, so nothing evicted here was handed out earlier
   // in the same frame
   self.frame_counter.fetch_add(1, std::memory_order_relaxed);
@@ -660,11 +652,11 @@ auto ThumbnailManager::store_thumbnail(
   ZoneScoped;
 
   auto thumbnail_texture = Texture::create({
-    .format = vir::Format::RGBA8Srgb,
+    .format = gir::Format::RGBA8Srgb,
     .extent = {THUMBNAIL_SIZE, THUMBNAIL_SIZE, 1},
-    .usage = vir::ImageUsageFlags::Sampled,
+    .usage = gir::ImageUsage::Sampled,
   });
-  thumbnail_texture.upload(pixels, vir::Access::FragmentSampled);
+  thumbnail_texture.upload(pixels, gir::Access::FragmentSampled);
 
   auto lock = std::unique_lock(self.thumbnail_mutex);
   if (self.superseded_jobs.contains(cache_key)) {
@@ -1553,67 +1545,48 @@ auto ThumbnailManager::render_scene(this ThumbnailManager& self, Scene& scene, u
     return nullopt;
   }
 
-  auto& render_context = App::get_rendercontext();
-  const auto thumbnail = Texture::create({
-    .format = vir::Format::RGBA8Srgb,
-    .extent = {size, size, 1u},
-    .usage = vir::ImageUsageFlags::ColorAttachment | vir::ImageUsageFlags::Sampled | vir::ImageUsageFlags::TransferSrc |
-             vir::ImageUsageFlags::TransferDst,
-  });
-  if (!thumbnail.clear(vir::ClearValue::rgba_f32(0.0f, 0.0f, 0.0f, 1.0f), vir::Access::FragmentSampled)) {
-    return nullopt;
-  }
-
+  // a single picture has no frames before it to smooth it with
+  scene.renderer_cvar.cvar_upscaler_backend.set(0);
   scene.runtime_update(App::get_timestep());
-
-  // Builds this tick's uploads; `render` below submits them. `Scene::render` would do this itself,
-  // but this path drives the renderer instance directly.
   scene.prepare_render();
 
-  const auto rendered = renderer_instance->render(
-    thumbnail.attachment_info(),
-    {},
-    glm::ivec2(size),
-    glm::ivec2(size),
-    scene.renderer_cvar
-  );
-  if (!rendered) {
-    OX_LOG_ERROR("failed to render a thumbnail ({})", std::to_underlying(rendered.error()));
-    return nullopt;
-  }
-
-  const auto buffer_size = static_cast<usize>(size) * size * 4; // RGBA8
-  const auto readback = render_context.persistent->allocate_buffer({
-    .size = buffer_size,
-    .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-    .location = vir::MemoryLocation::GpuToCpu,
+  auto& render_context = App::get_rendercontext();
+  auto pixels = std::vector<u8>(static_cast<usize>(size) * size * 4);
+  const auto readback = render_context.allocator().allocate_buffer({
+    .size = pixels.size(),
+    .usage = gir::BufferUsage::TransferDst,
+    .location = gir::MemoryLocation::GpuToCpu,
     .name = "thumbnail readback",
   });
   if (!readback) {
+    OX_LOG_ERROR("failed to allocate a thumbnail readback ({})", gir::to_string(readback.error()));
     return nullopt;
   }
 
-  OX_DEFER(&) { render_context.persistent->deallocate_buffer(*readback); };
+  OX_DEFER(&) { render_context.free(*readback); };
 
-  // runs after the render on the same queue, picking the image up where the render left it
-  auto module = vir::Module{};
-  const auto source = thumbnail.import(module, vir::Access::FragmentSampled);
-  const auto copied = module.copy_image_to_buffer(source, module.import_buffer(*readback, vir::Access::None));
-  module.export_to(copied, vir::Access::HostRead);
-  module.export_to(source, vir::Access::FragmentSampled);
-  if (const auto executed = render_context.execute_blocking(std::move(module)); !executed) {
-    OX_LOG_ERROR("failed to read a thumbnail back ({})", std::to_underlying(executed.error()));
+  auto module = render_context.begin_upload();
+  if (!module) {
     return nullopt;
   }
 
-  if (const auto invalidated = render_context.persistent->invalidate_buffer(*readback); !invalidated) {
-    OX_LOG_ERROR("failed to invalidate thumbnail readback ({})", std::to_underlying(invalidated.error()));
+  const auto target = module->transient_image({
+    .extent = {size, size, 1},
+    .format = gir::Format::RGBA8Srgb,
+    .usage = gir::ImageUsage::ColorAttachment | gir::ImageUsage::Sampled | gir::ImageUsage::TransferSrc |
+             gir::ImageUsage::TransferDst,
+    .name = "thumbnail",
+  });
+  renderer_instance->render(*module, target, {}, glm::ivec2(size));
+
+  const auto copy = module->import_buffer(*readback, gir::Access::None);
+  module->copy_image_to_buffer(target, copy).export_to(copy, gir::Access::HostRead);
+  if (!render_context.end_upload(std::move(*module)) || !readback->read(0, pixels)) {
+    OX_LOG_ERROR("failed to render a thumbnail");
     return nullopt;
   }
-  auto pixel_data = std::vector<u8>(buffer_size);
-  std::memcpy(pixel_data.data(), readback->mapped, buffer_size);
 
-  return pixel_data;
+  return pixels;
 }
 
 auto ThumbnailManager::resolve_material_uuid(this ThumbnailManager& self, const std::filesystem::path& path) -> UUID {

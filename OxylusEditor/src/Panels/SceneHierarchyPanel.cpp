@@ -655,7 +655,7 @@ auto SceneHierarchyPanel::draw_entity_search(this SceneHierarchyPanel& self) -> 
   }
 }
 
-auto SceneHierarchyPanel::on_render(this SceneHierarchyPanel& self, const SwapchainInfo& swapchain_info) -> void {
+auto SceneHierarchyPanel::on_render(this SceneHierarchyPanel& self, gir::Module& module) -> void {
   ZoneScoped;
   memory::ScopedStack stack;
 
@@ -1230,10 +1230,6 @@ auto SceneHierarchyPanel::draw_entities_context_menu(this SceneHierarchyPanel& s
 
     if (ImGui::MenuItem("Terrain")) {
       create(EntityPreset::Terrain);
-    }
-
-    if (ImGui::MenuItem("Probe Volume")) {
-      create(EntityPreset::ProbeVolume);
     }
 
     if (ImGui::MenuItem("Decal")) {

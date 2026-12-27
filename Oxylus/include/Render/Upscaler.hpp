@@ -29,6 +29,10 @@ struct UpscalerSettings {
   UpscalerQuality quality = UpscalerQuality::Quality;
   // RCAS sharpening strength, 0 skips the sharpen pass entirely
   f32 sharpness = 0.0f;
+  // without it every frame looks at the same spot in a pixel, which tells what comes from the jitter
+  bool is_jittering = true;
+  // what to show instead of the picture, see `pp.upscaler_debug_view`
+  u32 debug_view = 0;
 };
 
 // Per-dimension scaling factor display/render.

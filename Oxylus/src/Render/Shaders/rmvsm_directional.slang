@@ -26,9 +26,6 @@ struct VSMReceiver {
     VSMCenterPage center;
 };
 
-// TODO: Make these tweakable
-[[vk::constant_id(55)]] const i32 VSM_DIRECTIONAL_PAGE_TABLE_SIZE = 64;
-
 static const i32 VSM_VIRTUAL_EXTENT = VSM_PAGE_SIZE * VSM_DIRECTIONAL_PAGE_TABLE_SIZE;
 static const i32 VSM_PHYSICAL_PAGES_PER_DIM = VSM_PHYSICAL_PAGE_TABLE_SIZE / VSM_PAGE_SIZE;
 
@@ -58,8 +55,6 @@ static const f32 VSM_BILINEAR_TEXEL_REACH = 1.0;
 
 static const i32 VSM_FALLBACK_CLIPMAP_OFFSETS[3] = { 0, -1, 1 };
 
-// spec constants widened to a vector come out as an OpConstantComposite with spec operands, which is invalid spir-v,
-// so page bounds stay per component
 func is_below_page_limit(i32x2 texel, i32 limit) -> bool {
     return texel.x < limit && texel.y < limit;
 }

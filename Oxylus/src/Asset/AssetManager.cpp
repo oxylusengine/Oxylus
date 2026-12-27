@@ -13,6 +13,7 @@
 #include "Memory/Hasher.hpp"
 #include "Memory/Stack.hpp"
 #include "OS/File.hpp"
+#include "Render/Utils/TextureFormat.hpp"
 #include "Utils/Log.hpp"
 #include "Utils/StringUtils.hpp"
 
@@ -799,7 +800,7 @@ auto AssetManager::load_asset_impl(
     if (texture_info) {
       // owning, since a worker can stall here past the commit that destroys the payload
       auto texture = self.texture_storage.share(loaded_texture_id);
-      if (texture && texture->is_srgb() != texture_info->is_srgb) {
+      if (texture && is_srgb_format(texture->image.format) != texture_info->is_srgb) {
         // A compiled texture's colour space is settled at import, so no slot ever wins the race --
         // the pack does, and the fix is to re-import rather than to split the asset.
         const auto is_compiled = loaded_path.extension() == ".oxpack";
@@ -807,7 +808,7 @@ auto AssetManager::load_asset_impl(
           "Texture '{}' is {} as {} but is being used as {}. {}",
           loaded_path.string(),
           is_compiled ? "compiled" : "already loaded",
-          texture->is_srgb() ? "sRGB" : "linear",
+          is_srgb_format(texture->image.format) ? "sRGB" : "linear",
           texture_info->is_srgb ? "sRGB" : "linear",
           is_compiled ? "Re-import the source with the other color space."
                       : "Whichever slot loaded it first won; use a separate asset per color space."
@@ -968,8 +969,6 @@ auto AssetManager::load_texture(this AssetManager& self, const std::filesystem::
     .is_srgb = info.is_srgb,
     .target_width = info.target_width,
     .target_height = info.target_height,
-    .sampler_info = info.sampler_info,
-    .batch = info.batch,
   });
   if (!texture) {
     return TextureID::Invalid;

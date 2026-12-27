@@ -128,7 +128,6 @@ enum class DebugView : i32 {
   GeometricNormal,
   RMVSM,
   RMVSMPointSpot,
-  DDGIProbes,
   SSSRReflection,
   SSSRConfidence,
   SSSRVariance,
@@ -137,6 +136,7 @@ enum class DebugView : i32 {
   Refractors,
   RefractorDepth,
   ReactiveMask,
+  Motion,
 
   Count,
 };
@@ -230,6 +230,8 @@ struct SkinJob {
   u32 mesh_instance_index = 0;
   u32 vertex_offset = 0;
   u32 bone_offset = 0;
+  // in the bones of the last frame, ~0 for a pose that didn't move
+  u32 previous_bone_offset = ~0u;
   u32 vertex_count = 0;
   u32 bone_count = 0;
   // every job's workgroups follow the previous job's in the one skinning dispatch
@@ -264,6 +266,8 @@ struct MeshInstance {
   // zero for a static instance so the mesh's own pointers and bounds are used
   OX_PTR(u16x4) skinned_vertex_positions = {};
   OX_PTR(u32) skinned_vertex_normals = {};
+  // where the last frame's pose had them, for motion vectors
+  OX_PTR(u16x4) previous_skinned_positions = {};
   MeshBounds skinned_bounds = {};
 };
 
@@ -366,14 +370,14 @@ struct FogVolume {
 struct VolumetricFogParams {
   // the height fog's albedo, which HeightFog folds into its radiances
   f32x3 height_albedo = {};
-  // scales the probe or sky light the fog scatters
+  // scales the sky's light the fog scatters
   f32 ambient_intensity = 0.0f;
   // the sun after the atmosphere, times the scattering scale, before any albedo
   f32x3 sun_illuminance = {};
   f32 local_light_scattering = 0.0f;
   u32x3 grid_size = {};
   f32 history_weight = 0.0f;
-  // the ambient without an atmosphere or probes, the scene's sky ambient or the renderer's base one
+  // the ambient without an atmosphere, the scene's sky ambient or the renderer's base one
   f32x3 sky_ambient = {};
   u32 fog_volume_count = 0;
   u32 is_history_valid = 0;
@@ -425,9 +429,6 @@ struct CullCamera {
   f32x2 resolution = {};
   f32 near_clip = {};
   u32 mesh_instance_count = {};
-  // only the main geometry pass sets this, culling and shadow users leave it zero
-  f32x2 jitter = {};
-  f32 texture_mip_bias = {};
   u32 meshlet_instance_capacity = {};
 };
 
@@ -506,58 +507,21 @@ struct Decal {
   u32x2 pad = {};
 };
 
-// --- DDGI ---
+// --- Debug shapes ---
 
-OX_CONST u32 DDGI_MAX_IMAGE_DIMENSION = 16384;
-
-OX_CONST u32 DDGI_MAX_PROBE_COUNT = 1u << 18;
-OX_CONST u32 DDGI_MAX_CASCADE_COUNT = 8;
-// Octahedral tiles, each padded with a one texel border that mirrors the opposite edge so bilinear
-// taps stay continuous across the octahedron seam.
-OX_CONST u32 DDGI_IRRADIANCE_TEXELS = 12;
-OX_CONST u32 DDGI_RADIANCE_TEXELS = 6;
-OX_CONST u32 DDGI_DISTANCE_TEXELS = 12;
-OX_CONST u32 DDGI_TRACE_TEXELS = 12;
-OX_CONST u32 DDGI_RAYS_PER_PROBE = DDGI_TRACE_TEXELS * DDGI_TRACE_TEXELS;
-OX_CONST u32 DDGI_PROBES_PER_ATLAS_ROW = 512;
-OX_CONST u32 DDGI_IRRADIANCE_ATLAS_WIDTH = DDGI_PROBES_PER_ATLAS_ROW * (DDGI_IRRADIANCE_TEXELS + 2);
-OX_CONST u32 DDGI_RADIANCE_PROBES_PER_ATLAS_ROW = DDGI_IRRADIANCE_ATLAS_WIDTH / (DDGI_RADIANCE_TEXELS + 2);
-
-OX_CONST u32 DDGI_PROBE_SELECT_GROUP = 64;
-OX_CONST u32 DDGI_TEXEL_UPDATE_GROUP = 8;
-OX_CONST u32 DDGI_TEXEL_UPDATE_THREADS_Y = 48;
-OX_CONST u32 DDGI_TEXEL_UPDATE_GROUPS_Y = DDGI_TEXEL_UPDATE_THREADS_Y / DDGI_TEXEL_UPDATE_GROUP;
-
-OX_CONST u32 DDGI_DEBUG_SPHERE_RINGS = 8;
-OX_CONST u32 DDGI_DEBUG_SPHERE_SECTORS = 12;
-OX_CONST u32 DDGI_DEBUG_SPHERE_VERTEX_COUNT = DDGI_DEBUG_SPHERE_RINGS * DDGI_DEBUG_SPHERE_SECTORS * 6;
-
-struct ProbeUpdateArgs {
-  u32 count = 0;
-  DispatchIndirectCommand irradiance = {};
-  DispatchIndirectCommand distance = {};
-  DispatchIndirectCommand relocate = {};
+struct DebugVertex {
+  f32x3 position = {};
+  // rgba8, r in the lowest byte (same layout as JPH::Color)
+  u32 color = 0;
 };
 
-struct ProbeState {
-  f32x3 offset = {};
-  u32 flags = 0;
+enum class DebugShapeFlags : u32 {
+  None = 0,
+  // left out where something is in front, instead of only dimmed
+  DepthTested = 1 << 0,
+  Shaded = 1 << 1,
 };
-
-struct ProbeVolume {
-  f32x3 origin = {};
-  u32 probe_offset = 0;
-  f32x3 spacing = {};
-  u32 probe_count = 0;
-  f32x3 spacing_rcp = {};
-  u32 cascade_index = 0;
-  u32x3 counts = {};
-  u32 cascade_count = 0;
-  i32x3 scroll = {};
-  f32 cascade_blend = 0.3f;
-  f32x3 center = {};
-  f32 max_probe_distance = 0.0f;
-};
+OX_BITMASK(DebugShapeFlags)
 
 // --- Post processing ---
 
@@ -575,7 +539,6 @@ enum class SceneFlags : u32 {
   HasContactShadows = 1 << 9,
   HasSky = 1 << 10,
   TransparentBackground = 1 << 11,
-  HasDDGI = 1 << 12,
   HasParticles = 1 << 13,
   HasParticleSorting = 1 << 14,
   HasLetterbox = 1 << 15,
@@ -624,20 +587,13 @@ struct SSSRSettings {
   f32 variance_threshold = 0.0f;
   f32 temporal_stability = 0.7f;
   u32 frame_index = 0;
-  u32 ddgi_volume_count = 0;
-  f32 ddgi_normal_bias = 0.0f;
-  f32 ddgi_view_bias = 0.0f;
-  f32 ddgi_intensity = 1.0f;
   f32 horizon_darkening = 1.0f;
-  f32x3 sky_ambient_color = {};
-  f32x3 base_ambient_color = {};
+  // what a ray finds without an atmosphere
+  f32x3 ambient_color = {};
   f32x3 sun_direction = {};
-  u32 is_eye_adapted = 0;
-  f32 fixed_exposure = 1.0f;
 };
 
 struct PostProcessSettings {
-  f32 exposure = 1.0f;
   f32 chromatic_aberration_amount = 0.5f;
   f32 vignette_amount = 0.5f;
   f32 film_grain_scale = 1.0f;
@@ -664,6 +620,8 @@ struct ColorGradingSettings {
   f32x3 gain = {1.0f, 1.0f, 1.0f};
   f32 lut_contribution = 1.0f;
   u32 user_lut_view_index = ~0u;
+  // whether sampling the user's LUT already decodes it
+  u32 is_user_lut_srgb = 0;
   FilmicSettings filmic = {};
 };
 
@@ -720,6 +678,27 @@ OX_CONST u32 VSM_MAX_DIRECTIONAL_CLIPMAP_COUNT = 10;
 OX_CONST u32 VSM_DIRTY_TILE_PAGES = 8;
 
 OX_CONST u32 VSM_DIRTY_TILES_PER_SIDE = 8;
+
+// texels per side of a page, and of the image every page is allocated from
+OX_CONST i32 VSM_PAGE_SIZE = 64;
+OX_CONST i32 VSM_PHYSICAL_PAGE_TABLE_SIZE = 6144;
+OX_CONST u32 VSM_PHYSICAL_PAGE_COUNT = 96u * 96u;
+
+// pages per side of a clipmap
+OX_CONST i32 VSM_DIRECTIONAL_PAGE_TABLE_SIZE = 64;
+
+// texels and pages per side of a point light's face or a spot light, halved with every mip
+OX_CONST i32 VSM_POINT_SPOT_VIRTUAL_SIZE = 2048;
+OX_CONST i32 VSM_POINT_SPOT_PAGE_TABLE_SIZE = 32;
+OX_CONST i32 VSM_POINT_SPOT_MIP_COUNT = 6;
+
+// the six faces of every point light, then the spot lights
+OX_CONST u32 VSM_SPOT_LAYER_OFFSET = MAX_SHADOW_POINT_LIGHTS * 6;
+OX_CONST u32 VSM_POINT_SPOT_LAYER_COUNT = VSM_SPOT_LAYER_OFFSET + MAX_SHADOW_SPOT_LIGHTS;
+
+// what one mip of every point and spot light can draw
+OX_CONST u32 VSM_POINT_SPOT_MAX_MESHLET_INSTANCES = 1u << 18;
+OX_CONST u32 VSM_POINT_SPOT_MAX_INDEX_COUNT = 1u << 23;
 
 struct VSMAllocRequest {
   i32x3 page_table_address = {};
@@ -975,7 +954,6 @@ OX_CONST u32 RENDER_FLAGS_2D_NONE = 0;
 OX_CONST u32 RENDER_FLAGS_2D_SORT_Y = 1u << 0u;
 OX_CONST u32 RENDER_FLAGS_2D_FLIP_X = 1u << 1u;
 
-// also the sprite vertex input, one attribute per field
 struct SpriteGPUData {
   u32 material_id16_ypos16 = 0;
   u32 flags16_distance16 = 0;

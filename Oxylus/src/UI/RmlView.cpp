@@ -4,7 +4,6 @@
 #include <cmath>
 
 #include "Core/App.hpp"
-#include "Render/RenderContext.hpp"
 #include "UI/RmlRenderer.hpp"
 #include "UI/RmlUI.hpp"
 #include "UI/UIScale.hpp"
@@ -66,34 +65,11 @@ auto RmlView::update(this RmlView& self, glm::ivec2 surface_size_) -> void {
   }
 }
 
-auto RmlView::render(this RmlView& self, RenderContext& context) -> void {
+auto RmlView::render(this RmlView& self, gir::Module& module, gir::ValueId target) -> void {
   ZoneScoped;
 
   if (self.rml_context) {
-    self.renderer->render(context);
-  }
-}
-
-auto RmlView::record(
-  this RmlView& self,
-  vir::Module& module,
-  RenderContext& render_context,
-  vir::ValueID target,
-  vir::Extent3D extent,
-  RmlCompositeVariables& variables
-) -> vir::ValueID {
-  ZoneScoped;
-
-  if (!self.rml_context) {
-    return target;
-  }
-
-  return RmlRenderer::record_composite(module, render_context, target, extent, variables);
-}
-
-auto RmlView::bind(this const RmlView& self, vir::Program& program, const RmlCompositeVariables& variables) -> void {
-  if (self.rml_context) {
-    self.renderer->bind_composite(program, variables);
+    self.renderer->render(module, target);
   }
 }
 

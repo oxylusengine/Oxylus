@@ -3,14 +3,13 @@
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
+#include <gir/types.hpp>
 #include <limits>
 #include <source_location>
 #include <span>
 #include <string_view>
 #include <variant>
-#include <vir/Access.hpp>
-#include <vir/Resource.hpp>
-#include <vir/Types.hpp>
+#include <vulkan/vulkan_core.h>
 
 #include "Core/Base.hpp"
 #include "Core/Option.hpp"
@@ -18,31 +17,22 @@
 #include "Render/Fwd.hpp"
 
 namespace ox {
-struct UploadBatch;
 struct TextureData;
 
 enum class TextureID : u64 { Invalid = std::numeric_limits<u64>::max() };
 
 using TextureDataSource = std::variant<std::filesystem::path, std::span<const u8>>;
 
-inline auto default_texture_sampler() -> vir::SamplerInfo {
-  return vir::SamplerInfo::linear().with_address_mode(VK_SAMPLER_ADDRESS_MODE_REPEAT);
-}
-
 struct TextureCreateInfo {
-  vir::Format format = vir::Format::RGBA8Srgb;
-  vir::Extent3D extent = {};
+  gir::Format format = gir::Format::RGBA8Srgb;
+  gir::Extent3D extent = {};
   u32 layer_count = 1;
   u32 level_count = 1;
-  vir::ImageCreateFlags image_flags = vir::ImageCreateFlags::None;
-  vir::ImageType image_type = vir::ImageType::e2D;
-  vir::ImageUsageFlags usage = vir::ImageUsageFlags::None;
-  // shared by every queue family, so async compute reads it without an ownership transfer
-  bool is_concurrent = false;
-  vir::ImageViewType view_type = vir::ImageViewType::e2D;
-  vir::ComponentMapping components = {};
-  vir::SamplerInfo sampler_info = default_texture_sampler();
-  UploadBatch* batch = nullptr;
+  gir::ImageFlags image_flags = gir::ImageFlags::None;
+  gir::ImageType image_type = gir::ImageType::e2D;
+  gir::ImageUsage usage = gir::ImageUsage::None;
+  gir::ImageViewType view_type = gir::ImageViewType::Auto;
+  VkComponentMapping components = {};
 };
 
 struct TextureLoadInfo {
@@ -51,33 +41,24 @@ struct TextureLoadInfo {
   bool is_srgb = true;
   option<u32> target_width = nullopt;
   option<u32> target_height = nullopt;
-  vir::SamplerInfo sampler_info = default_texture_sampler();
-  UploadBatch* batch = nullptr;
 };
 
+// what drawing a texture in the UI needs of it
 struct TextureView {
-  vir::Extent3D extent = {};
-  vir::Format format = vir::Format::Undefined;
+  gir::Extent3D extent = {};
   ImageViewID image_view_id = ImageViewID::Invalid;
 
   operator bool() const { return image_view_id != ImageViewID::Invalid; }
-
-  auto get_extent() const -> vir::Extent3D { return extent; }
-  auto get_format() const -> vir::Format { return format; }
-  auto get_view_id() const -> ImageViewID { return image_view_id; }
 };
 
-class Texture {
-  vir::ImageAttachment image = {};
-  ImageID image_id = ImageID::Invalid;
-  ImageViewID image_view_id = ImageViewID::Invalid;
-  SamplerID sampler_id = SamplerID::Invalid;
+// an image with a view in the bindless set
+struct Texture {
+  gir::Image image = {};
+  ImageViewID view_id = ImageViewID::Invalid;
+  // how the last module that used the image left it, None while it has no contents. Whoever exports it at something
+  // else writes that here
+  gir::Access access = gir::Access::None;
 
-  Texture(
-    const vir::ImageAttachment& image_, ImageID image_id_, ImageViewID image_view_id_, SamplerID sampler_id_
-  ) noexcept;
-
-public:
   Texture() = default;
   ~Texture() noexcept;
   Texture(const Texture&) = delete;
@@ -91,42 +72,28 @@ public:
   static auto create(const TextureData& data, const TextureLoadInfo& info, OX_THISCALL) -> Texture;
   auto destroy(this Texture&) -> void;
 
-  // brings the texture into a module, waiting on whatever last read it at `rests_at`
-  auto import(this const Texture& self, vir::Module& module, vir::Access rests_at) -> vir::ValueID;
-  // the same, with its contents discarded, for a module that overwrites every texel it reads
-  auto import_discarded(this const Texture& self, vir::Module& module, vir::Access rests_at) -> vir::ValueID;
-  auto clear(this const Texture& self, vir::ClearValue value, vir::Access rests_at) -> std::expected<void, VkResult>;
-  auto attachment_info(this const Texture& self) -> const vir::ImageAttachment& { return self.image; }
-
-  auto upload_mips(
-    this Texture&,
+  // both are queued on the render context, and later frames find the image at `rests_at`
+  auto clear(this Texture& self, const gir::ClearValue& value, gir::Access rests_at) -> void;
+  // tightly packed, every layer of a mip after the other. `generate_remaining` blits the mips past the given ones
+  auto upload(
+    this Texture& self,
     std::span<const std::span<const u8>> per_mip_pixels,
-    vir::Access release_as,
-    bool generate_remaining = false,
-    UploadBatch* batch = nullptr
+    gir::Access rests_at,
+    bool generate_remaining = false
   ) -> void;
-  auto upload(this Texture&, std::span<const u8> pixels, vir::Access release_as, bool generate_remaining = false)
+
+  auto upload(this Texture& self, std::span<const u8> pixels, gir::Access rests_at, bool generate_remaining = false)
     -> void;
 
-  auto set_name(std::string_view name, OX_THISCALL) -> void;
+  auto set_name(this const Texture& self, std::string_view name) -> void;
 
   auto view(this const Texture& self) -> TextureView;
-  auto get_extent() const -> vir::Extent3D { return image.extent; }
-  auto get_format() const -> vir::Format { return image.format; }
-  auto get_level_count() const -> u32 { return image.subresource_range.levelCount; }
-  auto is_srgb() const -> bool;
-  auto get_image_id() const -> ImageID;
-  auto get_view_id() const -> ImageViewID;
-  auto get_image_index() const -> u32;
-  auto get_view_index() const -> u32;
-  auto get_sampler_id() const -> SamplerID;
-  auto get_sampler_index() const -> u32;
+  auto view_index(this const Texture& self) -> u32;
 
-  operator bool() const { return image_id != ImageID::Invalid; }
+  operator bool() const { return !image.is_null(); }
 
-  static auto calculate_mip_count(const vir::Extent3D& extent) -> u32 {
-    return static_cast<u32>(log2f(static_cast<f32>(std::max(std::max(extent.width, extent.height), extent.depth)))) + 1;
+  static auto calculate_mip_count(const gir::Extent3D& extent) -> u32 {
+    return static_cast<u32>(log2f(static_cast<f32>(std::max({extent.width, extent.height, extent.depth})))) + 1;
   }
 };
-
 } // namespace ox

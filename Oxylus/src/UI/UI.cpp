@@ -4,7 +4,6 @@
 
 #include "Asset/AssetManager.hpp"
 #include "Core/App.hpp"
-#include "Render/Utils/TextureFormat.hpp"
 #include "UI/ImGuiRenderer.hpp"
 #include "UI/PayloadData.hpp"
 
@@ -219,7 +218,7 @@ bool UI::texture_property(
       // tooltip
       if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal | ImGuiHoveredFlags_NoSharedDelay)) {
         ImGui::BeginTooltip();
-        const auto txt_name = fmt::format("{}:{}", texture_asset->path, format_name(texture->get_format()));
+        const auto txt_name = fmt::format("{}:{}", texture_asset->path, gir::to_string(texture->image.format));
         ImGui::TextUnformatted(txt_name.c_str());
         ImGui::Spacing();
         ImGui::Image(App::mod<ImGuiRenderer>().add_image(texture->view()), {tooltip_size, tooltip_size});

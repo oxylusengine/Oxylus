@@ -131,7 +131,7 @@ target("Oxylus")
         "loguru",
         "simdjson",
         "rmlui",
-        "vir",
+        "gir",
         "zstd",
         {public = true})
 

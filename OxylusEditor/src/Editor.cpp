@@ -3,12 +3,11 @@
 #include <ImGuizmo.h>
 #include <algorithm>
 #include <filesystem>
+#include <gir/gir.hpp>
 #include <icons/IconsMaterialDesignIcons.h>
 #include <imgui.h>
 #include <imgui_internal.h>
 #include <implot.h>
-#include <vir/Program.hpp>
-#include <vir/RenderGraph.hpp>
 
 #include "Actions/ProjectActions.hpp"
 #include "Actions/SceneActions.hpp"
@@ -296,14 +295,9 @@ auto Editor::update(this Editor& self, const Timestep& timestep) -> void {
   auto& imgui_renderer = App::mod<ImGuiRenderer>();
   auto& window = App::get_window();
 
-  const auto frame = render_context.new_frame();
-  if (!frame) {
-    // a minimized window has no swapchain to draw into
-    if (frame.error() == VK_NOT_READY) {
-      return;
-    }
-
-    OX_LOG_FATAL("failed to start frame ({})", std::to_underlying(frame.error()));
+  auto module = render_context.begin_frame();
+  if (!module) {
+    return;
   }
 
   self.thumbnail_manager.update();
@@ -315,50 +309,19 @@ auto Editor::update(this Editor& self, const Timestep& timestep) -> void {
   ImGuizmo::SetImGuiContext(ImGui::GetCurrentContext());
   ImGuizmo::BeginFrame();
 
-  // panels render their scenes as they draw, each one ahead of this frame's UI on the same queue
-  self.render(*frame);
+  // panels record their scenes as they draw, ahead of the UI that shows them
+  self.render(*module);
 
   auto* scene = self.get_selected_scene();
   imgui_renderer.end_frame(scene ? &scene->renderer_cvar.system : nullptr);
 
-  // the UI over the swapchain image, recorded again only when the swapchain is replaced
-  if (!self.frame_program || self.frame_program_generation != frame->generation) {
-    self.frame_program.reset();
-
-    auto module = vir::Module{};
-    auto image = render_context.acquire_next_image(module);
-    image = module.clear(image, vir::ClearValue::rgba_f32(0.0f, 0.0f, 0.0f, 1.0f));
-    image = imgui_renderer.record(module, image, self.imgui_variables);
-    module.present(image);
-
-    auto compiled = render_context.compile(std::move(module));
-    if (!compiled) {
-      OX_LOG_ERROR("failed to compile the editor frame ({})", std::to_underlying(compiled.error()));
-      return;
-    }
-
-    self.frame_program = std::make_unique<vir::Program>(std::move(*compiled));
-    self.frame_program_generation = frame->generation;
-  }
-
-  imgui_renderer.bind(*self.frame_program, self.imgui_variables);
-  const auto ticket = render_context.execute(*self.frame_program);
-  if (!ticket) {
-    if (ticket.error() == VK_ERROR_OUT_OF_DATE_KHR) {
-      self.frame_program.reset();
-      render_context.handle_resize();
-      return;
-    }
-
-    OX_LOG_ERROR("failed to present the editor frame ({})", std::to_underlying(ticket.error()));
-    return;
-  }
-
-  // anything released this frame waits for everything the frame submitted
-  render_context.seal_retirements(*ticket);
+  const auto swapchain_image = render_context.acquire_next_image(*module);
+  module->clear(swapchain_image, gir::ClearValue::color(0.0f, 0.0f, 0.0f, 1.0f));
+  imgui_renderer.render(*module, swapchain_image);
+  render_context.end_frame(std::move(*module), swapchain_image);
 }
 
-auto Editor::render(this Editor& self, const SwapchainInfo& swapchain_info) -> void {
+auto Editor::render(this Editor& self, gir::Module& module) -> void {
   ZoneScoped;
 
   auto& job_man = App::get_job_manager();
@@ -418,10 +381,10 @@ auto Editor::render(this Editor& self, const SwapchainInfo& swapchain_info) -> v
       self.main_viewport_panel.update_dockspace();
     }
 
-    self.main_viewport_panel.on_render(swapchain_info);
+    self.main_viewport_panel.on_render(module);
 
     if (!self.main_viewport_panel.is_fullscreen()) {
-      self.editor_panel_registry.render_all(swapchain_info);
+      self.editor_panel_registry.render_all(module);
     }
 
     self.draw_menubar();
@@ -459,7 +422,7 @@ void Editor::reset(this Editor& self) {
 auto Editor::new_scene(this Editor& self) -> EditorScene* {
   ZoneScoped;
 
-  App::get_rendercontext().wait();
+  App::get_rendercontext().wait_idle();
 
   const auto scene_id = self.scene_manager.new_scene();
   self.scene_manager.load_default_scene(scene_id);

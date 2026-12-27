@@ -8,7 +8,7 @@
 struct ImFont;
 
 namespace ox {
-class Texture;
+struct Texture;
 
 namespace Gruvbox {
 constexpr auto dark0_hardest = ImColor(20, 20, 20, 255);

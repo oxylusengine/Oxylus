@@ -208,7 +208,7 @@ auto MainViewportPanel::add_viewport(this MainViewportPanel& self) -> ViewportPa
   return viewport.get();
 }
 
-void MainViewportPanel::on_render(this MainViewportPanel& self, const SwapchainInfo& swapchain_info) {
+void MainViewportPanel::on_render(this MainViewportPanel& self, gir::Module& module) {
   if (self.on_begin(ImGuiWindowFlags_MenuBar)) {
     auto viewport_size = ImGui::GetContentRegionAvail();
     auto& style = ImGui::GetStyle();
@@ -241,7 +241,7 @@ void MainViewportPanel::on_render(this MainViewportPanel& self, const SwapchainI
     }
 
     for (const auto& panel : self.viewport_panels) {
-      panel->on_render(swapchain_info);
+      panel->on_render(module);
     }
   }
 

@@ -4,6 +4,7 @@
 #include <ankerl/unordered_dense.h>
 #include <atomic>
 #include <cmath>
+#include <expected>
 #include <fastgltf/core.hpp>
 #include <fastgltf/tools.hpp>
 #include <fastgltf/types.hpp>
@@ -24,9 +25,15 @@
 #include "AnimationCompiler.hpp"
 #include "GltfBufferReader.hpp"
 #include "GltfElementTraits.hpp"
+#include "GltfUri.hpp"
 #include "Parallel.hpp"
 #include "Session.hpp"
+#include "SpecularGlossiness.hpp"
 #include "TextureCompiler.hpp"
+
+#if !FASTGLTF_ENABLE_DEPRECATED_EXT
+  #error "fastgltf-ox was built without deprecated_ext, run `xmake repo -u` and then `xmake f --check`"
+#endif
 
 namespace ox::rc {
 auto get_default_gltf_extensions() -> fastgltf::Extensions {
@@ -45,11 +52,45 @@ auto get_default_gltf_extensions() -> fastgltf::Extensions {
   extensions |= fastgltf::Extensions::KHR_materials_sheen;
   extensions |= fastgltf::Extensions::KHR_materials_unlit;
   extensions |= fastgltf::Extensions::KHR_materials_anisotropy;
+  extensions |= fastgltf::Extensions::KHR_materials_pbrSpecularGlossiness;
   extensions |= fastgltf::Extensions::EXT_meshopt_compression;
   extensions |= fastgltf::Extensions::EXT_texture_webp;
   extensions |= fastgltf::Extensions::MSFT_texture_dds;
 
   return extensions;
+}
+
+// parsed so a file that requires one still opens, but no material of ours can express them
+constexpr static auto INEXPRESSIBLE_EXTENSIONS = fastgltf::Extensions::KHR_materials_specular |
+                                                 fastgltf::Extensions::KHR_materials_iridescence |
+                                                 fastgltf::Extensions::KHR_materials_clearcoat |
+                                                 fastgltf::Extensions::KHR_materials_sheen |
+                                                 fastgltf::Extensions::KHR_materials_unlit |
+                                                 fastgltf::Extensions::KHR_materials_anisotropy;
+
+// a model that comes out wrong because of an extension looks like a broken import unless something names it
+static auto report_dropped_extensions(Session& session, const fastgltf::Asset& asset, const std::filesystem::path& path)
+  -> void {
+  const auto honoured = get_default_gltf_extensions() & ~INEXPRESSIBLE_EXTENSIONS;
+  auto dropped = std::string();
+  for (const auto& used : asset.extensionsUsed) {
+    const auto name = std::string_view(used);
+    const auto known = std::ranges::find(fastgltf::extensionStrings, name, [](const auto& entry) {
+      return entry.first;
+    });
+    if (known != fastgltf::extensionStrings.end() && fastgltf::hasBit(honoured, known->second)) {
+      continue;
+    }
+
+    dropped += dropped.empty() ? "" : ", ";
+    dropped += name;
+  }
+
+  if (!dropped.empty()) {
+    session.push_message(
+      fmt::format("'{}' uses glTF extensions that aren't supported and are ignored: {}.", path, dropped)
+    );
+  }
 }
 
 // no LoadExternalBuffers and no LoadExternalImages: fastgltf reads nothing but the json (and what the file itself
@@ -88,18 +129,108 @@ auto texture_index_of(const fastgltf::TextureInfo& info, usize texture_count) ->
   return static_cast<u32>(info.textureIndex);
 }
 
-auto gltf_material_to_material(Session& session, const fastgltf::Material& gltf_material, usize texture_count)
-  -> ModelData::Material {
+// a material whose specular/glossiness textures become an albedo and a metallic roughness texture of the model's own.
+// Conversion `i` fills texture slots `2i` and `2i + 1` after the glTF's, so a recook finds their UUIDs again
+struct TextureConversion {
+  // glTF textures, INVALID_INDEX for one the material doesn't have
+  u32 diffuse_texture_index = ModelData::INVALID_INDEX;
+  u32 specular_glossiness_texture_index = ModelData::INVALID_INDEX;
+  glm::vec3 diffuse_factor = {};
+  glm::vec3 specular_factor = {};
+  f32 glossiness_factor = 0.0f;
+
+  auto operator==(const TextureConversion&) const -> bool = default;
+};
+
+// null for a material that is read as metal/rough, because it is one or because its author put a textured metal/rough
+// version next to the specular/glossiness one, which beats converting
+static auto specular_glossiness_of(const fastgltf::Material& gltf_material)
+  -> const fastgltf::MaterialSpecularGlossiness* {
+  return gltf_material.pbrData.baseColorTexture.has_value() ? nullptr : gltf_material.specularGlossiness.get();
+}
+
+// the conversion a material needs, nullopt when factors can say the same and its diffuse texture can stay as it is
+static auto texture_conversion_of(const fastgltf::MaterialSpecularGlossiness& source, usize texture_count)
+  -> option<TextureConversion> {
+  auto conversion = TextureConversion{
+    .diffuse_factor = {source.diffuseFactor.x(), source.diffuseFactor.y(), source.diffuseFactor.z()},
+    .specular_factor = {source.specularFactor.x(), source.specularFactor.y(), source.specularFactor.z()},
+  };
+  if (source.diffuseTexture.has_value()) {
+    conversion.diffuse_texture_index = texture_index_of(source.diffuseTexture.value(), texture_count);
+  }
+  if (source.specularGlossinessTexture.has_value()) {
+    conversion.specular_glossiness_texture_index = texture_index_of(
+      source.specularGlossinessTexture.value(),
+      texture_count
+    );
+  }
+
+  if (conversion.specular_glossiness_texture_index != ModelData::INVALID_INDEX) {
+    conversion.glossiness_factor = source.glossinessFactor;
+    return conversion;
+  }
+
+  // one specular colour for the whole surface. How metallic it is still depends on the diffuse of each texel, unless it
+  // is too dark for any metal. The glossiness is a number, so it stays the material's roughness factor
+  if (conversion.diffuse_texture_index != ModelData::INVALID_INDEX && !is_dielectric(conversion.specular_factor)) {
+    return conversion;
+  }
+
+  return nullopt;
+}
+
+static auto apply_specular_glossiness(
+  const fastgltf::MaterialSpecularGlossiness& source,
+  usize texture_count,
+  std::vector<TextureConversion>& conversions,
+  ModelData::Material& material
+) -> void {
+  material.albedo_color[3] = source.diffuseFactor.w();
+  material.roughness_factor = 1.0f - source.glossinessFactor;
+
+  const auto conversion = texture_conversion_of(source, texture_count);
+  if (!conversion.has_value()) {
+    const auto converted = to_metallic_base_color(
+      {source.diffuseFactor.x(), source.diffuseFactor.y(), source.diffuseFactor.z()},
+      {source.specularFactor.x(), source.specularFactor.y(), source.specularFactor.z()}
+    );
+    material.albedo_color[0] = converted.base_color.r;
+    material.albedo_color[1] = converted.base_color.g;
+    material.albedo_color[2] = converted.base_color.b;
+    material.metallic_factor = converted.metallic;
+    if (source.diffuseTexture.has_value()) {
+      material.albedo_texture_index = texture_index_of(source.diffuseTexture.value(), texture_count);
+    }
+
+    return;
+  }
+
+  // materials that only differ in what isn't converted share the result
+  const auto found = std::ranges::find(conversions, *conversion);
+  const auto conversion_index = static_cast<usize>(found - conversions.begin());
+  if (found == conversions.end()) {
+    conversions.push_back(*conversion);
+  }
+
+  // the factors are in the texels now, all but the ones no texture went into
+  material.metallic_factor = 1.0f;
+  if (conversion->specular_glossiness_texture_index != ModelData::INVALID_INDEX) {
+    material.roughness_factor = 1.0f;
+  }
+
+  material.albedo_texture_index = static_cast<u32>(texture_count + conversion_index * 2);
+  material.metallic_roughness_texture_index = material.albedo_texture_index + 1;
+}
+
+auto gltf_material_to_material(
+  Session& session,
+  const fastgltf::Material& gltf_material,
+  usize texture_count,
+  std::vector<TextureConversion>& conversions
+) -> ModelData::Material {
   auto material = ModelData::Material{};
   material.name = std::string(gltf_material.name);
-
-  const auto& pbr = gltf_material.pbrData;
-  material.albedo_color[0] = pbr.baseColorFactor.x();
-  material.albedo_color[1] = pbr.baseColorFactor.y();
-  material.albedo_color[2] = pbr.baseColorFactor.z();
-  material.albedo_color[3] = pbr.baseColorFactor.w();
-  material.roughness_factor = pbr.roughnessFactor;
-  material.metallic_factor = pbr.metallicFactor;
 
   material.alpha_mode = gltf_alpha_mode_to_alpha_mode(gltf_material.alphaMode);
   material.alpha_cutoff = gltf_material.alphaCutoff;
@@ -119,13 +250,30 @@ auto gltf_material_to_material(Session& session, const fastgltf::Material& gltf_
     }
   };
 
-  if (pbr.baseColorTexture.has_value()) {
-    material.albedo_texture_index = texture_index_of(pbr.baseColorTexture.value(), texture_count);
-    resolve_uv_transform(pbr.baseColorTexture.value());
-  }
+  if (const auto* specular_glossiness = specular_glossiness_of(gltf_material)) {
+    apply_specular_glossiness(*specular_glossiness, texture_count, conversions, material);
+    if (specular_glossiness->diffuseTexture.has_value()) {
+      resolve_uv_transform(specular_glossiness->diffuseTexture.value());
+    } else if (specular_glossiness->specularGlossinessTexture.has_value()) {
+      resolve_uv_transform(specular_glossiness->specularGlossinessTexture.value());
+    }
+  } else {
+    const auto& pbr = gltf_material.pbrData;
+    material.albedo_color[0] = pbr.baseColorFactor.x();
+    material.albedo_color[1] = pbr.baseColorFactor.y();
+    material.albedo_color[2] = pbr.baseColorFactor.z();
+    material.albedo_color[3] = pbr.baseColorFactor.w();
+    material.roughness_factor = pbr.roughnessFactor;
+    material.metallic_factor = pbr.metallicFactor;
 
-  if (pbr.metallicRoughnessTexture.has_value()) {
-    material.metallic_roughness_texture_index = texture_index_of(pbr.metallicRoughnessTexture.value(), texture_count);
+    if (pbr.baseColorTexture.has_value()) {
+      material.albedo_texture_index = texture_index_of(pbr.baseColorTexture.value(), texture_count);
+      resolve_uv_transform(pbr.baseColorTexture.value());
+    }
+
+    if (pbr.metallicRoughnessTexture.has_value()) {
+      material.metallic_roughness_texture_index = texture_index_of(pbr.metallicRoughnessTexture.value(), texture_count);
+    }
   }
 
   if (gltf_material.normalTexture.has_value()) {
@@ -209,10 +357,18 @@ auto extract_texture_usages(const fastgltf::Asset& asset) -> ankerl::unordered_d
   };
 
   for (const auto& material : asset.materials) {
-    claim(material.pbrData.baseColorTexture, TextureUsage::Color);
+    if (const auto* specular_glossiness = specular_glossiness_of(material)) {
+      // what a conversion reads isn't in any slot, only what it writes is
+      if (!texture_conversion_of(*specular_glossiness, asset.textures.size()).has_value()) {
+        claim(specular_glossiness->diffuseTexture, TextureUsage::Color);
+      }
+    } else {
+      claim(material.pbrData.baseColorTexture, TextureUsage::Color);
+      claim(material.pbrData.metallicRoughnessTexture, TextureUsage::Linear);
+    }
+
     claim(material.emissiveTexture, TextureUsage::Color);
     claim(material.normalTexture, TextureUsage::Normal);
-    claim(material.pbrData.metallicRoughnessTexture, TextureUsage::Linear);
     claim(material.occlusionTexture, TextureUsage::Mask);
 
     if (material.clearcoat) {
@@ -303,6 +459,138 @@ auto compile_gltf_texture(
 
   compiled.kind = CompiledTexture::Kind::Compiled;
   compiled.data = std::move(data.value());
+}
+
+// an encoded image, and the file it is mapped from when it isn't part of the glTF
+struct GltfImage {
+  File file = {};
+  std::span<const u8> bytes = {};
+};
+
+// `file` stays unopened and `bytes` empty for INVALID_INDEX
+static auto open_gltf_image(
+  const fastgltf::Asset& asset,
+  const GltfBufferFiles& buffer_files,
+  const std::filesystem::path& gltf_path,
+  u32 texture_index
+) -> std::expected<GltfImage, std::string> {
+  ZoneScoped;
+
+  auto result = GltfImage{};
+  if (texture_index == ModelData::INVALID_INDEX) {
+    return result;
+  }
+
+  // a glTF's own image is a PNG or JPEG, the ones its extensions add are smaller versions of it that lost more
+  const auto& texture = asset.textures[texture_index];
+  const auto image_index = texture.imageIndex.has_value() ? option<usize>(texture.imageIndex.value())
+                                                          : get_effective_image_index(texture);
+  if (!image_index.has_value() || *image_index >= asset.images.size()) {
+    return std::unexpected(fmt::format("Texture {} of '{}' has no image.", texture_index, gltf_path));
+  }
+
+  const auto& image = asset.images[*image_index];
+  const auto* uri = std::get_if<fastgltf::sources::URI>(&image.data);
+  if (!uri) {
+    result.bytes = gltf_image_bytes(buffer_files, asset, image);
+    if (result.bytes.empty()) {
+      return std::unexpected(fmt::format("Image {} of '{}' has no bytes.", *image_index, gltf_path));
+    }
+
+    return result;
+  }
+
+  const auto path = gltf_uri_path(gltf_path.parent_path(), uri->uri.string());
+  // checked first, `File` logs every failed open
+  auto exists_error = std::error_code{};
+  if (!uri->uri.isLocalPath() || !std::filesystem::is_regular_file(path, exists_error)) {
+    return std::unexpected(
+      fmt::format("Image {} of '{}' names '{}', which doesn't exist.", *image_index, gltf_path, uri->uri.string())
+    );
+  }
+
+  result.file = File(path, FileAccess::Read);
+  const auto* mapped = result.file ? static_cast<const u8*>(result.file.map()) : nullptr;
+  if (!mapped) {
+    return std::unexpected(fmt::format("Couldn't map image '{}'.", path));
+  }
+
+  result.bytes = std::span(mapped, result.file.size);
+
+  return result;
+}
+
+// both images of a conversion, mapped but not decoded
+struct ConversionSource {
+  GltfImage diffuse = {};
+  GltfImage specular_glossiness = {};
+  SpecularGlossinessImages images = {};
+};
+
+static auto open_conversion_source(
+  const fastgltf::Asset& asset,
+  const GltfBufferFiles& buffer_files,
+  const std::filesystem::path& gltf_path,
+  const TextureConversion& conversion
+) -> std::expected<ConversionSource, std::string> {
+  auto diffuse = open_gltf_image(asset, buffer_files, gltf_path, conversion.diffuse_texture_index);
+  if (!diffuse.has_value()) {
+    return std::unexpected(std::move(diffuse.error()));
+  }
+
+  auto specular = open_gltf_image(asset, buffer_files, gltf_path, conversion.specular_glossiness_texture_index);
+  if (!specular.has_value()) {
+    return std::unexpected(std::move(specular.error()));
+  }
+
+  auto source = ConversionSource{.diffuse = std::move(*diffuse), .specular_glossiness = std::move(*specular)};
+  source.images = {
+    .diffuse = source.diffuse.bytes,
+    .specular_glossiness = source.specular_glossiness.bytes,
+    .diffuse_factor = conversion.diffuse_factor,
+    .specular_factor = conversion.specular_factor,
+    .glossiness_factor = conversion.glossiness_factor,
+  };
+
+  return source;
+}
+
+// fills the two texture slots a conversion owns, so any number of them run at once
+static auto compile_texture_conversion(
+  Session& session,
+  const fastgltf::Asset& asset,
+  const GltfBufferFiles& buffer_files,
+  const std::filesystem::path& gltf_path,
+  const TextureConversion& conversion,
+  std::string_view name,
+  std::span<ModelData::Texture, 2> entries,
+  std::span<CompiledTexture, 2> compiled
+) -> void {
+  ZoneScoped;
+
+  const auto source = open_conversion_source(asset, buffer_files, gltf_path, conversion);
+  if (!source.has_value()) {
+    session.push_error(source.error());
+    return;
+  }
+
+  auto converted = convert_specular_glossiness(session, source->images, name);
+  if (!converted.has_value()) {
+    return;
+  }
+
+  entries[0] = {.name = converted->albedo.name, .is_srgb = true};
+  compiled[0] = {
+    .kind = CompiledTexture::Kind::Compiled,
+    .data = std::move(converted->albedo),
+    .usage = TextureUsage::Color,
+  };
+  entries[1] = {.name = converted->metallic_roughness.name, .is_srgb = false};
+  compiled[1] = {
+    .kind = CompiledTexture::Kind::Compiled,
+    .data = std::move(converted->metallic_roughness),
+    .usage = TextureUsage::Linear,
+  };
 }
 
 auto compile_gltf_lights(const fastgltf::Asset& asset, ModelData& model) -> void {
@@ -684,12 +972,13 @@ static auto pending_mesh_shape(const fastgltf::Asset& asset, const PendingMesh& 
   return shape;
 }
 
-// takes `estimate` bytes of the session's mesh budget, and waits while the meshes in flight leave too little of it.
-// Nothing in flight always passes, so a mesh bigger than the whole budget runs alone instead of never
-static auto reserve_mesh_memory(Session& session, u64 estimate) -> void {
+// takes `estimate` bytes of the session's memory budget, and waits while the meshes and texture conversions in flight
+// leave too little of it. Nothing in flight always passes, so one bigger than the whole budget runs alone instead of
+// never
+static auto reserve_cook_memory(Session& session, u64 estimate) -> void {
   ZoneScoped;
 
-  auto& in_flight = session->mesh_bytes_in_flight;
+  auto& in_flight = session->cook_bytes_in_flight;
   const auto budget = session->memory_budget;
   auto current = in_flight.load(std::memory_order_acquire);
   while (true) {
@@ -717,13 +1006,13 @@ static auto reserve_mesh_memory(Session& session, u64 estimate) -> void {
 // hands back whatever `charge` holds of the budget above `bytes`, and wakes the dispatcher that may be waiting for
 // it. A mesh's charge is taken whole before it is dispatched and only ever shrinks after that, so a mesh in flight
 // never waits for memory and the ones in flight can always finish
-static auto shrink_mesh_charge(Session& session, u64& charge, u64 bytes) -> void {
+static auto shrink_cook_charge(Session& session, u64& charge, u64 bytes) -> void {
   if (bytes >= charge) {
     return;
   }
 
-  session->mesh_bytes_in_flight.fetch_sub(charge - bytes, std::memory_order_release);
-  session->mesh_bytes_in_flight.notify_all();
+  session->cook_bytes_in_flight.fetch_sub(charge - bytes, std::memory_order_release);
+  session->cook_bytes_in_flight.notify_all();
   charge = bytes;
 }
 
@@ -795,7 +1084,7 @@ static auto drain_mesh_stream(MeshStream& stream) -> void {
 
     // the mesh is written and its chunks are gone, which were the last of its share of the budget
     slot.chunks = {};
-    shrink_mesh_charge(stream.session, slot.charge, 0);
+    shrink_cook_charge(stream.session, slot.charge, 0);
   }
 }
 
@@ -821,13 +1110,13 @@ static auto stream_pending_mesh(
   if (!stream.has_failed.load(std::memory_order_relaxed)) {
     auto& mesh = stream.model.meshes[mesh_index];
     build_pending_mesh(stream.session, asset, buffer_files, pending, skin, mesh, [&stream, &charge](u64 bytes) {
-      shrink_mesh_charge(stream.session, charge, bytes);
+      shrink_cook_charge(stream.session, charge, bytes);
     });
 
     // the blob and the collision positions, and the chunks they are compressed into one after another, each in a
     // buffer that is a little over the size of what goes into it
     const auto mesh_bytes = mesh.blob.size() + mesh.collision_positions.size() * sizeof(f32);
-    shrink_mesh_charge(stream.session, charge, mesh_bytes * 2 + mesh_bytes / 128 + 4096);
+    shrink_cook_charge(stream.session, charge, mesh_bytes * 2 + mesh_bytes / 128 + 4096);
 
     auto compressed = stream.writer.compress_mesh(mesh, true);
     if (compressed) {
@@ -840,7 +1129,7 @@ static auto stream_pending_mesh(
   }
 
   // nothing but the chunks is left, and a mesh that was skipped or failed holds nothing at all
-  shrink_mesh_charge(stream.session, charge, has_chunks ? chunks.stored_bytes() : 0_u64);
+  shrink_cook_charge(stream.session, charge, has_chunks ? chunks.stored_bytes() : 0_u64);
 
   {
     auto lock = std::unique_lock(stream.mutex);
@@ -900,9 +1189,12 @@ auto compile_model(Session& session, const ModelCompileRequest& request) -> opti
   model.name = request.name.empty() ? request.path.filename().string() : request.name;
   model.default_scene_index = static_cast<u32>(default_scene_index);
 
+  report_dropped_extensions(session, asset, request.path);
+
+  auto conversions = std::vector<TextureConversion>();
   model.materials.reserve(asset.materials.size());
   for (const auto& gltf_material : asset.materials) {
-    model.materials.push_back(gltf_material_to_material(session, gltf_material, asset.textures.size()));
+    model.materials.push_back(gltf_material_to_material(session, gltf_material, asset.textures.size(), conversions));
   }
 
   compile_gltf_lights(asset, model);
@@ -934,10 +1226,14 @@ auto compile_model(Session& session, const ModelCompileRequest& request) -> opti
   const auto pending_meshes = flatten_gltf_nodes(session, asset, joint_nodes, model);
 
   const auto texture_usages = extract_texture_usages(asset);
+  auto converted_textures = ankerl::unordered_dense::set<usize>();
+  for (const auto& conversion : conversions) {
+    converted_textures.insert({conversion.diffuse_texture_index, conversion.specular_glossiness_texture_index});
+  }
 
   // sized up front and filled by index, so the jobs below never touch a growing vector
-  model.textures.resize(asset.textures.size());
-  result.textures.resize(asset.textures.size());
+  model.textures.resize(asset.textures.size() + conversions.size() * 2);
+  result.textures.resize(model.textures.size());
   model.meshes.resize(pending_meshes.size());
   // one slot per glTF animation, so a clip that resamples to nothing leaves a `frame_count == 0`
   // hole rather than shifting every UUID the sidecar has recorded after it
@@ -975,8 +1271,13 @@ auto compile_model(Session& session, const ModelCompileRequest& request) -> opti
     auto scope = ParallelScope(session->job_manager);
 
     for (auto texture_index = 0_sz; texture_index < asset.textures.size(); texture_index++) {
-      // a texture no material reads is most likely colour
       const auto usage_it = texture_usages.find(texture_index);
+      // nothing samples what only a conversion reads, so its slot stays empty instead of being cooked and loaded
+      if (usage_it == texture_usages.end() && converted_textures.contains(texture_index)) {
+        continue;
+      }
+
+      // a texture no material reads is most likely colour
       const auto usage = usage_it != texture_usages.end() ? usage_it->second : TextureUsage::Color;
       scope.dispatch([&session, &asset, &buffer_files, &model, &result, texture_index, usage] {
         compile_gltf_texture(
@@ -992,12 +1293,36 @@ auto compile_model(Session& session, const ModelCompileRequest& request) -> opti
       });
     }
 
+    for (auto conversion_index = 0_sz; conversion_index < conversions.size(); conversion_index++) {
+      const auto& conversion = conversions[conversion_index];
+      // a source that doesn't open is reported by the job, it only costs nothing here
+      const auto source = open_conversion_source(asset, buffer_files.value(), request.path, conversion);
+      const auto estimate = source.has_value() ? estimate_conversion_memory(source->images) : 0_u64;
+      reserve_cook_memory(session, estimate);
+      scope.dispatch([&, conversion_index, estimate] {
+        const auto first_slot = asset.textures.size() + conversion_index * 2;
+        compile_texture_conversion(
+          session,
+          asset,
+          buffer_files.value(),
+          request.path,
+          conversions[conversion_index],
+          fmt::format("{}_material_textures_{}", model.name, conversion_index),
+          std::span(model.textures).subspan(first_slot).first<2>(),
+          std::span(result.textures).subspan(first_slot).first<2>()
+        );
+
+        auto charge = estimate;
+        shrink_cook_charge(session, charge, 0);
+      });
+    }
+
     for (auto slot_index = 0_sz; slot_index < dispatch_order.size(); slot_index++) {
       const auto mesh_index = dispatch_order[slot_index];
       if (stream.has_value()) {
         // the dispatcher is what waits for room, a job never does, so the jobs in flight can always finish
         const auto estimate = estimates[mesh_index];
-        reserve_mesh_memory(session, estimate);
+        reserve_cook_memory(session, estimate);
         stream->slots[slot_index].mesh_index = mesh_index;
         scope.dispatch(
           [&stream, &asset, &buffer_files, &pending_meshes, &skin_binding, mesh_index, slot_index, estimate] {

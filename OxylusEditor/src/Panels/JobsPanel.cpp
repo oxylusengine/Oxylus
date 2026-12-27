@@ -249,7 +249,7 @@ JobsPanel::JobsPanel() : EditorPanelState("Jobs", ICON_MDI_COGS, false) {
   window_center_at_appear = true;
 }
 
-auto JobsPanel::on_render(this JobsPanel& self, const SwapchainInfo&) -> void {
+auto JobsPanel::on_render(this JobsPanel& self, gir::Module&) -> void {
   ZoneScoped;
   memory::ScopedStack stack;
 

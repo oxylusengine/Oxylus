@@ -33,3 +33,8 @@ func vs_main(u32 vertex_index : SV_VertexID) -> ForwardVertex {
 func fs_main(ForwardVertex input, bool is_front_face : SV_IsFrontFace) -> ForwardOutput {
     return shade_transparent(input, is_front_face, push);
 }
+
+[[shader("fragment")]]
+func fs_split(ForwardVertex input, bool is_front_face : SV_IsFrontFace) -> SplitForwardOutput {
+    return split_by_refractor(shade_transparent(input, is_front_face, push), input.position);
+}

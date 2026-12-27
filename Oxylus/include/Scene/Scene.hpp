@@ -150,6 +150,11 @@ struct AnimationInstance {
   f32 influence_radius = 0.0f;
   // model-space and conservative: bone positions inflated by the widest bone influence
   GPU::MeshBounds bounds = {};
+  // of the pose its meshes were last drawn in, empty until they were in any but the one they were made in
+  option<GPU::MeshBounds> drawn_bounds = nullopt;
+  // its bones in `Scene::drawn_skinning_transforms`, none before the first time they were drawn
+  u32 drawn_bone_offset = 0;
+  u32 drawn_bone_count = 0;
   // advanced since the last prepare_render, so anything skinned from it has to be re-uploaded and
   // re-skinned
   bool advanced = false;
@@ -227,7 +232,7 @@ public:
   std::vector<GPU::TransformID> dirty_transforms = {};
   // `previous_world` is only corrected after the renderer has already uploaded, so the corrected
   // value has to be re-uploaded the frame after a transform goes dirty. Without this a transform
-  // that is created and never touched again keeps a zero `previous_world` on the GPU forever.
+  // that moves once and is never touched again keeps moving on the GPU forever.
   std::vector<GPU::TransformID> previously_dirty_transforms = {};
   std::vector<flecs::entity_t> pending_transform_entities = {};
   std::vector<MeshInstanceID> dirty_mesh_instances = {};
@@ -249,6 +254,8 @@ public:
   SlotMap<AnimationInstance, AnimationInstanceID> animation_instances = {};
   ankerl::unordered_dense::map<flecs::entity, AnimationInstanceID> entity_to_animation_instance_map = {};
   std::vector<GPU::SkinningTransform> skinning_transforms = {};
+  // what they were in the last frame that was drawn, and where. Motion vectors start there
+  std::vector<GPU::SkinningTransform> drawn_skinning_transforms = {};
   // the instances whose pose changes this frame, kept to reuse its storage
   std::vector<AnimationInstance*> animation_evaluation_queue = {};
   u32 skinned_vertex_total = 0;
@@ -258,7 +265,6 @@ public:
   std::vector<GPU::Mesh> gpu_meshes = {};
   std::vector<GPUMeshSource> gpu_mesh_sources = {};
   // parallel to `gpu_meshes`, and unlike the rest of these it is refreshed every frame
-  std::vector<u64> gpu_mesh_blas_addresses = {};
   std::vector<GPU::MeshInstance> gpu_mesh_instances = {};
   // `mesh_instances` slot index to its entry in `gpu_mesh_instances`, ~0 for a free slot
   std::vector<u32> gpu_mesh_instance_index_by_slot = {};
@@ -275,8 +281,6 @@ public:
   // visibility ranges of removed instances, a rebuild packs them away
   u32 unused_meshlet_instance_count = 0;
   std::vector<SkinnedMeshInstance> skinned_mesh_instances = {};
-
-  SlotMap<GPU::Light, GPU::LightID> lights = {};
 
   SlotMap<CinematicInstance, CinematicInstanceID> cinematic_instances = {};
   ankerl::unordered_dense::map<flecs::entity, CinematicInstanceID> entity_to_cinematic_instance_map = {};
@@ -465,15 +469,18 @@ public:
   auto create_vehicle(this Scene& self, flecs::entity entity, VehicleComponent& component) -> void;
   auto destroy_vehicle(this Scene& self, VehicleComponent& component) -> void;
 
-  // renders into `target`, which the frame leaves at `vir::Access::FragmentSampled`
+  // records the scene over the whole of `target`, without its UI. nullopt when there is no camera to look through
   auto render(
     this Scene& self,
-    const vir::ImageAttachment& target,
+    gir::Module& module,
+    gir::ValueId target,
     glm::ivec2 viewport_origin,
     glm::ivec2 viewport_size,
     glm::ivec2 surface_size,
     bool keyboard_focused = true
-  ) -> std::expected<vir::SubmitTicket, VkResult>;
+  ) -> option<RenderedView>;
+  // the UI over what `render` drew, and over whatever was drawn on top of that
+  auto render_ui(this Scene& self, gir::Module& module, gir::ValueId target) -> void;
   auto get_renderer_instance() const -> RendererInstance* { return renderer_instance.get(); }
   auto get_rml_context(this const Scene& self) -> Rml::Context*;
   auto get_rml_context_name(this const Scene& self) -> std::string_view;
@@ -596,7 +603,6 @@ private:
 
     UUID material_uuid = {};
     UUID skeleton_uuid = {};
-    AABB aabb = {};
   };
 
   auto spawn_model_hierarchy(this Scene& self, const Model& model, PendingModelSpawn& spawn) -> flecs::entity;

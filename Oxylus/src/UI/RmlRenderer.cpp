@@ -4,11 +4,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
-#include <fmt/format.h>
+#include <gir/vulkan.hpp>
+#include <ranges>
 #include <span>
-#include <vir/Program.hpp>
-#include <vir/RenderGraph.hpp>
-#include <vir/Types.hpp>
 
 #include "Asset/AssetFile.hpp"
 #include "Asset/AssetManager.hpp"
@@ -23,19 +21,12 @@
 #include "Utils/Log.hpp"
 
 namespace ox {
-constexpr static auto MAX_RML_PROGRAMS = 8_sz;
 // geometry is a text run or a box, a few hundred bytes, so one page holds a whole UI's worth
 constexpr static auto RML_GEOMETRY_PAGE_SIZE = 1_u64 << 20;
 constexpr static auto RML_GEOMETRY_ALIGNMENT = 16_u64;
-constexpr static auto RML_LAYER_SAMPLES = vir::Samples::e4;
+constexpr static auto RML_LAYER_SAMPLES = gir::Samples::e4;
 // blur taps either side of the centre, a wider blur spaces them out instead
 constexpr static auto RML_MAX_BLUR_TAPS = 32.0f;
-
-struct RmlProgram {
-  vir::Program program;
-  vir::ValueID output = vir::ValueID::Invalid;
-  ankerl::svector<vir::ValueID, 4> saved_textures = {};
-};
 
 struct RmlDrawPush {
   f32 transform[16] = {};
@@ -47,6 +38,12 @@ struct RmlDrawPush {
   u32 sampler_index = 0;
   u32 is_texture_srgb = 0;
   u32 is_texture_premultiplied = 0;
+};
+
+struct RmlDraw {
+  gir::Rect2DSpec scissor = {};
+  u32 index_count = 0;
+  RmlDrawPush push = {};
 };
 
 struct RmlPassthroughPush {
@@ -75,52 +72,31 @@ struct RmlDropShadowPush {
   glm::vec2 uv_max = {};
 };
 
-// premultiplied alpha
-constexpr static auto RML_BLEND = vir::ColorBlendAttachmentState{
-  .is_blend_enabled = true,
-  .src_color_blend_factor = VK_BLEND_FACTOR_ONE,
-  .dst_color_blend_factor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
-  .color_blend_op = VK_BLEND_OP_ADD,
-  .src_alpha_blend_factor = VK_BLEND_FACTOR_ONE,
-  .dst_alpha_blend_factor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
-  .alpha_blend_op = VK_BLEND_OP_ADD,
-};
-constexpr static auto RML_REPLACE = vir::ColorBlendAttachmentState{.is_blend_enabled = false};
-
-static auto stencil_test_state(u8 reference) -> vir::StencilState {
-  const auto op = VkStencilOpState{
-    .failOp = VK_STENCIL_OP_KEEP,
-    .passOp = VK_STENCIL_OP_KEEP,
-    .depthFailOp = VK_STENCIL_OP_KEEP,
-    .compareOp = VK_COMPARE_OP_EQUAL,
-    .compareMask = 0xFF,
-    .writeMask = 0,
+static auto stencil_test_state(u8 reference) -> gir::StencilState {
+  const auto face = gir::StencilFaceState{
+    .compare_op = gir::CompareOp::Equal,
+    .compare_mask = 0xFF,
     .reference = reference,
   };
 
-  return {.is_test_enabled = true, .front = op, .back = op};
+  return {.is_test_enabled = true, .front = face, .back = face};
 }
 
-static auto stencil_write_state(RmlClipWrite write, u8 stencil) -> vir::StencilState {
+static auto stencil_write_state(RmlClipWrite write, u8 stencil) -> gir::StencilState {
   const auto is_increment = write == RmlClipWrite::Increment;
-  const auto op = VkStencilOpState{
-    .failOp = VK_STENCIL_OP_KEEP,
-    .passOp = is_increment ? VK_STENCIL_OP_INCREMENT_AND_CLAMP : VK_STENCIL_OP_REPLACE,
-    .depthFailOp = VK_STENCIL_OP_KEEP,
-    .compareOp = is_increment ? VK_COMPARE_OP_EQUAL : VK_COMPARE_OP_ALWAYS,
-    .compareMask = 0xFF,
-    .writeMask = 0xFF,
+  const auto face = gir::StencilFaceState{
+    .pass_op = is_increment ? gir::StencilOp::IncrementAndClamp : gir::StencilOp::Replace,
+    .compare_op = is_increment ? gir::CompareOp::Equal : gir::CompareOp::Always,
+    .compare_mask = 0xFF,
+    .write_mask = 0xFF,
     .reference = stencil,
   };
 
-  return {.is_test_enabled = true, .front = op, .back = op};
+  return {.is_test_enabled = true, .front = face, .back = face};
 }
 
-static auto to_rect(glm::ivec4 scissor) -> VkRect2D {
-  return {
-    .offset = {scissor.x, scissor.y},
-    .extent = {static_cast<u32>(scissor.z), static_cast<u32>(scissor.w)},
-  };
+static auto to_rect(glm::ivec4 scissor) -> gir::Rect2DSpec {
+  return gir::Rect2DSpec::absolute(scissor.x, scissor.y, static_cast<u32>(scissor.z), static_cast<u32>(scissor.w));
 }
 
 // half a texel inside the scissor, so bilinear taps never pull in what lies outside it
@@ -171,30 +147,22 @@ static auto is_same_gradients(std::span<const GPU::RmlGradient> lhs, std::span<c
   return lhs.size() == rhs.size() && std::memcmp(lhs.data(), rhs.data(), lhs.size_bytes()) == 0;
 }
 
-auto RmlSignatureHash::operator()(const std::vector<u32>& signature) const noexcept -> u64 {
-  return ankerl::unordered_dense::detail::wyhash::hash(signature.data(), signature.size() * sizeof(u32));
-}
-
 RmlRenderer::RmlRenderer() {
   ZoneScoped;
 
   const u8 white_pixel[] = {0xFF, 0xFF, 0xFF, 0xFF};
   this->white_texture = Texture::create({
-    .format = vir::Format::RGBA8Unorm,
+    .format = gir::Format::RGBA8Unorm,
     .extent = {1, 1, 1},
-    .usage = vir::ImageUsageFlags::Sampled,
+    .usage = gir::ImageUsage::Sampled,
   });
-  this->white_texture.upload(white_pixel, vir::Access::FragmentSampled);
-
-  // the scene binds it every frame, drawn into or not
-  this->begin_frame({1, 1});
+  this->white_texture.upload(white_pixel, gir::Access::FragmentSampled);
 }
 
 RmlRenderer::~RmlRenderer() {
-  // retired, so a program still in flight keeps reading them
   auto& context = App::get_rendercontext();
   for (const auto& page : this->geometry_pages) {
-    context.destroy_buffer(page->buffer);
+    context.free(page->buffer);
   }
 }
 
@@ -206,94 +174,80 @@ auto RmlRenderer::begin_frame(this RmlRenderer& self, glm::ivec2 extent) -> void
   self.current_transform = Rml::Matrix4f::Identity();
   self.collect_geometry(App::get_rendercontext());
 
-  const auto output_extent = vir::Extent3D{static_cast<u32>(extent.x), static_cast<u32>(extent.y), 1};
-  if (self.output && self.output.get_extent() == output_extent) {
+  const auto output_extent = gir::Extent3D{static_cast<u32>(extent.x), static_cast<u32>(extent.y), 1};
+  if (self.output && self.output.image.extent == output_extent) {
     return;
   }
 
   self.output = Texture::create({
-    .format = vir::Format::RGBA8Unorm,
+    .format = gir::Format::RGBA8Unorm,
     .extent = output_extent,
-    .usage = vir::ImageUsageFlags::Sampled | vir::ImageUsageFlags::ColorAttachment | vir::ImageUsageFlags::TransferDst,
+    .usage = gir::ImageUsage::Sampled | gir::ImageUsage::ColorAttachment | gir::ImageUsage::TransferDst,
   });
   self.output.set_name("rmlui output");
-  if (!self.output.clear(vir::ClearValue::rgba_f32(0.0f, 0.0f, 0.0f, 0.0f), vir::Access::FragmentSampled)) {
-    OX_LOG_ERROR("failed to clear the rmlui output");
-  }
+  // so it rests at the same access whether or not the frame that draws it runs
+  self.output.clear(gir::ClearValue::color(0.0f, 0.0f, 0.0f, 0.0f), gir::Access::FragmentSampled);
+  self.output_frame = 0;
 }
 
-auto RmlRenderer::render(this RmlRenderer& self, RenderContext& context) -> bool {
+auto RmlRenderer::render(this RmlRenderer& self, gir::Module& module, gir::ValueId target) -> void {
   ZoneScoped;
 
-  // a range released since the last program ran may still be read by it, and by nothing after
-  OX_DEFER(&) {
-    for (auto& retired : self.retired_ranges) {
-      if (!retired.is_sealed) {
-        retired.ticket = self.last_ticket;
-        retired.is_sealed = true;
-      }
+  const auto& plan = self.builder.plan;
+  if (plan != self.drawn || !is_same_gradients(self.frame_gradients, self.drawn_gradients)) {
+    self.drawn = plan;
+    self.drawn_gradients = self.frame_gradients;
+    self.output_frame = 0;
+  }
+
+  auto& render_context = App::get_rendercontext();
+  if (self.output_frame == render_context.last_dropped_frame) {
+    self.output_frame = 0;
+  }
+
+  if (!self.output || self.drawn.passes.empty()) {
+    return;
+  }
+
+  const auto output_image = module.import_image(self.output.image, self.output.access);
+  if (self.output_frame == 0) {
+    if (!self.draw_plan(module, output_image)) {
+      return;
     }
+
+    self.output_frame = render_context.num_frames;
+  }
+
+  struct CompositePush {
+    u32 is_target_srgb = 0;
   };
 
-  auto plan = std::move(self.builder.plan);
-  self.builder.plan = {};
-  const auto is_unchanged = self.is_output_current && plan == self.uploaded &&
-                            is_same_gradients(self.frame_gradients, self.uploaded_gradients);
-  if (is_unchanged) {
-    return false;
-  }
+  const auto target_info = module.image_info(target);
+  const auto scene_copy = module.transient_image({
+    .extent = target_info.extent,
+    .format = target_info.format,
+    .usage = gir::ImageUsage::Sampled | gir::ImageUsage::TransferDst,
+    .name = "rmlui scene",
+  });
+  module.copy_image(target, scene_copy);
+  module
+    .begin_rendering({
+      {target, gir::Access::ColorWrite},
+      {scene_copy, gir::Access::FragmentSampled},
+      {output_image, gir::Access::FragmentSampled},
+    })
+    .with_name("rmlui composite")
+    .bind_graphics_pipeline(render_context.pipeline("rmlui_composite"))
+    .set_viewport(0, gir::Rect2DSpec::framebuffer())
+    .set_scissor(0, gir::Rect2DSpec::framebuffer())
+    .bind_image(0, 0, scene_copy)
+    .bind_image(0, 1, output_image)
+    .bind_sampler(0, 2, render_context.sampler_handle(LinearSamplerClamped))
+    .push_constants(CompositePush{.is_target_srgb = is_srgb_format(target_info.format) ? 1_u32 : 0_u32})
+    .draw(3, 1)
+    .end_rendering();
 
-  self.uploaded = std::move(plan);
-  std::swap(self.uploaded_gradients, self.frame_gradients);
-  self.is_visible = false;
-  self.is_output_current = false;
-
-  const auto& uploaded = self.uploaded;
-  if (uploaded.passes.empty() || uploaded.extent.x <= 0 || uploaded.extent.y <= 0) {
-    // nothing is composited, so there is nothing to keep
-    self.is_output_current = true;
-    return false;
-  }
-
-  if (!self.uploaded_gradients.empty()) {
-    auto gradients = context.upload_frame_buffer(
-      std::span(reinterpret_cast<const u8*>(self.uploaded_gradients.data()), ox::size_bytes(self.uploaded_gradients)),
-      "rmlui gradients"
-    );
-    if (!gradients) {
-      OX_LOG_ERROR("failed to stage the rmlui gradients");
-      return false;
-    }
-
-    self.gradient_buffer = *gradients;
-  }
-
-  auto* program = self.program_for(context);
-  if (!program) {
-    return false;
-  }
-
-  program->program.set(program->output, self.output.attachment_info());
-  for (usize i = 0; i < program->saved_textures.size(); i++) {
-    const auto* texture = self.loaded_textures.slot(static_cast<RmlTextureID>(uploaded.saved_textures[i]));
-    if (!texture) {
-      OX_LOG_ERROR("rmlui saved a layer into a texture it already released");
-      return false;
-    }
-
-    program->program.set(program->saved_textures[i], texture->texture.attachment_info());
-  }
-
-  const auto ticket = context.execute(program->program);
-  if (!ticket) {
-    OX_LOG_ERROR("failed to render rmlui ({})", std::to_underlying(ticket.error()));
-    return false;
-  }
-
-  self.last_ticket = *ticket;
-  self.is_visible = true;
-  self.is_output_current = true;
-  return true;
+  render_context.leave_at(output_image, gir::Access::FragmentSampled);
 }
 
 auto RmlRenderer::geometry_page(this RmlRenderer& self, RenderContext& context, u64 size) -> RmlGeometryPage* {
@@ -305,21 +259,21 @@ auto RmlRenderer::geometry_page(this RmlRenderer& self, RenderContext& context, 
 
   // geometry bigger than a page gets one of its own
   const auto capacity = std::max(size, RML_GEOMETRY_PAGE_SIZE);
-  const auto buffer_id = context.allocate_buffer({
+  const auto buffer = context.allocator().allocate_buffer({
     .size = capacity,
-    .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-    .location = vir::MemoryLocation::CpuToGpu,
+    .usage = gir::BufferUsage::Storage,
+    .location = gir::MemoryLocation::CpuToGpu,
     .alignment = RML_GEOMETRY_ALIGNMENT,
     .name = "rmlui geometry",
   });
-  if (!buffer_id) {
-    OX_LOG_ERROR("failed to allocate rmlui geometry ({})", std::to_underlying(buffer_id.error()));
+  if (!buffer) {
+    OX_LOG_ERROR("failed to allocate rmlui geometry ({})", gir::to_string(buffer.error()));
     return nullptr;
   }
 
   auto page = std::make_unique<RmlGeometryPage>();
-  page->buffer = *buffer_id;
-  page->address = context.buffer(*buffer_id).device_address;
+  page->buffer = *buffer;
+  page->address = context.device_address(*buffer);
   page->ranges.reset(capacity);
   return self.geometry_pages.emplace_back(std::move(page)).get();
 }
@@ -327,8 +281,14 @@ auto RmlRenderer::geometry_page(this RmlRenderer& self, RenderContext& context, 
 auto RmlRenderer::collect_geometry(this RmlRenderer& self, RenderContext& context) -> void {
   ZoneScoped;
 
-  std::erase_if(self.retired_ranges, [&context](const RetiredRange& retired) {
-    if (!retired.is_sealed || (retired.ticket && !context.is_retired(*retired.ticket))) {
+  // between frames, so the last one submitted is the last that can read what RmlUi released since
+  const auto last_frame = context.frame_context->last_sync_point().value_or(gir::SyncPoint{});
+  std::erase_if(self.retired_ranges, [&context, last_frame](RetiredRange& retired) {
+    if (!retired.last_use) {
+      retired.last_use = last_frame;
+    }
+
+    if (!context.is_reached(*retired.last_use)) {
       return false;
     }
 
@@ -348,531 +308,385 @@ auto RmlRenderer::collect_geometry(this RmlRenderer& self, RenderContext& contex
       return false;
     }
 
-    context.destroy_buffer(page->buffer);
+    context.free(page->buffer);
     return true;
   });
 }
 
-auto RmlRenderer::program_for(this RmlRenderer& self, RenderContext& context) -> RmlProgram* {
+auto RmlRenderer::draw_plan(this RmlRenderer& self, gir::Module& module, gir::ValueId output_image) -> bool {
   ZoneScoped;
 
-  self.uploaded.signature(self.signature);
-  if (const auto it = self.programs.find(self.signature); it != self.programs.end()) {
-    const auto order = std::ranges::find(self.program_order, self.signature);
-    std::rotate(order, order + 1, self.program_order.end());
-    return it->second.get();
+  auto& context = App::get_rendercontext();
+  const auto& plan = self.drawn;
+  const auto size = glm::vec2(plan.extent);
+  const auto extent = gir::Extent3D{static_cast<u32>(plan.extent.x), static_cast<u32>(plan.extent.y), 1};
+  const auto linear_sampler = context.sampler_handle(LinearSamplerClamped);
+  const auto sampler_index = SlotMap_decode_id(context.sampler(LinearSamplerClamped)).index;
+
+  // the host wrote geometry and gradients before the submit, which makes them visible to the whole frame, so neither is
+  // declared to the passes that read them by address
+  auto gradient_address = 0_u64;
+  if (!self.drawn_gradients.empty()) {
+    const auto gradients = context.frame_context->frame_allocator()
+                             .upload(gir::BufferUsage::Storage, self.drawn_gradients, "rmlui gradients");
+    if (!gradients) {
+      OX_LOG_ERROR("failed to upload the rmlui gradients ({})", gir::to_string(gradients.error()));
+      return false;
+    }
+
+    gradient_address = context.device_address(*gradients);
   }
 
-  auto program = std::make_unique<RmlProgram>();
-  auto module = vir::Module{};
-  self.record_program(module, context, *program);
-  auto compiled = context.compile(std::move(module));
-  if (!compiled) {
-    OX_LOG_ERROR("failed to compile the rmlui program ({})", std::to_underlying(compiled.error()));
-    return nullptr;
+  auto saved = ankerl::svector<gir::ValueId, 4>{};
+  for (const auto handle : plan.saved_textures) {
+    auto* texture = self.loaded_textures.slot(static_cast<RmlTextureID>(handle));
+    if (!texture) {
+      OX_LOG_ERROR("rmlui saved a layer into a texture it already released");
+      return false;
+    }
+
+    saved.push_back(module.import_image(texture->texture.image, texture->texture.access));
   }
 
-  program->program = std::move(*compiled);
-  auto* result = self.programs.emplace(self.signature, std::move(program)).first->second.get();
-  self.program_order.push_back(self.signature);
-  if (self.program_order.size() > MAX_RML_PROGRAMS) {
-    self.programs.erase(self.program_order.front());
-    self.program_order.erase(self.program_order.begin());
-  }
-
-  return result;
-}
-
-auto RmlRenderer::draw_callback(this RmlRenderer& self, const u32 pass_index, const u32 sampler_index)
-  -> std::function<void(vir::Recorder&)> {
-  return [&self, pass_index, sampler_index](vir::Recorder& recorder) -> void {
-    const auto& plan = self.uploaded;
-    const auto& pass = plan.passes[pass_index];
-    const auto projection = rml_projection(static_cast<f32>(plan.extent.x), static_cast<f32>(plan.extent.y));
-
+  // resolved here rather than while the frame is submitted, a scene stopped until then takes this renderer with it
+  const auto projection = rml_projection(size.x, size.y);
+  const auto draw_commands = [&](const RmlPass& pass) {
+    auto draws = std::vector<RmlDraw>();
+    draws.reserve(pass.draw_count);
     for (const auto& cmd : std::span(plan.draws).subspan(pass.first_draw, pass.draw_count)) {
-      recorder.set_scissor_absolute(to_rect(cmd.scissor));
-
       const auto* texture = cmd.texture ? self.loaded_textures.slot(static_cast<RmlTextureID>(cmd.texture)) : nullptr;
-      auto push = RmlDrawPush{
+      auto& draw = draws.emplace_back();
+      draw.scissor = to_rect(cmd.scissor);
+      draw.index_count = cmd.index_count;
+      draw.push = {
         .vertices = cmd.vertices,
         .indices = cmd.indices,
-        .gradient = cmd.gradient ? self.gradient_buffer.device_address + *cmd.gradient * sizeof(GPU::RmlGradient)
-                                 : 0_u64,
+        .gradient = cmd.gradient ? gradient_address + *cmd.gradient * sizeof(GPU::RmlGradient) : 0_u64,
         .translation = {cmd.translation.x, cmd.translation.y},
-        .image_index = (texture ? texture->texture : self.white_texture).get_view_index(),
+        .image_index = (texture ? texture->texture : self.white_texture).view_index(),
         .sampler_index = sampler_index,
-        .is_texture_srgb = texture && texture->texture.is_srgb() ? 1_u32 : 0_u32,
+        .is_texture_srgb = texture && is_srgb_format(texture->texture.image.format) ? 1_u32 : 0_u32,
         .is_texture_premultiplied = texture && texture->is_premultiplied ? 1_u32 : 0_u32,
       };
       const auto transform = projection * cmd.transform;
-      std::memcpy(push.transform, transform.data(), sizeof(push.transform));
-      // the vertex shader reads the indices itself, so a draw needs no index buffer of its own bound
-      recorder.push_constants(push).draw(cmd.index_count, 1);
+      std::memcpy(draw.push.transform, transform.data(), sizeof(draw.push.transform));
     }
+
+    return [recorded = std::move(draws)](gir::Recorder& recorder) -> void {
+      for (const auto& draw : recorded) {
+        // the vertex shader reads the indices itself, so a draw needs no index buffer of its own bound
+        recorder.set_scissor(0, draw.scissor).push_constants(draw.push).draw(draw.index_count, 1);
+      }
+    };
   };
-}
 
-auto RmlRenderer::record_program(
-  this RmlRenderer& self, vir::Module& module, RenderContext& context, RmlProgram& program
-) -> void {
-  ZoneScoped;
+  auto layers = ankerl::svector<gir::ValueId, 8>(plan.layer_count, gir::ValueId::Invalid);
+  layers[0] = module.transient_image({
+    .extent = extent,
+    .format = gir::Format::RGBA8Unorm,
+    .usage = gir::ImageUsage::ColorAttachment | gir::ImageUsage::TransferSrc | gir::ImageUsage::TransferDst,
+    .samples = RML_LAYER_SAMPLES,
+    .name = "rmlui layer",
+  });
+  module.clear(layers[0], gir::ClearValue::color(0.0f, 0.0f, 0.0f, 0.0f));
 
-  const auto& plan = self.uploaded;
-  const auto extent = vir::Extent3D{static_cast<u32>(plan.extent.x), static_cast<u32>(plan.extent.y), 1};
-  const auto linear_sampler = context.cached_sampler_handle(LinearSamplerClamped);
-  const auto sampler_index = SlotMap_decode_id(context.cached_sampler({
-                                                 .mag_filter = VK_FILTER_LINEAR,
-                                                 .min_filter = VK_FILTER_LINEAR,
-                                                 .mipmap_mode = VK_SAMPLER_MIPMAP_MODE_LINEAR,
-                                                 .address_mode_u = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-                                                 .address_mode_v = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-                                                 .address_mode_w = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-                                               }))
-                               .index;
-
-  program.output = module.declare_image_var("rmlui output", vir::Format::RGBA8Unorm, vir::Access::FragmentSampled);
-  auto saved = ankerl::svector<vir::ValueID, 4>{};
-  for (usize i = 0; i < plan.saved_textures.size(); i++) {
-    const auto name = fmt::format("rmlui saved texture {}", i);
-    program.saved_textures.push_back(
-      module.declare_image_var(name, vir::Format::RGBA8Unorm, vir::Access::FragmentSampled)
-    );
-    saved.push_back(program.saved_textures.back());
-  }
-
-  auto layers = ankerl::svector<vir::ValueID, 8>(plan.layer_count, vir::ValueID::Invalid);
-  layers[0] = module.clear(
-    module.transient_image({
-      .extent = extent,
-      .format = vir::Format::RGBA8Unorm,
-      .samples = RML_LAYER_SAMPLES,
-      .name = "rmlui layer",
-    }),
-    vir::ClearValue::rgba_f32(0.0f, 0.0f, 0.0f, 0.0f)
-  );
-
-  auto stencil = vir::ValueID::Invalid;
+  auto stencil = gir::ValueId::Invalid;
   if (plan.uses_stencil) {
-    stencil = module.clear(
-      module.transient_image({
-        .extent = extent,
-        .format = vir::Format::D32SfloatS8Uint,
-        .samples = RML_LAYER_SAMPLES,
-        .name = "rmlui clip mask",
-      }),
-      vir::ClearValue::depth_stencil(0.0f, 0)
-    );
+    stencil = module.transient_image({
+      .extent = extent,
+      .format = gir::Format::D32FloatS8Uint,
+      .usage = gir::ImageUsage::DepthStencilAttachment | gir::ImageUsage::TransferDst,
+      .samples = RML_LAYER_SAMPLES,
+      .name = "rmlui clip mask",
+    });
+    module.clear(stencil, gir::ClearValue::depth_stencil(0.0f, 0));
   }
 
-  auto masks = ankerl::svector<vir::ValueID, 2>(plan.mask_count, vir::ValueID::Invalid);
+  auto masks = ankerl::svector<gir::ValueId, 2>(plan.mask_count, gir::ValueId::Invalid);
 
-  for (u32 pass_index = 0; pass_index < plan.passes.size(); pass_index++) {
-    const auto& pass = plan.passes[pass_index];
+  for (const auto& pass : plan.passes) {
     const auto layer = static_cast<usize>(pass.layer);
 
     switch (pass.kind) {
       case RmlPassKind::Draw: {
-        auto accesses = ankerl::svector<vir::ResourceAccess, 8>{{layers[layer], vir::Access::ColorRW}};
+        auto accesses = ankerl::svector<gir::ResourceAccess, 8>{{layers[layer], gir::Access::ColorRW}};
         if (pass.stencil != 0) {
-          accesses.push_back({stencil, vir::Access::DepthStencilRead});
+          accesses.push_back({stencil, gir::Access::DepthStencilRead});
         }
 
         for (const auto slot : std::span(plan.texture_reads).subspan(pass.first_read, pass.read_count)) {
-          accesses.push_back({saved[static_cast<usize>(slot)], vir::Access::FragmentSampled});
+          accesses.push_back({saved[static_cast<usize>(slot)], gir::Access::FragmentSampled});
         }
 
-        const auto draws = module.declare_callback_var("rmlui draws", self.draw_callback(pass_index, sampler_index));
-        module.begin_rendering(std::span<const vir::ResourceAccess>(accesses.data(), accesses.size()))
-          .with_name("rmlui")
-          .bind_graphics_pipeline(context.pipeline("rmlui"))
-          .set_color_blend(0, RML_BLEND)
-          .set_viewport(0, vir::Rect2D::framebuffer())
-          .set_scissor(0, vir::Rect2D::framebuffer());
+        auto rendering = //
+          module.begin_rendering(accesses)
+            .with_name("rmlui")
+            .bind_graphics_pipeline(context.pipeline("rmlui"))
+            .set_color_blend(0, gir::BlendPreset::PremultipliedAlphaBlend)
+            .set_viewport(0, gir::Rect2DSpec::framebuffer())
+            .set_scissor(0, gir::Rect2DSpec::framebuffer());
         if (pass.stencil != 0) {
-          module.set_stencil(stencil_test_state(pass.stencil));
+          rendering.set_stencil(stencil_test_state(pass.stencil));
         }
 
-        const auto results = module.record_from(draws).end_rendering_values();
-        layers[layer] = results[0];
-        auto next = 1_sz;
-        if (pass.stencil != 0) {
-          stencil = results[next++];
-        }
-
-        for (const auto slot : std::span(plan.texture_reads).subspan(pass.first_read, pass.read_count)) {
-          saved[static_cast<usize>(slot)] = results[next++];
-        }
+        rendering.record(draw_commands(pass)).end_rendering();
       } break;
       case RmlPassKind::ClipClear: {
-        stencil = module.clear(stencil, vir::ClearValue::depth_stencil(0.0f, pass.stencil));
+        module.clear(stencil, gir::ClearValue::depth_stencil(0.0f, pass.stencil));
       } break;
       case RmlPassKind::ClipDraw: {
-        const auto draws = module.declare_callback_var("rmlui clip", self.draw_callback(pass_index, sampler_index));
-        stencil = module.begin_rendering({{stencil, vir::Access::DepthStencilRW}})
-                    .with_name("rmlui clip mask")
-                    .bind_graphics_pipeline(context.pipeline("rmlui_clip"))
-                    .set_stencil(stencil_write_state(pass.clip_write, pass.stencil))
-                    .set_viewport(0, vir::Rect2D::framebuffer())
-                    .set_scissor(0, vir::Rect2D::framebuffer())
-                    .record_from(draws)
-                    .end_rendering()[0];
+        module.begin_rendering({{stencil, gir::Access::DepthStencilRW}})
+          .with_name("rmlui clip mask")
+          .bind_graphics_pipeline(context.pipeline("rmlui_clip"))
+          .set_stencil(stencil_write_state(pass.clip_write, pass.stencil))
+          .set_viewport(0, gir::Rect2DSpec::framebuffer())
+          .set_scissor(0, gir::Rect2DSpec::framebuffer())
+          .record(draw_commands(pass))
+          .end_rendering();
       } break;
       case RmlPassKind::PushLayer: {
-        layers[layer] = module.clear(
-          module.transient_image({
-            .extent = extent,
-            .format = vir::Format::RGBA8Unorm,
-            .samples = RML_LAYER_SAMPLES,
-            .name = "rmlui layer",
-          }),
-          vir::ClearValue::rgba_f32(0.0f, 0.0f, 0.0f, 0.0f)
-        );
+        layers[layer] = module.transient_image({
+          .extent = extent,
+          .format = gir::Format::RGBA8Unorm,
+          .usage = gir::ImageUsage::ColorAttachment | gir::ImageUsage::TransferSrc | gir::ImageUsage::TransferDst,
+          .samples = RML_LAYER_SAMPLES,
+          .name = "rmlui layer",
+        });
+        module.clear(layers[layer], gir::ClearValue::color(0.0f, 0.0f, 0.0f, 0.0f));
       } break;
       case RmlPassKind::Composite: {
-        auto current = module.resolve(
-          layers[static_cast<usize>(pass.source)],
-          module.transient_image({.extent = extent, .format = vir::Format::RGBA8Unorm, .name = "rmlui filter source"})
-        );
+        const auto scissor = to_rect(pass.scissor);
+        auto current = module.transient_image({
+          .extent = extent,
+          .format = gir::Format::RGBA8Unorm,
+          .usage = gir::ImageUsage::Sampled | gir::ImageUsage::TransferDst,
+          .name = "rmlui filter source",
+        });
+        module.resolve(layers[static_cast<usize>(pass.source)], current);
 
-        for (u32 filter_index = pass.first_filter; filter_index < pass.first_filter + pass.filter_count;
-             filter_index++) {
-          const auto& filter = plan.filters[filter_index];
+        for (const auto& filter : std::span(plan.filters).subspan(pass.first_filter, pass.filter_count)) {
           switch (filter.kind) {
             case RmlFilterKind::Opacity: {
-              const auto body = module.declare_callback_var(
-                "rmlui opacity",
-                [&self, pass_index, filter_index](vir::Recorder& recorder) -> void {
-                  const auto& frame = self.uploaded;
-                  recorder.set_scissor_absolute(to_rect(frame.passes[pass_index].scissor));
-                  recorder.push_constants(RmlPassthroughPush{.factor = frame.filters[filter_index].value}).draw(3, 1);
-                }
-              );
-              current = module
-                          .begin_rendering(
-                            {{module.transient_image(
-                                {.extent = extent, .format = vir::Format::RGBA8Unorm, .name = "rmlui opacity"}
-                              ),
-                              vir::Access::ColorWrite},
-                             {current, vir::Access::FragmentSampled}}
-                          )
-                          .with_name("rmlui opacity")
-                          .bind_graphics_pipeline(context.pipeline("rmlui_passthrough"))
-                          .set_color_blend(0, RML_REPLACE)
-                          .set_viewport(0, vir::Rect2D::framebuffer())
-                          .set_scissor(0, vir::Rect2D::framebuffer())
-                          .bind_image(0, 0, current)
-                          .bind_sampler(0, 1, linear_sampler)
-                          .record_from(body)
-                          .end_rendering()[0];
+              const auto faded = module.transient_image({
+                .extent = extent,
+                .format = gir::Format::RGBA8Unorm,
+                .usage = gir::ImageUsage::ColorAttachment | gir::ImageUsage::Sampled,
+                .name = "rmlui opacity",
+              });
+              module.begin_rendering({{faded, gir::Access::ColorWrite}, {current, gir::Access::FragmentSampled}})
+                .with_name("rmlui opacity")
+                .bind_graphics_pipeline(context.pipeline("rmlui_passthrough"))
+                .set_color_blend(0, gir::BlendPreset::Off)
+                .set_viewport(0, gir::Rect2DSpec::framebuffer())
+                .set_scissor(0, scissor)
+                .bind_image(0, 0, current)
+                .bind_sampler(0, 1, linear_sampler)
+                .push_constants(RmlPassthroughPush{.factor = filter.value})
+                .draw(3, 1)
+                .end_rendering();
+              current = faded;
             } break;
             case RmlFilterKind::ColorMatrix: {
-              const auto body = module.declare_callback_var(
-                "rmlui color matrix",
-                [&self, pass_index, filter_index](vir::Recorder& recorder) -> void {
-                  const auto& frame = self.uploaded;
-                  auto push = RmlColorMatrixPush{};
-                  std::memcpy(push.color_matrix, frame.filters[filter_index].color_matrix.data(), sizeof(push));
-                  recorder.set_scissor_absolute(to_rect(frame.passes[pass_index].scissor));
-                  recorder.push_constants(push).draw(3, 1);
-                }
-              );
-              current = module
-                          .begin_rendering(
-                            {{module.transient_image(
-                                {.extent = extent, .format = vir::Format::RGBA8Unorm, .name = "rmlui color matrix"}
-                              ),
-                              vir::Access::ColorWrite},
-                             {current, vir::Access::FragmentSampled}}
-                          )
-                          .with_name("rmlui color matrix")
-                          .bind_graphics_pipeline(context.pipeline("rmlui_color_matrix"))
-                          .set_color_blend(0, RML_REPLACE)
-                          .set_viewport(0, vir::Rect2D::framebuffer())
-                          .set_scissor(0, vir::Rect2D::framebuffer())
-                          .bind_image(0, 0, current)
-                          .bind_sampler(0, 1, linear_sampler)
-                          .record_from(body)
-                          .end_rendering()[0];
+              auto push = RmlColorMatrixPush{};
+              std::memcpy(push.color_matrix, filter.color_matrix.data(), sizeof(push));
+
+              const auto recolored = module.transient_image({
+                .extent = extent,
+                .format = gir::Format::RGBA8Unorm,
+                .usage = gir::ImageUsage::ColorAttachment | gir::ImageUsage::Sampled,
+                .name = "rmlui color matrix",
+              });
+              module.begin_rendering({{recolored, gir::Access::ColorWrite}, {current, gir::Access::FragmentSampled}})
+                .with_name("rmlui color matrix")
+                .bind_graphics_pipeline(context.pipeline("rmlui_color_matrix"))
+                .set_color_blend(0, gir::BlendPreset::Off)
+                .set_viewport(0, gir::Rect2DSpec::framebuffer())
+                .set_scissor(0, scissor)
+                .bind_image(0, 0, current)
+                .bind_sampler(0, 1, linear_sampler)
+                .push_constants(push)
+                .draw(3, 1)
+                .end_rendering();
+              current = recolored;
             } break;
             case RmlFilterKind::MaskImage: {
               const auto mask = static_cast<usize>(filter.mask);
-              if (mask >= masks.size() || masks[mask] == vir::ValueID::Invalid) {
+              if (mask >= masks.size() || masks[mask] == gir::ValueId::Invalid) {
                 break;
               }
 
-              const auto body = module.declare_callback_var(
-                "rmlui mask",
-                [&self, pass_index](vir::Recorder& recorder) -> void {
-                  recorder.set_scissor_absolute(to_rect(self.uploaded.passes[pass_index].scissor));
-                  recorder.draw(3, 1);
-                }
-              );
-              const auto masked = module
-                                    .begin_rendering(
-                                      {{module.transient_image(
-                                          {.extent = extent, .format = vir::Format::RGBA8Unorm, .name = "rmlui masked"}
-                                        ),
-                                        vir::Access::ColorWrite},
-                                       {current, vir::Access::FragmentSampled},
-                                       {masks[mask], vir::Access::FragmentSampled}}
-                                    )
-                                    .with_name("rmlui mask")
-                                    .bind_graphics_pipeline(context.pipeline("rmlui_mask"))
-                                    .set_color_blend(0, RML_REPLACE)
-                                    .set_viewport(0, vir::Rect2D::framebuffer())
-                                    .set_scissor(0, vir::Rect2D::framebuffer())
-                                    .bind_image(0, 0, current)
-                                    .bind_image(0, 1, masks[mask])
-                                    .bind_sampler(0, 2, linear_sampler)
-                                    .record_from(body)
-                                    .end_rendering();
-              current = masked[0];
-              masks[mask] = masked[2];
+              const auto masked = module.transient_image({
+                .extent = extent,
+                .format = gir::Format::RGBA8Unorm,
+                .usage = gir::ImageUsage::ColorAttachment | gir::ImageUsage::Sampled,
+                .name = "rmlui masked",
+              });
+              module
+                .begin_rendering({
+                  {masked, gir::Access::ColorWrite},
+                  {current, gir::Access::FragmentSampled},
+                  {masks[mask], gir::Access::FragmentSampled},
+                })
+                .with_name("rmlui mask")
+                .bind_graphics_pipeline(context.pipeline("rmlui_mask"))
+                .set_color_blend(0, gir::BlendPreset::Off)
+                .set_viewport(0, gir::Rect2DSpec::framebuffer())
+                .set_scissor(0, scissor)
+                .bind_image(0, 0, current)
+                .bind_image(0, 1, masks[mask])
+                .bind_sampler(0, 2, linear_sampler)
+                .draw(3, 1)
+                .end_rendering();
+              current = masked;
             } break;
             case RmlFilterKind::Blur      :
             case RmlFilterKind::DropShadow: {
               const auto is_shadow = filter.kind == RmlFilterKind::DropShadow;
               const auto source = current;
-              auto blurred = source;
               if (is_shadow) {
-                const auto body = module.declare_callback_var(
-                  "rmlui drop shadow",
-                  [&self, pass_index, filter_index](vir::Recorder& recorder) -> void {
-                    const auto& frame = self.uploaded;
-                    const auto& scissor = frame.passes[pass_index].scissor;
-                    const auto& shadow = frame.filters[filter_index];
-                    const auto [uv_min, uv_max] = region_uv(scissor, frame.extent);
-                    recorder.set_scissor_absolute(to_rect(scissor));
-                    recorder
-                      .push_constants(
-                        RmlDropShadowPush{
-                          .color = shadow.color,
-                          .uv_offset = shadow.offset / glm::vec2(frame.extent),
-                          .uv_min = uv_min,
-                          .uv_max = uv_max,
-                        }
-                      )
-                      .draw(3, 1);
-                  }
-                );
-                blurred = module
-                            .begin_rendering(
-                              {{module.transient_image(
-                                  {.extent = extent, .format = vir::Format::RGBA8Unorm, .name = "rmlui drop shadow"}
-                                ),
-                                vir::Access::ColorWrite},
-                               {source, vir::Access::FragmentSampled}}
-                            )
-                            .with_name("rmlui drop shadow")
-                            .bind_graphics_pipeline(context.pipeline("rmlui_drop_shadow"))
-                            .set_color_blend(0, RML_REPLACE)
-                            .set_viewport(0, vir::Rect2D::framebuffer())
-                            .set_scissor(0, vir::Rect2D::framebuffer())
-                            .bind_image(0, 0, source)
-                            .bind_sampler(0, 1, linear_sampler)
-                            .record_from(body)
-                            .end_rendering()[0];
+                const auto [uv_min, uv_max] = region_uv(pass.scissor, plan.extent);
+                const auto shadow = module.transient_image({
+                  .extent = extent,
+                  .format = gir::Format::RGBA8Unorm,
+                  .usage = gir::ImageUsage::ColorAttachment | gir::ImageUsage::Sampled,
+                  .name = "rmlui drop shadow",
+                });
+                module.begin_rendering({{shadow, gir::Access::ColorWrite}, {source, gir::Access::FragmentSampled}})
+                  .with_name("rmlui drop shadow")
+                  .bind_graphics_pipeline(context.pipeline("rmlui_drop_shadow"))
+                  .set_color_blend(0, gir::BlendPreset::Off)
+                  .set_viewport(0, gir::Rect2DSpec::framebuffer())
+                  .set_scissor(0, scissor)
+                  .bind_image(0, 0, source)
+                  .bind_sampler(0, 1, linear_sampler)
+                  .push_constants(
+                    RmlDropShadowPush{
+                      .color = filter.color,
+                      .uv_offset = filter.offset / size,
+                      .uv_min = uv_min,
+                      .uv_max = uv_max,
+                    }
+                  )
+                  .draw(3, 1)
+                  .end_rendering();
+                current = shadow;
               }
 
               if (filter.is_blurred()) {
                 for (const auto direction : {glm::vec2(1.0f, 0.0f), glm::vec2(0.0f, 1.0f)}) {
-                  const auto body = module.declare_callback_var(
-                    "rmlui blur",
-                    [&self, pass_index, filter_index, direction](vir::Recorder& recorder) -> void {
-                      const auto& frame = self.uploaded;
-                      const auto& scissor = frame.passes[pass_index].scissor;
-                      recorder.set_scissor_absolute(to_rect(scissor));
-                      recorder
-                        .push_constants(blur_push(frame.filters[filter_index].value, direction, scissor, frame.extent))
-                        .draw(3, 1);
-                    }
-                  );
-                  blurred = module
-                              .begin_rendering(
-                                {{module.transient_image(
-                                    {.extent = extent, .format = vir::Format::RGBA8Unorm, .name = "rmlui blur"}
-                                  ),
-                                  vir::Access::ColorWrite},
-                                 {blurred, vir::Access::FragmentSampled}}
-                              )
-                              .with_name("rmlui blur")
-                              .bind_graphics_pipeline(context.pipeline("rmlui_blur"))
-                              .set_color_blend(0, RML_REPLACE)
-                              .set_viewport(0, vir::Rect2D::framebuffer())
-                              .set_scissor(0, vir::Rect2D::framebuffer())
-                              .bind_image(0, 0, blurred)
-                              .bind_sampler(0, 1, linear_sampler)
-                              .record_from(body)
-                              .end_rendering()[0];
+                  const auto blurred = module.transient_image({
+                    .extent = extent,
+                    .format = gir::Format::RGBA8Unorm,
+                    .usage = gir::ImageUsage::ColorAttachment | gir::ImageUsage::Sampled,
+                    .name = "rmlui blur",
+                  });
+                  module.begin_rendering({{blurred, gir::Access::ColorWrite}, {current, gir::Access::FragmentSampled}})
+                    .with_name("rmlui blur")
+                    .bind_graphics_pipeline(context.pipeline("rmlui_blur"))
+                    .set_color_blend(0, gir::BlendPreset::Off)
+                    .set_viewport(0, gir::Rect2DSpec::framebuffer())
+                    .set_scissor(0, scissor)
+                    .bind_image(0, 0, current)
+                    .bind_sampler(0, 1, linear_sampler)
+                    .push_constants(blur_push(filter.value, direction, pass.scissor, plan.extent))
+                    .draw(3, 1)
+                    .end_rendering();
+                  current = blurred;
                 }
               }
 
               if (is_shadow) {
                 // the element over its own shadow
-                const auto body = module.declare_callback_var(
-                  "rmlui drop shadow source",
-                  [&self, pass_index](vir::Recorder& recorder) -> void {
-                    recorder.set_scissor_absolute(to_rect(self.uploaded.passes[pass_index].scissor));
-                    recorder.push_constants(RmlPassthroughPush{}).draw(3, 1);
-                  }
-                );
-                blurred = module
-                            .begin_rendering({{blurred, vir::Access::ColorRW}, {source, vir::Access::FragmentSampled}})
-                            .with_name("rmlui drop shadow source")
-                            .bind_graphics_pipeline(context.pipeline("rmlui_passthrough"))
-                            .set_color_blend(0, RML_BLEND)
-                            .set_viewport(0, vir::Rect2D::framebuffer())
-                            .set_scissor(0, vir::Rect2D::framebuffer())
-                            .bind_image(0, 0, source)
-                            .bind_sampler(0, 1, linear_sampler)
-                            .record_from(body)
-                            .end_rendering()[0];
+                module.begin_rendering({{current, gir::Access::ColorRW}, {source, gir::Access::FragmentSampled}})
+                  .with_name("rmlui drop shadow source")
+                  .bind_graphics_pipeline(context.pipeline("rmlui_passthrough"))
+                  .set_color_blend(0, gir::BlendPreset::PremultipliedAlphaBlend)
+                  .set_viewport(0, gir::Rect2DSpec::framebuffer())
+                  .set_scissor(0, scissor)
+                  .bind_image(0, 0, source)
+                  .bind_sampler(0, 1, linear_sampler)
+                  .push_constants(RmlPassthroughPush{})
+                  .draw(3, 1)
+                  .end_rendering();
               }
-
-              current = blurred;
             } break;
           }
         }
 
-        const auto body = module.declare_callback_var(
-          "rmlui composite",
-          [&self, pass_index](vir::Recorder& recorder) -> void {
-            recorder.set_scissor_absolute(to_rect(self.uploaded.passes[pass_index].scissor));
-            recorder.push_constants(RmlPassthroughPush{}).draw(3, 1);
-          }
-        );
-        const auto destination = static_cast<usize>(pass.layer);
-        auto accesses = ankerl::svector<vir::ResourceAccess, 3>{
-          {layers[destination], vir::Access::ColorRW},
-          {current, vir::Access::FragmentSampled},
+        auto accesses = ankerl::svector<gir::ResourceAccess, 3>{
+          {layers[layer], gir::Access::ColorRW},
+          {current, gir::Access::FragmentSampled},
         };
         if (pass.stencil != 0) {
-          accesses.push_back({stencil, vir::Access::DepthStencilRead});
+          accesses.push_back({stencil, gir::Access::DepthStencilRead});
         }
 
-        module.begin_rendering(std::span<const vir::ResourceAccess>(accesses.data(), accesses.size()))
-          .with_name("rmlui composite layers")
-          .bind_graphics_pipeline(context.pipeline("rmlui_passthrough"))
-          .set_color_blend(0, pass.blend_mode == Rml::BlendMode::Replace ? RML_REPLACE : RML_BLEND)
-          .set_viewport(0, vir::Rect2D::framebuffer())
-          .set_scissor(0, vir::Rect2D::framebuffer())
-          .bind_image(0, 0, current)
-          .bind_sampler(0, 1, linear_sampler);
+        auto rendering = //
+          module.begin_rendering(accesses)
+            .with_name("rmlui composite layers")
+            .bind_graphics_pipeline(context.pipeline("rmlui_passthrough"))
+            .set_color_blend(
+              0,
+              pass.blend_mode == Rml::BlendMode::Replace ? gir::BlendPreset::Off
+                                                         : gir::BlendPreset::PremultipliedAlphaBlend
+            )
+            .set_viewport(0, gir::Rect2DSpec::framebuffer())
+            .set_scissor(0, scissor)
+            .bind_image(0, 0, current)
+            .bind_sampler(0, 1, linear_sampler);
         if (pass.stencil != 0) {
-          module.set_stencil(stencil_test_state(pass.stencil));
+          rendering.set_stencil(stencil_test_state(pass.stencil));
         }
 
-        const auto results = module.record_from(body).end_rendering_values();
-        layers[destination] = results[0];
-        if (pass.stencil != 0) {
-          stencil = results[2];
-        }
+        rendering.push_constants(RmlPassthroughPush{}).draw(3, 1).end_rendering();
       } break;
       case RmlPassKind::SaveTexture: {
-        const auto resolved = module.resolve(
-          layers[layer],
-          module.transient_image({.extent = extent, .format = vir::Format::RGBA8Unorm, .name = "rmlui saved layer"})
-        );
-        const auto body = module.declare_callback_var(
-          "rmlui save texture",
-          [&self, pass_index](vir::Recorder& recorder) -> void {
-            const auto& frame = self.uploaded;
-            const auto& scissor = frame.passes[pass_index].scissor;
-            const auto size = glm::vec2(frame.extent);
-            recorder
-              .push_constants(
-                RmlPassthroughPush{
-                  .uv_offset = glm::vec2(scissor.x, scissor.y) / size,
-                  .uv_scale = glm::vec2(scissor.z, scissor.w) / size,
-                }
-              )
-              .draw(3, 1);
-          }
-        );
-        const auto slot = static_cast<usize>(pass.saved_texture);
-        saved[slot] = module
-                        .begin_rendering(
-                          {{saved[slot], vir::Access::ColorWrite}, {resolved, vir::Access::FragmentSampled}}
-                        )
-                        .with_name("rmlui save texture")
-                        .bind_graphics_pipeline(context.pipeline("rmlui_passthrough"))
-                        .set_color_blend(0, RML_REPLACE)
-                        .set_viewport(0, vir::Rect2D::framebuffer())
-                        .set_scissor(0, vir::Rect2D::framebuffer())
-                        .bind_image(0, 0, resolved)
-                        .bind_sampler(0, 1, linear_sampler)
-                        .record_from(body)
-                        .end_rendering()[0];
+        const auto resolved = module.transient_image({
+          .extent = extent,
+          .format = gir::Format::RGBA8Unorm,
+          .usage = gir::ImageUsage::Sampled | gir::ImageUsage::TransferDst,
+          .name = "rmlui saved layer",
+        });
+        module.resolve(layers[layer], resolved);
+
+        const auto texture = saved[static_cast<usize>(pass.saved_texture)];
+        module.begin_rendering({{texture, gir::Access::ColorWrite}, {resolved, gir::Access::FragmentSampled}})
+          .with_name("rmlui save texture")
+          .bind_graphics_pipeline(context.pipeline("rmlui_passthrough"))
+          .set_color_blend(0, gir::BlendPreset::Off)
+          .set_viewport(0, gir::Rect2DSpec::framebuffer())
+          .set_scissor(0, gir::Rect2DSpec::framebuffer())
+          .bind_image(0, 0, resolved)
+          .bind_sampler(0, 1, linear_sampler)
+          .push_constants(
+            RmlPassthroughPush{
+              .uv_offset = glm::vec2(pass.scissor.x, pass.scissor.y) / size,
+              .uv_scale = glm::vec2(pass.scissor.z, pass.scissor.w) / size,
+            }
+          )
+          .draw(3, 1)
+          .end_rendering();
       } break;
       case RmlPassKind::SaveMask: {
-        masks[static_cast<usize>(pass.mask)] = module.resolve(
-          layers[layer],
-          module.transient_image({.extent = extent, .format = vir::Format::RGBA8Unorm, .name = "rmlui mask"})
-        );
+        const auto mask = module.transient_image({
+          .extent = extent,
+          .format = gir::Format::RGBA8Unorm,
+          .usage = gir::ImageUsage::Sampled | gir::ImageUsage::TransferDst,
+          .name = "rmlui mask",
+        });
+        module.resolve(layers[layer], mask);
+        masks[static_cast<usize>(pass.mask)] = mask;
       } break;
     }
   }
 
-  module.export_to(module.resolve(layers[0], program.output), vir::Access::FragmentSampled);
-  for (const auto texture : saved) {
-    module.export_to(texture, vir::Access::FragmentSampled);
+  module.resolve(layers[0], output_image);
+  for (const auto [handle, image] : std::views::zip(plan.saved_textures, saved)) {
+    context.leave_at(image, gir::Access::FragmentSampled);
+    self.loaded_textures.slot(static_cast<RmlTextureID>(handle))->texture.access = gir::Access::FragmentSampled;
   }
-}
 
-auto RmlRenderer::record_composite(
-  vir::Module& module,
-  RenderContext& render_context,
-  vir::ValueID target,
-  vir::Extent3D extent,
-  RmlCompositeVariables& variables
-) -> vir::ValueID {
-  ZoneScoped;
-
-  variables.image = module.declare_image_var("rmlui output", vir::Format::RGBA8Unorm, vir::Access::FragmentSampled);
-  variables.is_visible = module.declare_bool_var("rmlui visible", false);
-
-  const auto
-    target_format = module.image_format(target).value_or(std::pair{vir::Format::RGBA8Srgb, vir::Samples::e1}).first;
-  const auto is_target_srgb = to_unorm_format(target_format) != target_format;
-  const auto linear_sampler = render_context.cached_sampler_handle(LinearSamplerClamped);
-
-  struct CompositePush {
-    u32 is_target_srgb = 0;
-  };
-
-  return module.set_condition(
-    variables.is_visible,
-    [&](vir::Module& arm) -> vir::ValueID {
-      auto scene_copy = arm.transient_image({.extent = extent, .format = target_format, .name = "rmlui scene"});
-      scene_copy = arm.copy_image(target, scene_copy);
-
-      return arm
-        .begin_rendering(
-          {{target, vir::Access::ColorWrite},
-           {scene_copy, vir::Access::FragmentSampled},
-           {variables.image, vir::Access::FragmentSampled}}
-        )
-        .with_name("rmlui composite")
-        .bind_graphics_pipeline(render_context.pipeline("rmlui_composite"))
-        .set_viewport(0, vir::Rect2D::framebuffer())
-        .set_scissor(0, vir::Rect2D::framebuffer())
-        .bind_image(0, 0, scene_copy)
-        .bind_image(0, 1, variables.image)
-        .bind_sampler(0, 2, linear_sampler)
-        .push_constants(CompositePush{.is_target_srgb = is_target_srgb ? 1_u32 : 0_u32})
-        .draw(3, 1)
-        .end_rendering()[0];
-    },
-    [&](vir::Module&) -> vir::ValueID { return target; }
-  );
-}
-
-auto RmlRenderer::bind_composite(
-  this const RmlRenderer& self, vir::Program& program, const RmlCompositeVariables& variables
-) -> void {
-  program.set(variables.image, self.output.attachment_info());
-  program.set(variables.is_visible, self.is_visible);
+  return true;
 }
 
 auto RmlRenderer::stage_geometry(
@@ -913,16 +727,9 @@ auto RmlRenderer::CompileGeometry(Rml::Span<const Rml::Vertex> vertices, Rml::Sp
     return 0;
   }
 
-  const auto buffer = context.buffer(page->buffer);
-  const auto is_written =
-    buffer.write_bytes(*offset, std::span(reinterpret_cast<const u8*>(vertices.data()), vertex_bytes)) &&
-    buffer.write_bytes(*offset + vertex_bytes, std::span(reinterpret_cast<const u8*>(indices.data()), index_bytes)) &&
-    context.persistent->flush_buffer(buffer);
-  if (!is_written) {
-    OX_LOG_ERROR("failed to write rmlui geometry");
-    page->ranges.release({.offset = *offset, .size = size});
-    return 0;
-  }
+  auto* mapped = static_cast<u8*>(page->buffer.mapped) + *offset;
+  std::memcpy(mapped, vertices.data(), vertex_bytes);
+  std::memcpy(mapped + vertex_bytes, indices.data(), index_bytes);
 
   const auto id = this->compiled_geometries.create_slot({
     .page = page,
@@ -981,8 +788,8 @@ auto RmlRenderer::LoadTexture(Rml::Vector2i& texture_dimensions, const Rml::Stri
     return 0;
   }
 
-  texture_dimensions.x = texture.get_extent().width;
-  texture_dimensions.y = texture.get_extent().height;
+  texture_dimensions.x = texture.image.extent.width;
+  texture_dimensions.y = texture.image.extent.height;
 
   auto id = this->loaded_textures.create_slot({.texture = std::move(texture)});
   return static_cast<Rml::TextureHandle>(id);
@@ -994,11 +801,11 @@ auto RmlRenderer::GenerateTexture(Rml::Span<const Rml::byte> source, Rml::Vector
 
   // already premultiplied, uploaded as it is rather than divided back out and multiplied again in the shader
   auto texture = Texture::create({
-    .format = vir::Format::RGBA8Unorm,
+    .format = gir::Format::RGBA8Unorm,
     .extent = {static_cast<u32>(source_dimensions.x), static_cast<u32>(source_dimensions.y), 1_u32},
-    .usage = vir::ImageUsageFlags::Sampled,
+    .usage = gir::ImageUsage::Sampled,
   });
-  texture.upload(std::span(source.data(), source.size()), vir::Access::FragmentSampled);
+  texture.upload(std::span(source.data(), source.size()), gir::Access::FragmentSampled);
 
   auto id = this->loaded_textures.create_slot({.texture = std::move(texture), .is_premultiplied = true});
   return static_cast<Rml::TextureHandle>(id);
@@ -1071,15 +878,12 @@ auto RmlRenderer::SaveLayerAsTexture() -> Rml::TextureHandle {
   }
 
   auto texture = Texture::create({
-    .format = vir::Format::RGBA8Unorm,
+    .format = gir::Format::RGBA8Unorm,
     .extent = {static_cast<u32>(scissor.z), static_cast<u32>(scissor.w), 1},
-    .usage = vir::ImageUsageFlags::Sampled | vir::ImageUsageFlags::ColorAttachment | vir::ImageUsageFlags::TransferDst,
+    .usage = gir::ImageUsage::Sampled | gir::ImageUsage::ColorAttachment | gir::ImageUsage::TransferDst,
   });
-  // the program that draws into it expects it at rest
-  if (!texture.clear(vir::ClearValue::rgba_f32(0.0f, 0.0f, 0.0f, 0.0f), vir::Access::FragmentSampled)) {
-    OX_LOG_ERROR("failed to clear a texture for rmlui to save a layer into");
-    return 0;
-  }
+  // a plan that never runs leaves it unwritten, and RmlUi may still draw it
+  texture.clear(gir::ClearValue::color(0.0f, 0.0f, 0.0f, 0.0f), gir::Access::FragmentSampled);
 
   const auto handle = static_cast<Rml::TextureHandle>(
     this->loaded_textures.create_slot({.texture = std::move(texture), .is_premultiplied = true})

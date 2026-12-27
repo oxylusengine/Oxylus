@@ -5,9 +5,18 @@ import scene;
 [[vk::binding(0)]] StructuredBuffer<Mesh> meshes;
 [[vk::binding(1)]] StructuredBuffer<MeshInstance> mesh_instances;
 [[vk::binding(2)]] StructuredBuffer<SkinningTransform> skinning_transforms;
-[[vk::binding(3)]] RWStructuredBuffer<u32x2> skinned_positions;
-[[vk::binding(4)]] RWStructuredBuffer<u32> skinned_normals;
-[[vk::binding(5)]] StructuredBuffer<SkinJob> skin_jobs;
+[[vk::binding(3)]] StructuredBuffer<SkinningTransform> previous_skinning_transforms;
+[[vk::binding(4)]] RWStructuredBuffer<u32x2> skinned_positions;
+[[vk::binding(5)]] RWStructuredBuffer<u32> skinned_normals;
+[[vk::binding(6)]] RWStructuredBuffer<u32x2> previous_skinned_positions;
+[[vk::binding(7)]] StructuredBuffer<SkinJob> skin_jobs;
+
+func pack_position(f32x3 position) -> u32x2 {
+    return u32x2(
+        u32(com::quantize_half(position.x)) | (u32(com::quantize_half(position.y)) << 16),
+        u32(com::quantize_half(position.z))
+    );
+}
 
 [[shader("compute")]]
 [[numthreads(SKIN_GROUP_SIZE, 1, 1)]]
@@ -46,6 +55,8 @@ func cs_main(u32x3 group_id: SV_GroupID, u32x3 local_id: SV_GroupThreadID, unifo
 
     var position = f32x3(0.0);
     var normal = f32x3(0.0);
+    var previous_position = f32x3(0.0);
+    let has_moved = job.previous_bone_offset != ~0u;
 
     [unroll]
     for (u32 i = 0; i < 4; ++i) {
@@ -59,15 +70,18 @@ func cs_main(u32x3 group_id: SV_GroupID, u32x3 local_id: SV_GroupThreadID, unifo
         let bone = skinning_transforms[job.bone_offset + joint];
         position += bone.transform_point(bind_position) * weight;
         normal += bone.transform_normal(bind_normal) * weight;
+        if (has_moved) {
+            let previous_bone = previous_skinning_transforms[job.previous_bone_offset + joint];
+            previous_position += previous_bone.transform_point(bind_position) * weight;
+        }
     }
 
     normal = normalize(normal);
 
     let out_index = job.vertex_offset + vertex_index;
-    skinned_positions[out_index] = u32x2(
-        u32(com::quantize_half(position.x)) | (u32(com::quantize_half(position.y)) << 16),
-        u32(com::quantize_half(position.z))
-    );
+    let packed_position = pack_position(position);
+    skinned_positions[out_index] = packed_position;
+    previous_skinned_positions[out_index] = has_moved ? pack_position(previous_position) : packed_position;
 
     // meshopt_quantizeSnorm rounds half away from zero, so a plain +0.5 bias would be off by one
     // for negative components and the skinned normals would not match the bind-pose encoding

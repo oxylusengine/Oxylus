@@ -26,7 +26,6 @@ typealias HiZMip = StorageImage2D<f32, ImageFormat::R32F>;
 [[vk::binding(14)]] HiZMip dst_mip_11;
 [[vk::binding(15)]] HiZMip dst_mip_12;
 
-[[vk::constant_id(0)]] const u32 is_pot = 0;
 [[vk::constant_id(1)]] const u32 src_width = 0;
 [[vk::constant_id(2)]] const u32 src_height = 0;
 [[vk::constant_id(3)]] const u32 reduce_max = 0;
@@ -122,13 +121,10 @@ func load_4x4(u32x2 p) -> f32x4x4 {
 }
 
 func load_mid(u32x2 texel) -> f32 {
-    u32x2 src_extent = u32x2(src_width, src_height);
-
-    if (is_pot == 0) {
-        texel = min(texel, src_extent >> 6);
-    }
-
-    return dst_mip_6.Load(texel);
+    // a hierarchy much wider than high runs out of rows first, and what is past the edge counts as the edge
+    var extent = u32x2(0);
+    dst_mip_6.GetDimensions(extent.x, extent.y);
+    return dst_mip_6.Load(min(texel, extent - 1));
 }
 
 func load_mid_2x2(u32x2 p) -> f32x4 {

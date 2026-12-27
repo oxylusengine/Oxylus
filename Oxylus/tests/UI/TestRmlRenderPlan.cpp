@@ -9,12 +9,6 @@ class RmlRenderPlanTest : public ::testing::Test {
 protected:
   void SetUp() override { builder.begin({800, 600}); }
 
-  auto signature() -> std::vector<u32> {
-    auto out = std::vector<u32>{};
-    builder.plan.signature(out);
-    return out;
-  }
-
   RmlPlanBuilder builder = {};
 };
 
@@ -113,39 +107,6 @@ TEST_F(RmlRenderPlanTest, DrawsDeclareTheTexturesSavedThisFrame) {
   EXPECT_EQ(last.draw_count, 3u);
   ASSERT_EQ(last.read_count, 1u);
   EXPECT_EQ(plan.texture_reads[last.first_read], slot);
-}
-
-TEST_F(RmlRenderPlanTest, OnlyTheStructureChangesTheSignature) {
-  const auto record = [](RmlPlanBuilder& frame, i32 draws, f32 sigma, glm::ivec4 scissor) -> std::vector<u32> {
-    frame.begin({800, 600});
-    frame.set_scissor_enabled(true);
-    frame.set_scissor(scissor);
-    for (i32 i = 0; i < draws; i++) {
-      frame.draw({.index_count = static_cast<u32>(i + 3)});
-    }
-
-    const auto layer = frame.push_layer();
-    frame.draw({});
-    const auto filters = std::vector{RmlFilter{.kind = RmlFilterKind::DropShadow, .value = sigma}};
-    frame.composite(layer, RmlLayerID::Base, Rml::BlendMode::Blend, filters);
-    frame.pop_layer();
-
-    auto out = std::vector<u32>{};
-    frame.plan.signature(out);
-    return out;
-  };
-
-  auto other = RmlPlanBuilder{};
-  const auto reference = record(builder, 2, 3.0f, {0, 0, 100, 100});
-  EXPECT_EQ(record(other, 5, 6.0f, {10, 20, 30, 40}), reference);
-  // under half a pixel the shadow isn't blurred, which drops passes
-  EXPECT_NE(record(other, 2, 0.25f, {0, 0, 100, 100}), reference);
-
-  other.begin({800, 601});
-  auto resized = std::vector<u32>{};
-  other.plan.signature(resized);
-  builder.begin({800, 600});
-  EXPECT_NE(resized, signature());
 }
 
 TEST(RmlRangeAllocatorTest, FillsTheFirstGapThatFitsAndMergesWhatComesBack) {

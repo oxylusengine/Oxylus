@@ -39,8 +39,10 @@ struct FragmentOutput {
 // screen space motion in render resolution pixels, pointing from this pixel back to where the
 // surface was last frame. built from the unjittered matrices so the upscaler gets jitter free
 // vectors, and oxylus ndc already runs +y down like texel space so neither axis is flipped
-func compute_velocity(f32x3 world_position, f32x3 object_position, in TransformPrevious transform_previous) -> f32x2 {
-    let previous_world_position = mul(transform_previous.previous_world, f32x4(object_position, 1.0)).xyz;
+func compute_velocity(
+    f32x3 world_position, f32x3 previous_object_position, in TransformPrevious transform_previous
+) -> f32x2 {
+    let previous_world_position = mul(transform_previous.previous_world, f32x4(previous_object_position, 1.0)).xyz;
     let current_clip = mul(params.camera.projection_view, f32x4(world_position, 1.0));
     let previous_clip = mul(params.camera.previous_projection_view, f32x4(previous_world_position, 1.0));
     if (current_clip.w <= 0.0 || previous_clip.w <= 0.0) {
@@ -77,7 +79,7 @@ func fs_main(VertexOutput input) -> FragmentOutput {
     // interpolated up front so the vertex positions are dead while the material samples. the transform is affine and
     // the weights sum to one, so the interpolated point moves like the three vertices
     let world_position = tri.interpolate_position(deriv.lambda);
-    let object_position = mul(deriv.lambda, tri.object_positions);
+    let previous_object_position = mul(deriv.lambda, tri.previous_object_positions);
     let decoded = decode_triangle_surface(tri, material, triangle, params.camera);
     let world_normal = decoded.triangle.world_normal;
     let surface = decoded.surface;
@@ -110,7 +112,7 @@ func fs_main(VertexOutput input) -> FragmentOutput {
     output.emission_color = target.emissive;
     output.metallic_roughness_color = f32x2(target.metallic, target.roughness);
     let transform_previous = params.transforms_previous[tri.transform_index];
-    output.velocity = compute_velocity(world_position, object_position, transform_previous);
+    output.velocity = compute_velocity(world_position, previous_object_position, transform_previous);
 
     return output;
 }

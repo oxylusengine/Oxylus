@@ -16,7 +16,7 @@ import passes.sssr.sssr_lib;
 [[vk::binding(8, 0)]] StructuredBuffer<Material> materials;
 [[vk::binding(9, 0)]] Texture2D<f32> depth_hierarchy;
 [[vk::binding(10, 0)]] Texture2D<f32x4> opaque_normal_image;
-[[vk::binding(11, 0)]] StorageImage2D<u32x4, ImageFormat::RGBA16UI> refractor_reflection;
+[[vk::image_format("rgba16ui")]] [[vk::binding(11, 0)]] StorageImage2D<u32x4, ImageFormat::RGBA16UI> refractor_reflection;
 
 [[shader("compute")]]
 [[numthreads(8, 8, 1)]]
@@ -59,7 +59,6 @@ func cs_main(u32x3 thread_id : SV_DispatchThreadID, uniform PBRLighting *lightin
     );
 
     bool valid_hit = false;
-    f32 last_surface_z = 1.0;
     let hit = sssr_hierarchical_raymarch(
         depth_hierarchy,
         f32x3(uv, z),
@@ -69,8 +68,7 @@ func cs_main(u32x3 thread_id : SV_DispatchThreadID, uniform PBRLighting *lightin
         0,
         settings.min_traversal_occupancy,
         settings.max_traversal_intersections,
-        valid_hit,
-        last_surface_z
+        valid_hit
     );
     if (!valid_hit) {
         return;

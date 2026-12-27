@@ -91,7 +91,6 @@ static constexpr auto COMPONENT_CATEGORY_ENTRIES = std::to_array<ComponentCatego
   {"ParticleSystemComponent", ComponentCategory::Rendering},
   {"LightComponent", ComponentCategory::Lighting},
   {"ContactShadows", ComponentCategory::Lighting},
-  {"ProbeVolumeComponent", ComponentCategory::Lighting},
   {"SkyComponent", ComponentCategory::Environment},
   {"AtmosphereComponent", ComponentCategory::Environment},
   {"TerrainComponent", ComponentCategory::Environment},
@@ -784,7 +783,7 @@ InspectorPanel::InspectorPanel() : EditorPanelState("Inspector", ICON_MDI_INFORM
   });
 }
 
-void InspectorPanel::on_render(this InspectorPanel& self, const SwapchainInfo& swapchain_info) {
+void InspectorPanel::on_render(this InspectorPanel& self, gir::Module& module) {
   auto& editor = App::mod<Editor>();
   self.scene_ = editor.get_selected_scene();
 

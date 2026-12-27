@@ -5,7 +5,6 @@
 #include <memory>
 #include <tracy/Tracy.hpp>
 #include <typeindex>
-#include <vir/Types.hpp>
 
 #include "Utils/Log.hpp"
 #include "Utils/Timestep.hpp"
@@ -20,9 +19,6 @@ concept Module = requires(T t) {
 
 template <typename T>
 concept ModuleHasUpdate = requires(T t, const Timestep& timestep) { t.update(timestep); };
-
-template <typename T>
-concept ModuleHasRender = requires(T t, vir::Extent3D extent, vir::Format format) { t.render(extent, format); };
 
 struct ModuleRegistry {
   using ModulePtr = std::unique_ptr<void, void (*)(void*)>;

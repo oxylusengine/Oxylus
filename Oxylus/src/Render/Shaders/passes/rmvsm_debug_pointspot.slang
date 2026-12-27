@@ -47,7 +47,7 @@ func fs_main(
     let pixel_pos = i32x3(i32x2(input.position.xy), 0);
     let depth = depth_image.Load(pixel_pos);
     if (depth == 0.0) {
-        return 1.0;
+        discard;
     }
 
     let world_position = camera.unproject_uv(input.tex_coord, depth);

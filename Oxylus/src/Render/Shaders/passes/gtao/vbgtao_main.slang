@@ -21,7 +21,6 @@ struct ShaderParameters {
     // Linear view space depth (positive, -view_z), mip chain built by vbgtao_prefilter.
     Texture2D<f32> prefiltered_depth;
     Texture2D<float4> normals;
-    Texture2D<u16> hilbert_noise;
     RWTexture2D<f32, 1, ImageFormat.R8> ambient_occlusion;
     RWTexture2D<u32, 1, ImageFormat.R32UI> depth_differences;
     SamplerState point_clamp_sampler;
@@ -36,9 +35,27 @@ f32 fast_acos(f32 inX) {
     return (inX >= 0) ? res : PI - res;
 }
 
-func load_noise(u32x2 coord, in Texture2D<u16> hilbert_noise, u32 noise_index) -> f32x2{
-    var index = (u32)hilbert_noise.Load(i32x3(coord % 64, 0)).r;
-    index += 288 * (noise_index % 64);
+// how far along a Hilbert curve through a 64x64 tile the pixel is, so close indices are close pixels
+func hilbert_index(u32x2 pixel) -> u32 {
+    constexpr let TILE_SIZE = 64u;
+
+    var pos = pixel % TILE_SIZE;
+    var index = 0u;
+    for (var size = TILE_SIZE / 2; size > 0; size /= 2) {
+        let is_right = (pos.x & size) != 0;
+        let is_lower = (pos.y & size) != 0;
+        index += size * size * ((is_right ? 3u : 0u) ^ (is_lower ? 1u : 0u));
+        if (!is_lower) {
+            pos = is_right ? TILE_SIZE - 1 - pos : pos;
+            pos = pos.yx;
+        }
+    }
+
+    return index;
+}
+
+func load_noise(u32x2 coord, u32 noise_index) -> f32x2 {
+    let index = hilbert_index(coord) + 288 * (noise_index % 64);
 
     // R2 sequence - see http://extremelearning.com.au/unreasonable-effectiveness-of-quasirandom-sequences/
     return f32x2(frac(0.5 + index * float2(0.75487766624669276005, 0.5698402909980532659114)));
@@ -107,7 +124,8 @@ func update_sectors(
     // ceil: Sample needs to at least touch a sector to activate it
     // round: Sample needs to cover at least half a sector to activate it
     // floor: Sample needs to cover the entire sector to activate it
-    let angle_horizon = u32(ceil(saturate(max_horizon - min_horizon) * f32(SECTOR_COUNT)));
+    // ceil would let the error of fast_acos occlude one sector of every flat surface
+    let angle_horizon = u32(round(saturate(max_horizon - min_horizon) * f32(SECTOR_COUNT)));
     if (angle_horizon == 0u) {
         // A shift by SECTOR_COUNT is undefined, and a zero width arc occludes nothing anyway.
         return bitmask;
@@ -178,7 +196,7 @@ func cs_main(
     let view_dir = normalize(-origin);
     let normal = load_normal_view_space(uv, params.camera, params.normals, params.point_clamp_sampler);
 
-    let noise = load_noise(pixel_coordinates, params.hilbert_noise, settings.noise_index);
+    let noise = load_noise(pixel_coordinates, settings.noise_index);
 
     // Project the world space effect radius into UV space. X and Y need their own projection scale,
     // otherwise the sampling disc ends up stretched by the aspect ratio.

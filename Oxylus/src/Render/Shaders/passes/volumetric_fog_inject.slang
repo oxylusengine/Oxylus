@@ -3,7 +3,6 @@ import gpu;
 import scene;
 import lighting;
 import fog;
-import ddgi;
 
 [[vk::constant_id(0)]] const u32 scene_flags = 0;
 [[vk::constant_id(1)]] const u32 has_directional_shadows = 0;
@@ -17,12 +16,8 @@ import ddgi;
 [[vk::binding(6, 0)]] Texture2D<f32> vsm_physical_pages;
 [[vk::binding(7, 0)]] Texture3D<f32x4> previous_history;
 [[vk::binding(8, 0)]] StorageImage3D<f32x4, ImageFormat::RGBA16F> history;
-[[vk::binding(9, 0)]] StructuredBuffer<ProbeVolume> probe_volumes;
-[[vk::binding(10, 0)]] StructuredBuffer<ProbeState> probe_states;
-[[vk::binding(11, 0)]] Texture2D<f32x4> irradiance_atlas;
-[[vk::binding(12, 0)]] Texture2D<f32x2> distance_atlas;
-[[vk::binding(13, 0)]] TextureCube<f32x4> sky_cubemap;
-[[vk::binding(14, 0)]] Texture2D<f32> tile_depth;
+[[vk::binding(9, 0)]] TextureCube<f32x4> sky_cubemap;
+[[vk::binding(10, 0)]] Texture2D<f32> tile_depth;
 
 // a negative extinction marks a froxel behind every visible surface, which is skipped
 static const f32 FROXEL_HIDDEN_EXTINCTION = -1.0;
@@ -34,12 +29,6 @@ struct InjectPush {
     VSMPointSpotView *vsm_pointspot_views;
     VirtualClipmap *vsm_clipmaps;
     FogVolume *fog_volumes;
-    // DDGIApplyPush, all zero when the frame has no probes
-    u32 probe_volume_count;
-    f32 ddgi_normal_bias;
-    f32 ddgi_view_bias;
-    f32 ddgi_intensity;
-    f32x3 ddgi_ambient_color;
 };
 [[vk::push_constant]] InjectPush push;
 
@@ -93,44 +82,16 @@ func load_previous_froxel(f32x3 previous_uvw, out f32x4 previous) -> bool {
     return true;
 }
 
-// the light arriving from every direction, which an isotropic medium scatters toward the eye. Probes record
+// the light arriving from every direction, which an isotropic medium scatters toward the eye. The cubemap has the
 // irradiance about a normal, so the two opposite hemispheres together stand in for the whole sphere
-func fog_ambient(f32x3 world_position, f32x3 ray, f32 view_distance) -> f32x3 {
-    var sky = params.sky_ambient;
-    if ((scene_flags & SceneFlags::HasAtmosphere) != 0) {
-        let up = sky_cubemap.SampleLevel(linear_clamp_sampler, f32x3(0.0, 1.0, 0.0), 0.0);
-        let down = sky_cubemap.SampleLevel(linear_clamp_sampler, f32x3(0.0, -1.0, 0.0), 0.0);
-        sky = 0.5 * (up.rgb * up.a + down.rgb * down.a) * params.horizon_darkening;
+func fog_ambient() -> f32x3 {
+    if ((scene_flags & SceneFlags::HasAtmosphere) == 0) {
+        return params.sky_ambient;
     }
 
-    if ((scene_flags & SceneFlags::HasDDGI) == 0 || push.probe_volume_count == 0) {
-        return sky;
-    }
-
-    ProbeSampleParams probe;
-    probe.world_position = world_position;
-    probe.view_direction = -ray;
-    probe.view_distance = view_distance;
-    probe.want_specular = false;
-    // a point in the air has no surface to push away from, only the camera's side to lean toward
-    probe.normal_bias = 0.0;
-    probe.view_bias = push.ddgi_view_bias;
-
-    var irradiance = f32x3(0.0);
-    var coverage = 0.0;
-    [ForceUnroll]
-    for (u32 side = 0; side < 2; side++) {
-        let normal = f32x3(0.0, side == 0 ? 1.0 : -1.0, 0.0);
-        probe.normal = normal;
-        probe.geometric_normal = normal;
-        probe.specular_direction = normal;
-        let probe_sample = sample_ddgi_irradiance(
-            probe_volumes, probe_states, push.probe_volume_count, irradiance_atlas, distance_atlas, linear_clamp_sampler, probe);
-        irradiance += 0.5 * probe_sample.irradiance;
-        coverage += 0.5 * probe_sample.coverage;
-    }
-
-    return lerp(sky, irradiance * push.ddgi_intensity, coverage);
+    let up = sky_cubemap.SampleLevel(linear_clamp_sampler, f32x3(0.0, 1.0, 0.0), 0.0);
+    let down = sky_cubemap.SampleLevel(linear_clamp_sampler, f32x3(0.0, -1.0, 0.0), 0.0);
+    return 0.5 * (up.rgb * up.a + down.rgb * down.a) * params.horizon_darkening;
 }
 
 // rgb is the light the medium adds per meter, a its extinction per meter, at one jittered spot in the froxel
@@ -149,10 +110,7 @@ func cs_main(u32x3 id : SV_DispatchThreadID) -> void {
     // the analytic fog past the froxels takes its ambient from here, so nothing steps where the froxels end. Blended
     // in place, the column's far end barely moves as the camera does
     if (id.z == params.grid_size.z - 1u) {
-        let far_depth = fog.volumetric_distance;
-        let far_position = camera_position + ray * (far_depth / max(dot(ray, camera.forward), 1e-4));
-        var far_ambient = fog_ambient(far_position, ray, length(far_position - camera_position)) * params.ambient_intensity *
-                          params.height_albedo;
+        var far_ambient = fog_ambient() * params.ambient_intensity * params.height_albedo;
         let far_texel = u32x3(id.xy, FROXEL_DEPTH_SLICES);
         if (params.is_history_valid != 0) {
             far_ambient = lerp(far_ambient, previous_history.Load(i32x4(i32x3(far_texel), 0)).rgb, params.history_weight);
@@ -217,8 +175,7 @@ func cs_main(u32x3 id : SV_DispatchThreadID) -> void {
             push.vsm_clipmaps
         );
 
-        let view_distance = length(world_position - camera_position);
-        var radiance = fog_ambient(world_position, ray, view_distance) * params.ambient_intensity;
+        var radiance = fog_ambient() * params.ambient_intensity;
         let has_directional_light = (scene_flags & SceneFlags::HasDirectionalLight) != 0;
         if (has_directional_light && any(params.sun_illuminance > 0.0)) {
             let visibility = lighting_directional_volume_visibility(

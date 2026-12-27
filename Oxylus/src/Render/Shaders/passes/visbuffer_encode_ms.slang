@@ -20,8 +20,10 @@ import meshlet;
 [[vk::binding(7)]] StructuredBuffer<Material> materials;
 [[vk::binding(8)]] StorageImage2D<u32, ImageFormat::R32UI> overdraw;
 [[vk::binding(9)]] Sampler hiz_sampler;
+[[vk::binding(10)]] ConstantBuffer<Camera> camera;
 
-[[vk::push_constant]] CullCamera camera;
+// stays behind when the culling frustum is frozen
+[[vk::push_constant]] CullCamera cull_camera;
 
 struct VertexOutput {
     f32x4 position : SV_Position;
@@ -45,7 +47,7 @@ func ts_main(
     u32 local_index : SV_GroupIndex
 ) -> void {
     let is_transparent = HAS_FLAG(CULL_FLAGS, CullFlag.Transparent);
-    let list = meshlet_task_list(CULL_FLAGS, camera.meshlet_instance_capacity, visibility);
+    let list = meshlet_task_list(CULL_FLAGS, cull_camera.meshlet_instance_capacity, visibility);
     let meshlet_instance_index = list.offset + dispatch_thread_id;
 
     if (local_index == 0) {
@@ -77,7 +79,7 @@ func ts_main(
         cull_resources.meshlet_instances = meshlet_instances;
         cull_resources.transforms = transforms;
         cull_resources.materials = materials;
-        cull_resources.camera = camera;
+        cull_resources.camera = cull_camera;
         let visible = is_task_meshlet_visible(cull_resources, CULL_FLAGS, meshlet_instance_index, was_visible);
 
         if (visible && (!HAS_FLAG(CULL_FLAGS, CullFlag.LatePass) || !was_visible)) {

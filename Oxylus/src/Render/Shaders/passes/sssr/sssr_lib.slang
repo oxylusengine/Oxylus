@@ -136,6 +136,13 @@ public func sssr_sample_ggx_vndf_hemisphere(f32x3 Ve, f32 alpha, f32 U1, f32 U2)
     return sssr_sample_ggx_vndf_ellipsoid(Ve, alpha, alpha, U1, U2);
 }
 
+// noise has to look different every frame to average out. These steps stay spread over the whole unit square however many
+// of them there are, http://extremelearning.com.au/unreasonable-effectiveness-of-quasirandom-sequences/
+public func sssr_animate_noise(f32x2 noise, u32 frame_index) -> f32x2 {
+    static const f32x2 STEP = f32x2(0.7548776662, 0.5698402910);
+    return frac(noise + f32(frame_index & 0xFF) * STEP);
+}
+
 public func sssr_sample_reflection_vector(f32x3 view_direction, f32x3 normal, f32 alpha, f32x2 u) -> f32x3 {
     f32x3 U;
     let N = normal;
@@ -254,8 +261,7 @@ public func sssr_hierarchical_raymarch(
     i32 most_detailed_mip,
     u32 min_traversal_occupancy,
     u32 max_traversal_intersections,
-    out bool valid_hit,
-    out f32 last_surface_z
+    out bool valid_hit
 ) -> f32x3 {
     let inv_direction = select(direction != f32x3(0.0), f32x3(1.0) / direction, f32x3(SSSR_FLOAT_MAX));
 
@@ -305,17 +311,6 @@ public func sssr_hierarchical_raymarch(
     }
 
     valid_hit = (u32(i) <= max_traversal_intersections) && is_on_screen;
-
-    // coarse cells can still hold geometry and the last step can be far from the edge, so look at the finest mip where
-    // the ray actually leaves the screen
-    var exit_position = position.xy;
-    if (!is_on_screen) {
-        let exit_t = (floor_offset - origin.xy) * inv_direction.xy;
-        exit_position = origin.xy + direction.xy * min(exit_t.x, exit_t.y);
-    }
-
-    let exit_texel = clamp(i32x2(screen_size * exit_position), i32x2(0), i32x2(screen_size) - 1);
-    last_surface_z = depth_hierarchy.Load(i32x3(exit_texel, 0));
 
     return position;
 }
@@ -395,8 +390,7 @@ public func sssr_dnsr_samples_for_roughness(f32 r) -> f32 {
 }
 
 // the radiance the denoiser sees is radiance * exposure, its constants are tuned for display range values
-public func sssr_current_exposure(in SSSRSettings settings, f32 buffered_exposure) -> f32 {
-    let exposure = settings.is_eye_adapted != 0 ? buffered_exposure : settings.fixed_exposure;
+public func sssr_current_exposure(f32 exposure) -> f32 {
     return (isfinite(exposure) && exposure > 0.0) ? exposure : 1.0;
 }
 

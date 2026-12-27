@@ -15,18 +15,13 @@ import refractor;
 [[vk::binding(17, 0)]] StructuredBuffer<TransformWorld> transforms;
 [[vk::binding(18, 0)]] Texture2D<u32> refractor_visbuffer;
 [[vk::binding(21, 0)]] Texture2D<f32x4> transmission_source;
-[[vk::binding(22, 0)]] Texture2D<u32x4> refractor_reflection;
+[[vk::image_format("rgba16ui")]] [[vk::binding(22, 0)]] Texture2D<u32x4> refractor_reflection;
 
 [[vk::push_constant]] ForwardPush push;
 
 static const f32 WATER_MAX_REFRACTION = 2.0;
 // 64 pixel texels, coarser levels average so much of the screen that turning the camera changes them
 static const f32 MAX_TRANSMISSION_MIP = 6.0;
-
-struct RefractorOutput {
-    f32x4 color : SV_Target0;
-    f32 reactive : SV_Target1;
-};
 
 struct RefractorSurface {
     SurfaceMaterial surface;
@@ -48,6 +43,11 @@ struct RefractorResult {
     f32x3 color;
     f32 alpha;
     f32 reactive;
+};
+
+struct FragmentOutput {
+    f32x4 color : SV_Target0;
+    f32 reactive : SV_Target1;
 };
 
 // cubic b-spline from four bilinear taps, plain bilinear on the low mips reads as blocks
@@ -213,14 +213,14 @@ func shade_water(
     result.color = clamp(com::sanitize(color), f32x3(0.0), f32x3(8000.0));
     let mean_fresnel = dot(F, f32x3(1.0 / 3.0));
     result.alpha = saturate(1.0 - (1.0 - mean_fresnel) * (1.0 - transmitted_sample.a));
-    // moving ripples would ghost under the upscaler's history
+    // moving ripples would leave trails
     result.reactive = 0.3;
 
     return result;
 }
 
 [[shader("fragment")]]
-func fs_main(VertexOutput input) -> RefractorOutput {
+func fs_main(VertexOutput input) -> FragmentOutput {
     let pixel = i32x2(input.position.xy);
     let texel = refractor_visbuffer.Load(i32x3(pixel, 0));
     if (texel == ~0u) {
@@ -285,8 +285,8 @@ func fs_main(VertexOutput input) -> RefractorOutput {
     let is_blended = HAS_FLAG(material.flags, MaterialFlag::AlphaBlend);
     let coverage = select(is_blended, saturate(surface.albedo.a), 1.0);
 
-    RefractorOutput output;
-    output.color = f32x4(lerp(background.rgb, shaded.color, coverage), lerp(background.a, shaded.alpha, coverage));
+    FragmentOutput output;
+    output.color = lerp(background, f32x4(shaded.color, shaded.alpha), coverage);
     output.reactive = shaded.reactive;
 
     return output;

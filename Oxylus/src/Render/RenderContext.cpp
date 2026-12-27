@@ -3,48 +3,44 @@
 #include <VkBootstrap.h>
 #include <algorithm>
 #include <array>
-#include <bit>
+#include <gir/vulkan.hpp>
+#include <mutex>
 #include <ranges>
 #include <tuple>
-#include <type_traits>
 #include <utility>
-#include <vir/Log.hpp>
-#include <vir/RenderGraph.hpp>
-#include <vir/Types.hpp>
 
 #include "Asset/AssetFile.hpp"
 #include "Core/App.hpp"
 #include "Core/Enum.hpp"
 #include "Core/Version.hpp"
 #include "Memory/Stack.hpp"
-#include "Render/RenderResources.hpp"
-#include "Render/UploadBatch.hpp"
-#include "Render/Utils/TextureFormat.hpp"
+#include "Render/GpuProfiler.hpp"
 #include "Render/Window.hpp"
 #include "Utils/Log.hpp"
-#include "Utils/Profiler.hpp"
 
 namespace ox {
+constexpr static auto BINDLESS_SET_INDEX = 1_u32;
+// where in a buffer Vulkan lets a structure start
+constexpr static auto STRUCTURE_ALIGNMENT = 256_u64;
+
 struct RenderDevice {
+  const Window* window = nullptr;
   vkb::Instance instance = {};
   vkb::PhysicalDevice physical = {};
   vkb::Device device = {};
+  vkb::DispatchTable table = {};
   vkb::Swapchain swapchain = {};
   VkSurfaceKHR surface = VK_NULL_HANDLE;
-  bool owns_device = false;
+
+  VkDescriptorPool descriptor_pool = VK_NULL_HANDLE;
+  VkDescriptorSetLayout descriptor_layout = VK_NULL_HANDLE;
+  VkDescriptorSet descriptor_set = VK_NULL_HANDLE;
+  // by DescriptorTable binding
+  std::array<u32, 3> descriptor_counts = {};
+#if defined(TRACY_ENABLE)
+  std::unique_ptr<GpuProfiler> profiler = {};
+#endif
 };
-
-static auto vir_log_sink(vir::LogLevel level, std::string_view message, const c8* file, u32 line) -> void {
-  auto verbosity = loguru::Verbosity_MAX;
-  switch (level) {
-    case vir::LogLevel::Debug: verbosity = loguru::Verbosity_MAX; break;
-    case vir::LogLevel::Warn : verbosity = loguru::Verbosity_WARNING; break;
-    case vir::LogLevel::Error: verbosity = loguru::Verbosity_ERROR; break;
-    case vir::LogLevel::Fatal: verbosity = loguru::Verbosity_FATAL; break;
-  }
-
-  loguru::log(verbosity, file, line, "{}", message);
-}
 
 static auto debug_callback(
   VkDebugUtilsMessageSeverityFlagBitsEXT severity,
@@ -60,67 +56,6 @@ static auto debug_callback(
     OX_LOG_DEBUG("Vulkan [{}] {}: {}", data->messageIdNumber, data->pMessageIdName, data->pMessage);
   }
   return VK_FALSE;
-}
-
-static auto program_acquires_swapchain(const vir::Program& program) -> bool {
-  return std::ranges::any_of(program.instructions, [](const vir::Instr& instruction) -> bool {
-    return std::holds_alternative<vir::ir::SwapchainImage>(instruction.ir);
-  });
-}
-
-static auto destroy_retired_resource(RenderContext& render_context, const RetiredRenderResource& resource) -> void {
-  std::visit(
-    [&](const auto& value) -> void {
-      using T = std::decay_t<decltype(value)>;
-      if constexpr (std::is_same_v<T, vir::Buffer>) {
-        render_context.persistent->deallocate_buffer(value);
-      } else if constexpr (std::is_same_v<T, vir::Image>) {
-        render_context.persistent->deallocate_image(value);
-      } else if constexpr (std::is_same_v<T, vir::ImageView>) {
-        render_context.persistent->deallocate_image_view(value.handle);
-      } else if constexpr (std::is_same_v<T, vir::Sampler>) {
-        render_context.persistent->deallocate_sampler(value.handle);
-      } else {
-        render_context.context->fn.vkDestroyAccelerationStructureKHR(render_context.device, value.handle, nullptr);
-      }
-    },
-    resource.value
-  );
-}
-
-template <typename T, typename ID>
-static auto retire_resource(RenderContext& render_context, SlotMap<T, ID>& slots, ID id) -> void {
-  auto* queue = render_context.context->queue(vir::DomainFlag::Graphics);
-  auto queue_lock = std::unique_lock(queue->submit_mutex);
-  auto lock = std::unique_lock(render_context.resources->retirement_mutex);
-  if (std::ranges::any_of(render_context.resources->retired, [id](const RetiredRenderResource& entry) -> bool {
-        const auto* pending = std::get_if<ID>(&entry.id);
-        return pending && *pending == id;
-      })) {
-    return;
-  }
-  if (const auto value = slots.copy_slot(id)) {
-    render_context.resources->retired.push_back({
-      .value = *value,
-      .id = id,
-      .ticket = {render_context.context->queue_id(vir::DomainFlag::Graphics), queue->timeline_value},
-    });
-  }
-}
-
-static auto descriptor_capacity(const DescriptorSet& set, u32 binding) -> u32 {
-  const auto it = std::ranges::find(set.bindings, binding, &VkDescriptorSetLayoutBinding::binding);
-  return it == set.bindings.end() ? 0 : it->descriptorCount;
-}
-
-static auto destroy_swapchain(RenderContext& render_context, vir::SwapChain& swapchain) -> void {
-  for (const auto& image : swapchain.attachments) {
-    render_context.persistent->deallocate_image_view(image.image_view);
-  }
-  for (const auto semaphore : swapchain.semaphores) {
-    render_context.persistent->deallocate_semaphore(semaphore);
-  }
-  swapchain = {};
 }
 
 template <typename T>
@@ -183,7 +118,7 @@ static auto query_device_property(const vkb::Instance& instance, VkPhysicalDevic
 static auto supports_optimal_format_features(
   const vkb::Instance& instance,
   VkPhysicalDevice physical_device,
-  vir::Format format,
+  VkFormat format,
   VkFormatFeatureFlags required_features
 ) -> bool {
   const auto get_format_properties = reinterpret_cast<PFN_vkGetPhysicalDeviceFormatProperties>(
@@ -194,7 +129,7 @@ static auto supports_optimal_format_features(
   }
 
   auto properties = VkFormatProperties{};
-  get_format_properties(physical_device, static_cast<VkFormat>(format), &properties);
+  get_format_properties(physical_device, format, &properties);
   return (properties.optimalTilingFeatures & required_features) == required_features;
 }
 
@@ -216,30 +151,251 @@ static auto missing_shader_feature(RenderContext::Feature device_features, Shade
   return {};
 }
 
-template <typename T, typename ID>
-static auto live_resource(const RenderResources& resources, const SlotMap<T, ID>& slots, ID id) -> T {
-  auto lock = std::shared_lock(resources.retirement_mutex);
-  if (std::ranges::any_of(resources.retired, [id](const RetiredRenderResource& entry) -> bool {
-        const auto* pending = std::get_if<ID>(&entry.id);
-        return pending && *pending == id;
-      })) {
-    return {};
+static auto to_gir_stage(ShaderStage stage) -> gir::ShaderStage {
+  switch (stage) {
+    case ShaderStage::Vertex       : return gir::ShaderStage::Vertex;
+    case ShaderStage::Hull         : return gir::ShaderStage::TessellationControl;
+    case ShaderStage::Domain       : return gir::ShaderStage::TessellationEvaluation;
+    case ShaderStage::Geometry     : return gir::ShaderStage::Geometry;
+    case ShaderStage::Fragment     : return gir::ShaderStage::Fragment;
+    case ShaderStage::Compute      : return gir::ShaderStage::Compute;
+    case ShaderStage::RayGeneration: return gir::ShaderStage::RayGeneration;
+    case ShaderStage::Intersection : return gir::ShaderStage::Intersection;
+    case ShaderStage::AnyHit       : return gir::ShaderStage::AnyHit;
+    case ShaderStage::ClosestHit   : return gir::ShaderStage::ClosestHit;
+    case ShaderStage::Miss         : return gir::ShaderStage::Miss;
+    case ShaderStage::Callable     : return gir::ShaderStage::Callable;
+    case ShaderStage::Mesh         : return gir::ShaderStage::Mesh;
+    case ShaderStage::Amplification: return gir::ShaderStage::Task;
+    case ShaderStage::None         : break;
   }
-  return slots.copy_slot(id).value_or(T{});
+
+  return gir::ShaderStage::None;
 }
 
-RenderContext::RenderContext()
-    : resources(std::make_unique<RenderResources>()),
-      render_device(std::make_unique<RenderDevice>()) {}
+static auto to_gir_descriptor_type(VkDescriptorType type) -> option<gir::DescriptorType> {
+  switch (type) {
+    case VK_DESCRIPTOR_TYPE_SAMPLER                   : return gir::DescriptorType::Sampler;
+    case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER    : return gir::DescriptorType::CombinedImageSampler;
+    case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE             : return gir::DescriptorType::SampledImage;
+    case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE             : return gir::DescriptorType::StorageImage;
+    case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER      : return gir::DescriptorType::UniformTexelBuffer;
+    case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER      : return gir::DescriptorType::StorageTexelBuffer;
+    case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER            : return gir::DescriptorType::UniformBuffer;
+    case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER            : return gir::DescriptorType::StorageBuffer;
+    case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT          : return gir::DescriptorType::InputAttachment;
+    case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR: return gir::DescriptorType::AccelerationStructure;
+    default                                           : return nullopt;
+  }
+}
+
+static auto to_gir_descriptor_usage(DescriptorUsage usage) -> gir::DescriptorUsage {
+  switch (usage) {
+    case DescriptorUsage::None                 : return gir::DescriptorUsage::None;
+    case DescriptorUsage::Read                 : return gir::DescriptorUsage::Read;
+    case DescriptorUsage::ReadWrite            : return gir::DescriptorUsage::ReadWrite;
+    case DescriptorUsage::Sampled              : return gir::DescriptorUsage::Sampled;
+    case DescriptorUsage::Uniform              : return gir::DescriptorUsage::Uniform;
+    case DescriptorUsage::AccelerationStructure: return gir::DescriptorUsage::AccelerationStructure;
+    case DescriptorUsage::InputAttachment      : return gir::DescriptorUsage::InputAttachment;
+  }
+
+  return gir::DescriptorUsage::None;
+}
+
+// the arrays live in `stack`
+static auto to_gir_reflection(
+  memory::ScopedStack& stack,
+  const gir::vulkan::VulkanContext& vulkan,
+  gir::ShaderStage stage,
+  const ShaderLayout& layout
+) -> option<gir::ShaderReflection> {
+  auto bindings = stack.alloc<gir::DescriptorBinding>(layout.bindings.size());
+  for (usize i = 0; i < bindings.size(); i++) {
+    const auto& source = layout.bindings[i];
+    const auto type = to_gir_descriptor_type(source.descriptor_type);
+    if (!type) {
+      return nullopt;
+    }
+
+    bindings[i] = {
+      .set = source.set,
+      .binding = source.binding,
+      .descriptor_type = *type,
+      .count = source.count,
+      .is_variable_count = source.is_variable_count,
+      .usage = to_gir_descriptor_usage(source.usage),
+    };
+  }
+
+  auto vertex_inputs = stack.alloc<gir::VertexInput>(layout.vertex_inputs.size());
+  for (usize i = 0; i < vertex_inputs.size(); i++) {
+    const auto& source = layout.vertex_inputs[i];
+    const auto format = vulkan.to_format(source.format);
+    if (!format) {
+      return nullopt;
+    }
+
+    vertex_inputs[i] = {.location = source.location, .format = *format};
+  }
+
+  auto reflection = gir::ShaderReflection{
+    .bindings = bindings,
+    .push_constant_offset = layout.push_constant_offset,
+    .push_constant_size = layout.push_constant_size,
+    .vertex_inputs = vertex_inputs,
+  };
+  // the pack stores 1x1x1 for stages without a local size, which gir takes for a mistake
+  constexpr auto sized_stages = gir::ShaderStage::Compute | gir::ShaderStage::Task | gir::ShaderStage::Mesh;
+  if (gir::contains(sized_stages, stage)) {
+    reflection.local_size = layout.local_size;
+  }
+
+  return reflection;
+}
+
+// a group of its own for every raygen, miss and callable shader, and one hit group out of the hit shaders. Empty for
+// anything but ray tracing. gir numbers each kind of group on its own, so their order doesn't matter
+static auto make_shader_groups(memory::ScopedStack& stack, std::span<const gir::ShaderInfo> shaders)
+  -> std::span<const gir::ShaderGroup> {
+  auto groups = stack.alloc<gir::ShaderGroup>(shaders.size() + 1);
+  auto group_count = 0_sz;
+  auto hit_group = gir::ShaderGroup{.type = gir::ShaderGroupType::TrianglesHit};
+  auto has_hit_group = false;
+  for (u32 i = 0; i < shaders.size(); i++) {
+    switch (shaders[i].stage) {
+      case gir::ShaderStage::RayGeneration:
+      case gir::ShaderStage::Miss         :
+      case gir::ShaderStage::Callable     : groups[group_count++] = {.general = i}; break;
+      case gir::ShaderStage::ClosestHit:
+        hit_group.closest_hit = i;
+        has_hit_group = true;
+        break;
+      case gir::ShaderStage::AnyHit:
+        hit_group.any_hit = i;
+        has_hit_group = true;
+        break;
+      case gir::ShaderStage::Intersection:
+        hit_group.type = gir::ShaderGroupType::ProceduralHit;
+        hit_group.intersection = i;
+        has_hit_group = true;
+        break;
+      default: break;
+    }
+  }
+
+  if (has_hit_group) {
+    groups[group_count++] = hit_group;
+  }
+
+  return groups.first(group_count);
+}
+
+static auto to_vk_view_type(gir::ImageViewType view_type, const gir::Image& image) -> VkImageViewType {
+  if (view_type == gir::ImageViewType::Auto) {
+    view_type = image.view_type;
+  }
+
+  switch (view_type) {
+    case gir::ImageViewType::e1D      : return VK_IMAGE_VIEW_TYPE_1D;
+    case gir::ImageViewType::e2D      : return VK_IMAGE_VIEW_TYPE_2D;
+    case gir::ImageViewType::e3D      : return VK_IMAGE_VIEW_TYPE_3D;
+    case gir::ImageViewType::Cube     : return VK_IMAGE_VIEW_TYPE_CUBE;
+    case gir::ImageViewType::e1DArray : return VK_IMAGE_VIEW_TYPE_1D_ARRAY;
+    case gir::ImageViewType::e2DArray : return VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+    case gir::ImageViewType::CubeArray: return VK_IMAGE_VIEW_TYPE_CUBE_ARRAY;
+    case gir::ImageViewType::Auto     : break;
+  }
+
+  const auto is_array = image.layer_count > 1;
+  switch (image.image_type) {
+    case gir::ImageType::e1D: return is_array ? VK_IMAGE_VIEW_TYPE_1D_ARRAY : VK_IMAGE_VIEW_TYPE_1D;
+    case gir::ImageType::e3D: return VK_IMAGE_VIEW_TYPE_3D;
+    default                 : return is_array ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
+  }
+}
+
+// a shader reads one aspect, so the stencil of a depth format is left out
+static auto shader_aspect(gir::Format format) -> VkImageAspectFlags {
+  switch (format) {
+    case gir::Format::D16Unorm      :
+    case gir::Format::D24Plus       :
+    case gir::Format::D24PlusS8Uint :
+    case gir::Format::D32Float      :
+    case gir::Format::D32FloatS8Uint: return VK_IMAGE_ASPECT_DEPTH_BIT;
+    case gir::Format::S8Uint        : return VK_IMAGE_ASPECT_STENCIL_BIT;
+    default                         : return VK_IMAGE_ASPECT_COLOR_BIT;
+  }
+}
+
+// an image and a buffer may have the same handle
+static auto upload_target_key(const PendingUpload& upload) -> std::tuple<usize, u64, u64> {
+  if (const auto* buffer = std::get_if<gir::Buffer>(&upload.target)) {
+    return {upload.target.index(), buffer->external.handle, buffer->offset};
+  }
+
+  return {upload.target.index(), std::get<gir::Image>(upload.target).external.handle, 0};
+}
+
+// imports the target, records what the upload does to it and returns it
+static auto record_upload(gir::Module& module, const PendingUpload& upload) -> gir::ValueId {
+  if (const auto* buffer = std::get_if<gir::Buffer>(&upload.target)) {
+    const auto target = module.import_buffer(*buffer, upload.last_access);
+    const auto staging = module.import_buffer(upload.staging, gir::Access::HostWrite);
+    for (const auto& region : upload.buffer_regions) {
+      module.copy_buffer(staging, target, region);
+    }
+
+    return target;
+  }
+
+  const auto& image = std::get<gir::Image>(upload.target);
+  const auto target = module.import_image(image, upload.last_access);
+  if (upload.clear) {
+    module.clear(target, *upload.clear);
+  }
+
+  if (!upload.staging.is_null()) {
+    const auto staging = module.import_buffer(upload.staging, gir::Access::HostWrite);
+    for (const auto& region : upload.image_regions) {
+      module.copy_buffer_to_image_region(staging, target, region);
+    }
+  }
+
+  if (upload.generate_mips_from) {
+    module.generate_mips(target, *upload.generate_mips_from, image.level_count - *upload.generate_mips_from);
+  }
+
+  return target;
+}
+
+RenderContext::RenderContext() : render_device(std::make_unique<RenderDevice>()) {}
 
 RenderContext::~RenderContext() { destroy_context(); }
 
 auto RenderContext::create_context(this RenderContext& self, const Window& window, bool vulkan_validation_layers)
   -> void {
   ZoneScoped;
-  vir::set_log_sink(vir_log_sink);
 
-  self.render_device->owns_device = true;
+  self.render_device->window = &window;
+  self.create_device(window, vulkan_validation_layers);
+  self.create_gir();
+  self.create_bindless_set();
+
+  const auto subscribed = App::get_event_system().subscribe<WindowResizeEvent>(
+    [&self](const WindowResizeEvent&) -> void { self.is_swapchain_stale = true; }
+  );
+  if (!subscribed) {
+    OX_LOG_ERROR("failed to subscribe to window resize");
+  }
+
+  OX_LOG_INFO("render context initialized on {}", self.device_name);
+}
+
+auto RenderContext::create_device(this RenderContext& self, const Window& window, bool vulkan_validation_layers)
+  -> void {
+  ZoneScoped;
+
   const auto& build_info = engine_build_info();
   vkb::InstanceBuilder builder;
   builder //
@@ -323,17 +479,17 @@ auto RenderContext::create_context(this RenderContext& self, const Window& windo
   constexpr auto sampled_color = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
   constexpr auto sampled_storage = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
   constexpr auto sampled_storage_color = sampled_storage | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
-  const auto require_format = [&](vir::Format format, VkFormatFeatureFlags features, std::string_view name) {
+  const auto require_format = [&](VkFormat format, VkFormatFeatureFlags features, std::string_view name) {
     if (!supports_optimal_format_features(self.render_device->instance, self.physical_device, format, features)) {
       OX_LOG_FATAL("The selected device does not support the required sampled/color/storage usage for {}.", name);
     }
   };
-  require_format(vir::Format::RGBA8Snorm, sampled_color, "R8G8B8A8_SNORM normals");
-  require_format(vir::Format::RGBA16Sfloat, sampled_storage_color, "R16G16B16A16_SFLOAT SSSR normals and history");
-  require_format(vir::Format::RG8Unorm, sampled_storage_color, "R8G8_UNORM material and shadow targets");
-  require_format(vir::Format::R8Unorm, sampled_storage, "R8_UNORM ambient occlusion");
+  require_format(VK_FORMAT_R8G8B8A8_SNORM, sampled_color, "R8G8B8A8_SNORM normals");
+  require_format(VK_FORMAT_R16G16B16A16_SFLOAT, sampled_storage_color, "R16G16B16A16_SFLOAT SSSR normals and history");
+  require_format(VK_FORMAT_R8G8_UNORM, sampled_storage_color, "R8G8_UNORM material and shadow targets");
+  require_format(VK_FORMAT_R8_UNORM, sampled_storage, "R8_UNORM ambient occlusion");
   require_format(
-    vir::Format::B10G11R11UfloatPack32,
+    VK_FORMAT_B10G11R11_UFLOAT_PACK32,
     sampled_storage_color,
     "B10G11R11_UFLOAT_PACK32 HDR and bloom targets"
   );
@@ -422,6 +578,11 @@ auto RenderContext::create_context(this RenderContext& self, const Window& windo
     }
   }
 
+#if defined(TRACY_ENABLE)
+  // lines the times of the GPU up with the CPU's
+  self.render_device->physical.enable_extension_if_present(VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
+#endif
+
   vkb::DeviceBuilder device_builder{self.render_device->physical};
 
   VkPhysicalDeviceFeatures2 vk10_features{};
@@ -480,6 +641,7 @@ auto RenderContext::create_context(this RenderContext& self, const Window& windo
   vk12_features.storageBuffer8BitAccess = true;
   vk12_features.scalarBlockLayout = true;
   vk12_features.shaderInt8 = true;
+  vk12_features.shaderFloat16 = vk12_supported.shaderFloat16;
   vk12_features.vulkanMemoryModelDeviceScope = true;
   vk12_features.shaderSubgroupExtendedTypes = true;
 #ifndef OX_PLATFORM_MACOSX
@@ -533,50 +695,98 @@ auto RenderContext::create_context(this RenderContext& self, const Window& windo
 
   self.render_device->device = dev_ret.value();
   self.device = self.render_device->device.device;
-  auto vir_context = vir::Context::create({
-    .instance = instance,
+  self.render_device->table = self.render_device->device.make_table();
+}
+
+auto RenderContext::create_gir(this RenderContext& self) -> void {
+  ZoneScoped;
+
+  const auto& device = self.render_device->device;
+  const auto graphics_family = device.get_queue_index(vkb::QueueType::graphics);
+  if (!graphics_family) {
+    OX_LOG_FATAL("failed to find graphics queue: {}", graphics_family.error().message());
+  }
+
+  auto info = gir::vulkan::VulkanContextInfo{
+    .instance = self.render_device->instance.instance,
     .physical_device = self.physical_device,
     .device = self.device,
     .get_instance_proc_addr = self.render_device->instance.fp_vkGetInstanceProcAddr,
-    .api_version = VK_API_VERSION_1_3,
-  });
-  if (!vir_context) {
-    OX_LOG_FATAL("failed to create vir context ({})", std::to_underlying(vir_context.error()));
-  }
-  const auto family = self.render_device->device.get_queue_index(vkb::QueueType::graphics);
-  if (!family) {
-    OX_LOG_FATAL("failed to find graphics queue: {}", family.error().message());
-  }
-  const auto queue = (*vir_context)->create_command_queue(*family, vir::DomainFlag::Graphics);
-  if (!queue) {
-    OX_LOG_FATAL("failed to create graphics timeline ({})", std::to_underlying(queue.error()));
-  }
+    .graphics = {.family = *graphics_family},
+    .features = gir::VulkanFeature::BufferDeviceAddress | gir::VulkanFeature::Synchronization2 |
+                gir::VulkanFeature::TimelineSemaphore,
+    .execution_model = gir::ExecutionModel::DynamicRendering | gir::ExecutionModel::DescriptorSets |
+                       gir::ExecutionModel::Bindless,
+    .frames_in_flight = self.num_inflight_frames,
+  };
+  self.render_device->table.getDeviceQueue(*graphics_family, 0, &info.graphics.queue);
 
   // async compute, only when a compute family other than graphics exists
-  auto compute_family = self.render_device->device.get_dedicated_queue_index(vkb::QueueType::compute);
+  auto compute_family = device.get_dedicated_queue_index(vkb::QueueType::compute);
   if (!compute_family) {
-    compute_family = self.render_device->device.get_queue_index(vkb::QueueType::compute);
+    compute_family = device.get_queue_index(vkb::QueueType::compute);
   }
 
-  if (compute_family && *compute_family != *family) {
-    const auto compute_queue = (*vir_context)->create_command_queue(*compute_family, vir::DomainFlag::Compute);
-    if (compute_queue) {
-      OX_LOG_INFO("async compute on queue family {}", *compute_family);
-    } else {
-      OX_LOG_INFO(
-        "async compute unavailable, compute queue creation failed ({})",
-        std::to_underlying(compute_queue.error())
-      );
-    }
+  if (compute_family && *compute_family != *graphics_family) {
+    info.compute.family = *compute_family;
+    self.render_device->table.getDeviceQueue(*compute_family, 0, &info.compute.queue);
+    OX_LOG_INFO("async compute on queue family {}", *compute_family);
   } else {
     OX_LOG_INFO("async compute unavailable, no compute family separate from graphics");
   }
 
-  const auto initialized = self.initialize_graph(std::move(*vir_context));
-  if (!initialized) {
-    OX_LOG_FATAL("failed to initialize graph ({})", std::to_underlying(initialized.error()));
+  if (self.render_device->table.fp_vkSetDebugUtilsObjectNameEXT) {
+    info.features |= gir::VulkanFeature::DebugUtils;
   }
-  self.set_vsync(self.context_cvar.cvar_vsync.as_bool());
+  if (self.features & Feature::MeshShaders) {
+    info.features |= gir::VulkanFeature::MeshShader;
+  }
+  if (self.features & Feature::RayTracing) {
+    info.features |= gir::VulkanFeature::AccelerationStructure;
+  }
+  if (self.features & Feature::RayTracingPipeline) {
+    info.features |= gir::VulkanFeature::RayTracingPipeline;
+  }
+
+#if defined(TRACY_ENABLE)
+  auto& profiler = self.render_device->profiler;
+  profiler = std::make_unique<GpuProfiler>(
+    self.render_device->table,
+    device.physical_device.properties.limits.timestampPeriod
+  );
+  const auto profile_queue = [&](const gir::vulkan::Queue& queue, std::string_view name) -> void {
+    // a family may be unable to tell the time
+    if (queue.queue != VK_NULL_HANDLE && device.queue_families[queue.family].timestampValidBits != 0) {
+      profiler->add_queue(queue, name);
+    }
+  };
+  if (device.physical_device.is_extension_present(VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME)) {
+    profile_queue(info.graphics, "Graphics");
+    profile_queue(info.compute, "Async compute");
+  } else {
+    OX_LOG_WARN("the device has no VK_EXT_calibrated_timestamps, Tracy won't show passes on the GPU");
+  }
+  info.profiler = profiler->hooks();
+#endif
+
+  auto created_vulkan = gir::vulkan::VulkanContext::create(info);
+  if (!created_vulkan) {
+    OX_LOG_FATAL("failed to initialize gir ({})", gir::to_string(created_vulkan.error()));
+  }
+
+  self.vulkan = std::make_unique<gir::vulkan::VulkanContext>(std::move(*created_vulkan));
+  for (auto* context : {&self.frame_context, &self.upload_context}) {
+    auto created_context = gir::Context::create(self.vulkan->driver());
+    if (!created_context) {
+      OX_LOG_FATAL("failed to create a gir context ({})", gir::to_string(created_context.error()));
+    }
+
+    *context = std::make_unique<gir::Context>(std::move(*created_context));
+  }
+}
+
+auto RenderContext::create_bindless_set(this RenderContext& self) -> void {
+  ZoneScoped;
 
   const auto properties = query_device_property<VkPhysicalDeviceDescriptorIndexingProperties>(
     self.render_device->instance,
@@ -620,554 +830,816 @@ auto RenderContext::create_context(this RenderContext& self, const Window& windo
     VkDescriptorSetLayoutBinding{2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, counts[2], VK_SHADER_STAGE_ALL, nullptr},
   };
   constexpr auto flags = VkDescriptorBindingFlags(
-    VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT | VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT
+    VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT |
+    VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT
   );
   const auto binding_flags = std::array{flags, flags, flags};
-  auto descriptor_set = self.create_persistent_descriptor_set(bindings, binding_flags);
-  if (!descriptor_set) {
-    OX_LOG_FATAL("failed to create bindless descriptors ({})", std::to_underlying(descriptor_set.error()));
-  }
-  self.resources->descriptor_set = std::move(*descriptor_set);
-  self.tracy_profiler = std::make_unique<TracyProfiler>();
-  self.tracy_profiler->init_for_vulkan(self);
-  self.graph->callbacks = self.tracy_profiler->callbacks();
-  const auto subscribed = App::get_event_system().subscribe<WindowResizeEvent>(
-    [&self](const WindowResizeEvent&) -> void { self.handle_resize(); }
-  );
-  if (!subscribed) {
-    OX_LOG_ERROR("failed to subscribe to window resize");
-  }
-  OX_LOG_INFO("vir context initialized on {}", self.device_name);
-}
 
-auto RenderContext::initialize_graph(this RenderContext& self, std::unique_ptr<vir::Context> new_context)
-  -> std::expected<void, VkResult> {
-  if (self.context || !new_context || self.num_inflight_frames == 0 || !new_context->queue(vir::DomainFlag::Graphics)) {
-    return std::unexpected(VK_ERROR_INITIALIZATION_FAILED);
+  auto pool_sizes = std::array<VkDescriptorPoolSize, bindings.size()>{};
+  for (const auto& [size, binding] : std::views::zip(pool_sizes, bindings)) {
+    size = {binding.descriptorType, binding.descriptorCount};
   }
-  self.device = new_context->device;
-  self.physical_device = new_context->physical_device;
-  self.graphics_queue = new_context->queue(vir::DomainFlag::Graphics)->handle;
-  self.context = std::move(new_context);
-  self.persistent = std::make_unique<vir::PersistentAllocator>(*self.context);
-  self.super_frame = std::make_unique<vir::SuperFrameAllocator>(*self.persistent, self.num_inflight_frames);
-  self.frame = &self.super_frame->current();
-  self.graph = std::make_unique<vir::RenderGraph>(*self.context, *self.persistent);
-  return {};
+
+  const auto& table = self.render_device->table;
+  const auto pool_info = VkDescriptorPoolCreateInfo{
+    .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+    .pNext = nullptr,
+    .flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT,
+    .maxSets = 1,
+    .poolSizeCount = static_cast<u32>(pool_sizes.size()),
+    .pPoolSizes = pool_sizes.data(),
+  };
+  auto result = table.createDescriptorPool(&pool_info, nullptr, &self.render_device->descriptor_pool);
+
+  if (result == VK_SUCCESS) {
+    const auto flags_info = VkDescriptorSetLayoutBindingFlagsCreateInfo{
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
+      .pNext = nullptr,
+      .bindingCount = static_cast<u32>(binding_flags.size()),
+      .pBindingFlags = binding_flags.data(),
+    };
+    const auto layout_info = VkDescriptorSetLayoutCreateInfo{
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .pNext = &flags_info,
+      .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
+      .bindingCount = static_cast<u32>(bindings.size()),
+      .pBindings = bindings.data(),
+    };
+    result = table.createDescriptorSetLayout(&layout_info, nullptr, &self.render_device->descriptor_layout);
+  }
+
+  if (result == VK_SUCCESS) {
+    const auto allocate_info = VkDescriptorSetAllocateInfo{
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+      .pNext = nullptr,
+      .descriptorPool = self.render_device->descriptor_pool,
+      .descriptorSetCount = 1,
+      .pSetLayouts = &self.render_device->descriptor_layout,
+    };
+    result = table.allocateDescriptorSets(&allocate_info, &self.render_device->descriptor_set);
+  }
+
+  if (result != VK_SUCCESS) {
+    OX_LOG_FATAL("failed to create bindless descriptors ({})", std::to_underlying(result));
+  }
+
+  self.render_device->descriptor_counts = counts;
 }
 
 auto RenderContext::destroy_context(this RenderContext& self) -> void {
   ZoneScoped;
-  if (!self.context) {
+
+  if (!self.vulkan) {
     return;
   }
-  self.wait();
-  self.graph.reset();
-  self.tracy_profiler.reset();
-  self.frame = nullptr;
-  self.super_frame.reset();
-  self.seal_retirements({});
-  self.collect_retired();
-  const auto destroy_pool = [](auto& pool, auto&& destroy) -> void {
-    for (usize index = 0; index < pool.capacity(); index++) {
-      if (const auto* value = pool.slot_from_index(index)) {
-        destroy(*value);
-      }
+
+  self.wait_idle();
+  for (const auto& upload : self.pending_uploads) {
+    if (!upload.staging.is_null()) {
+      self.allocator().free(upload.staging);
     }
-    pool.reset();
-  };
-  destroy_pool(self.resources->image_views, [&](const vir::ImageView& view) -> void {
-    self.persistent->deallocate_image_view(view.handle);
-  });
-  destroy_pool(self.resources->samplers, [&](const vir::Sampler& sampler) -> void {
-    self.persistent->deallocate_sampler(sampler.handle);
-  });
-  self.resources->cached_samplers.clear();
-  destroy_pool(self.resources->images, [&](const vir::Image& image) -> void {
-    self.persistent->deallocate_image(image);
-  });
-  destroy_pool(self.resources->acceleration_structures, [&](const GPUAccelerationStructure& structure) -> void {
-    self.context->fn.vkDestroyAccelerationStructureKHR(self.device, structure.handle, nullptr);
-  });
-  destroy_pool(self.resources->buffers, [&](const vir::Buffer& buffer) -> void {
-    self.persistent->deallocate_buffer(buffer);
-  });
-  self.resources->pipelines.reset();
-  self.resources->pipeline_names.clear();
-  destroy_swapchain(self, self.resources->swapchain);
-  auto& descriptor = self.resources->descriptor_set;
-  if (descriptor.pool != VK_NULL_HANDLE) {
-    self.context->fn.vkDestroyDescriptorPool(self.device, descriptor.pool, nullptr);
   }
-  if (descriptor.layout != VK_NULL_HANDLE) {
-    self.context->fn.vkDestroyDescriptorSetLayout(self.device, descriptor.layout, nullptr);
+  self.pending_uploads.clear();
+
+  self.frame_context.reset();
+  self.upload_context.reset();
+  if (self.swapchain.handle != 0) {
+    self.vulkan->release_swapchain(self.swapchain);
+    self.swapchain = {};
   }
-  descriptor = {};
+  self.pipelines.clear();
+
+  const auto& table = self.render_device->table;
+  self.image_views.for_each_active([&table](usize, VkImageView view) { table.destroyImageView(view, nullptr); });
+  self.image_views.reset();
+  self.retired_image_views.clear();
+  for (const auto& retired : self.retired_structures) {
+    self.destroy_structure(retired.structure);
+  }
+  self.retired_structures.clear();
+  self.samplers.for_each_active([&table](usize, VkSampler sampler) { table.destroySampler(sampler, nullptr); });
+  self.samplers.reset();
+  self.samplers_by_info.clear();
+
+  // gir's pipelines are made with the bindless layout
+  self.vulkan.reset();
+#if defined(TRACY_ENABLE)
+  self.render_device->profiler.reset();
+#endif
+  table.destroyDescriptorSetLayout(self.render_device->descriptor_layout, nullptr);
+  table.destroyDescriptorPool(self.render_device->descriptor_pool, nullptr);
+
   if (self.render_device->swapchain.swapchain != VK_NULL_HANDLE) {
     vkb::destroy_swapchain(self.render_device->swapchain);
-    self.render_device->swapchain = {};
   }
-  self.persistent.reset();
-  self.context.reset();
-  if (self.render_device->owns_device) {
-    vkb::destroy_surface(self.render_device->instance, self.render_device->surface);
-    vkb::destroy_device(self.render_device->device);
-    vkb::destroy_instance(self.render_device->instance);
-    *self.render_device = {};
-  }
+  vkb::destroy_device(self.render_device->device);
+  vkb::destroy_surface(self.render_device->instance, self.render_device->surface);
+  vkb::destroy_instance(self.render_device->instance);
+  *self.render_device = {};
   self.device = VK_NULL_HANDLE;
   self.physical_device = VK_NULL_HANDLE;
-  self.graphics_queue = VK_NULL_HANDLE;
 }
 
-auto RenderContext::recreate_swapchain(this RenderContext& self, vir::Extent2D extent)
-  -> std::expected<void, VkResult> {
+auto RenderContext::recreate_swapchain(this RenderContext& self) -> bool {
   ZoneScoped;
-  if (extent.width == 0 || extent.height == 0) {
-    return std::unexpected(VK_NOT_READY);
+
+  const auto size = self.render_device->window->get_size_in_pixels();
+  if (size.x <= 0 || size.y <= 0) {
+    return false;
   }
-  auto frame_lock = std::unique_lock(self.frame_mutex);
-  auto* queue = self.context->queue(vir::DomainFlag::Graphics);
-  auto queue_lock = std::unique_lock(queue->submit_mutex);
-  const auto idle = self.context->fn.vkDeviceWaitIdle(self.device);
-  if (idle != VK_SUCCESS) {
-    return std::unexpected(idle);
-  }
+
+  self.wait_idle();
+
+  const auto is_vsync = self.context_cvar.cvar_vsync.as_bool();
+  auto& current = self.render_device->swapchain;
   auto builder = vkb::SwapchainBuilder(self.render_device->device, self.render_device->surface);
   builder.set_desired_min_image_count(self.num_inflight_frames)
-    .set_desired_extent(extent.width, extent.height)
-    .set_desired_format({static_cast<VkFormat>(vir::Format::RGBA8Srgb), VK_COLOR_SPACE_SRGB_NONLINEAR_KHR})
-    .add_fallback_format({static_cast<VkFormat>(vir::Format::BGRA8Srgb), VK_COLOR_SPACE_SRGB_NONLINEAR_KHR})
-    .set_image_usage_flags(
-      static_cast<VkImageUsageFlags>(vir::ImageUsageFlags::ColorAttachment | vir::ImageUsageFlags::TransferDst)
-    )
-    .set_desired_present_mode(self.present_mode);
-  if (self.resources->swapchain.handle != VK_NULL_HANDLE) {
-    builder.set_old_swapchain(self.resources->swapchain.handle);
+    .set_desired_extent(static_cast<u32>(size.x), static_cast<u32>(size.y))
+    .set_desired_format({VK_FORMAT_R8G8B8A8_SRGB, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR})
+    .add_fallback_format({VK_FORMAT_B8G8R8A8_SRGB, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR})
+    .set_image_usage_flags(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)
+    .set_desired_present_mode(is_vsync ? VK_PRESENT_MODE_FIFO_KHR : VK_PRESENT_MODE_IMMEDIATE_KHR);
+  if (current.swapchain != VK_NULL_HANDLE) {
+    builder.set_old_swapchain(current.swapchain);
   }
+
   auto created = builder.build();
   if (!created) {
     OX_LOG_ERROR("failed to create swapchain: {}", created.error().message());
-    return std::unexpected(VK_ERROR_INITIALIZATION_FAILED);
+    return false;
   }
-  const auto images = created->get_images();
-  const auto views = created->get_image_views();
-  if (!images || !views || images->size() != views->size()) {
-    if (views) {
-      for (const auto view : *views) {
-        self.persistent->deallocate_image_view(view);
-      }
-    }
-    vkb::destroy_swapchain(*created);
-    return std::unexpected(VK_ERROR_INITIALIZATION_FAILED);
+
+  if (self.swapchain.handle != 0) {
+    self.vulkan->release_swapchain(self.swapchain);
+    self.swapchain = {};
   }
-  auto next = vir::SwapChain{.handle = created->swapchain, .surface = self.render_device->surface};
-  for (usize index = 0; index < images->size(); index++) {
-    const auto image = vir::Image::from_info(
-      (*images)[index],
-      {
-        .extent = {created->extent.width, created->extent.height, 1},
-        .format = static_cast<vir::Format>(created->image_format),
-        .usage = vir::ImageUsageFlags::ColorAttachment | vir::ImageUsageFlags::TransferDst,
-      }
-    );
-    auto attachment = vir::ImageAttachment::from_image(image, VK_IMAGE_LAYOUT_UNDEFINED);
-    attachment.image_view = (*views)[index];
-    next.attachments.push_back(attachment);
-    auto stack = memory::ScopedStack{};
-    self.context->set_name(VK_OBJECT_TYPE_IMAGE, image.handle, stack.format("swapchain image {}", index));
+  if (current.swapchain != VK_NULL_HANDLE) {
+    vkb::destroy_swapchain(current);
   }
-  for (usize index = 0; index < images->size(); index++) {
-    const auto semaphore = self.persistent->allocate_binary_semaphore();
-    if (!semaphore) {
-      destroy_swapchain(self, next);
-      vkb::destroy_swapchain(*created);
-      return std::unexpected(semaphore.error());
-    }
-    next.semaphores.push_back(*semaphore);
+  current = *created;
+
+  const auto format = self.vulkan->to_format(current.image_format);
+  if (!format) {
+    OX_LOG_ERROR("gir has no swapchain format {}", std::to_underlying(current.image_format));
+    return false;
   }
-  destroy_swapchain(self, self.resources->swapchain);
-  if (self.render_device->swapchain.swapchain != VK_NULL_HANDLE) {
-    vkb::destroy_swapchain(self.render_device->swapchain);
+
+  const auto imported = self.vulkan->import_swapchain({
+    .swapchain = current.swapchain,
+    .format = *format,
+    .extent = gir::vulkan::from_vk(current.extent),
+    .usage = gir::ImageUsage::ColorAttachment | gir::ImageUsage::TransferDst,
+  });
+  if (!imported) {
+    OX_LOG_ERROR("failed to import the swapchain ({})", gir::to_string(imported.error()));
+    return false;
   }
-  self.render_device->swapchain = *created;
-  next.generation = self.resources->swapchain_generation + 1;
-  self.resources->swapchain = std::move(next);
-  self.resources->swapchain_generation += 1;
-  return {};
+
+  self.swapchain = *imported;
+  self.swapchain_format = *format;
+  self.swapchain_extent = gir::vulkan::from_vk(current.extent);
+  self.is_swapchain_stale = false;
+  self.is_vsync_active = is_vsync;
+  return true;
 }
 
-auto RenderContext::handle_resize(this RenderContext& self) -> void {
-  const auto size = App::get_window().get_size_in_pixels();
-  const auto resized = self.recreate_swapchain(
-    {static_cast<u32>(std::max(size.x, 0)), static_cast<u32>(std::max(size.y, 0))}
-  );
-  if (!resized && resized.error() != VK_NOT_READY) {
-    OX_LOG_ERROR("failed to resize swapchain ({})", std::to_underlying(resized.error()));
-  }
-}
-
-auto RenderContext::new_frame(this RenderContext& self) -> std::expected<SwapchainInfo, VkResult> {
+auto RenderContext::begin_frame(this RenderContext& self) -> option<gir::Module> {
   ZoneScoped;
-  if (!self.super_frame) {
-    return std::unexpected(VK_ERROR_INITIALIZATION_FAILED);
-  }
-  const auto wanted_mode = self.context_cvar.cvar_vsync.as_bool() ? VK_PRESENT_MODE_FIFO_KHR
-                                                                  : VK_PRESENT_MODE_IMMEDIATE_KHR;
-  const auto changed = wanted_mode != self.present_mode;
-  self.present_mode = wanted_mode;
-  if (
-    self.render_device->surface != VK_NULL_HANDLE && (changed || self.resources->swapchain.handle == VK_NULL_HANDLE)
-  ) {
-    const auto size = App::get_window().get_size_in_pixels();
-    const auto resized = self.recreate_swapchain(
-      {static_cast<u32>(std::max(size.x, 0)), static_cast<u32>(std::max(size.y, 0))}
-    );
-    if (!resized) {
-      return std::unexpected(resized.error());
-    }
-  }
-  auto lock = std::unique_lock(self.frame_mutex);
-  const auto next = self.super_frame->next_frame();
-  if (!next) {
-    return std::unexpected(next.error());
-  }
-  self.frame = *next;
-  self.current_frame = static_cast<u32>(self.super_frame->frame_counter % self.num_inflight_frames);
-  self.num_frames += 1;
+
+  self.seal_retired(self.frame_context->last_sync_point().value_or(gir::SyncPoint{}));
   self.collect_retired();
-  return self.swapchain_info();
+
+  const auto is_vsync_changed = self.is_vsync_active != self.context_cvar.cvar_vsync.as_bool();
+  if ((self.is_swapchain_stale || is_vsync_changed) && !self.recreate_swapchain()) {
+    // no frame will end to submit them
+    self.flush_uploads();
+    return nullopt;
+  }
+
+  auto module = self.frame_context->begin();
+  if (!module) {
+    OX_LOG_ERROR("failed to begin a frame ({})", gir::to_string(module.error()));
+    return nullopt;
+  }
+
+#if defined(TRACY_ENABLE)
+  self.render_device->profiler->collect(self.num_inflight_frames);
+#endif
+
+  self.num_frames += 1;
+  return std::move(*module);
 }
 
-auto RenderContext::swapchain_info(this const RenderContext& self) -> SwapchainInfo {
-  return {self.resources->swapchain.format(), self.resources->swapchain.extent(), self.resources->swapchain_generation};
+auto RenderContext::acquire_next_image(this RenderContext& self, gir::Module& module) -> gir::ValueId {
+  return module.acquire_next_image(self.swapchain, self.swapchain_format, gir::Samples::e1, self.swapchain_extent);
 }
 
-auto RenderContext::acquire_next_image(this RenderContext& self, vir::Module& module) -> vir::ValueID {
-  auto lock = std::shared_lock(self.frame_mutex);
-  OX_ASSERT(self.resources->swapchain.handle != VK_NULL_HANDLE, "swapchain has not been created");
-  return module.acquire_next_image(self.resources->swapchain);
+auto RenderContext::leave_at(this RenderContext& self, gir::ValueId value, gir::Access access) -> void {
+  self.frame_exports.insert_or_assign(value, access);
+}
+
+auto RenderContext::end_frame(this RenderContext& self, gir::Module&& module, gir::ValueId swapchain_image) -> void {
+  ZoneScoped;
+
+  for (const auto [value, access] : self.frame_exports) {
+    module.export_to(value, access);
+  }
+  self.frame_exports.clear();
+  module.present(swapchain_image);
+
+  // ahead of the frame on the same queue, so whatever it recorded reads uploaded data
+  self.flush_uploads();
+
+  const auto previous_frame = self.frame_context->last_sync_point();
+  auto frame = std::move(module);
+  const auto submitted = frame.submit();
+  if (submitted) {
+    return;
+  }
+
+  // one that only failed to present still ran
+  if (self.frame_context->last_sync_point() == previous_frame) {
+    self.last_dropped_frame = self.num_frames;
+  }
+
+  if (submitted.error() == gir::Error::OutOfDate) {
+    self.is_swapchain_stale = true;
+    return;
+  }
+
+  OX_LOG_ERROR("failed to submit the frame ({})", gir::to_string(submitted.error()));
+}
+
+auto RenderContext::begin_upload(this RenderContext& self) -> option<gir::Module> {
+  ZoneScoped;
+
+  self.flush_uploads();
+
+  auto module = self.upload_context->begin();
+  if (!module) {
+    OX_LOG_ERROR("failed to begin an upload module ({})", gir::to_string(module.error()));
+    return nullopt;
+  }
+
+  return std::move(*module);
+}
+
+auto RenderContext::end_upload(this RenderContext& self, gir::Module&& module) -> bool {
+  ZoneScoped;
+
+  auto work = std::move(module);
+  const auto submitted = work.submit();
+  if (!submitted) {
+    OX_LOG_ERROR("failed to submit an upload module ({})", gir::to_string(submitted.error()));
+    return false;
+  }
+
+  if (const auto waited = self.vulkan->driver().wait(submitted->sync_point); !waited) {
+    OX_LOG_ERROR("failed to wait for an upload module ({})", gir::to_string(waited.error()));
+    return false;
+  }
+
+  return true;
+}
+
+auto RenderContext::is_reached(this const RenderContext& self, gir::SyncPoint sync_point) -> bool {
+  return self.vulkan->driver().wait(sync_point, 0).has_value();
+}
+
+auto RenderContext::wait_idle(this const RenderContext& self) -> void {
+  ZoneScoped;
+
+  if (const auto waited = self.vulkan->wait_idle(); !waited) {
+    OX_LOG_ERROR("failed to wait for the device ({})", gir::to_string(waited.error()));
+  }
 }
 
 auto RenderContext::set_vsync(this RenderContext& self, bool enable) -> void {
   self.context_cvar.cvar_vsync.set(enable ? 1 : 0);
 }
 
-auto RenderContext::is_vsync(this const RenderContext& self) -> bool {
-  return self.present_mode == VK_PRESENT_MODE_FIFO_KHR;
+auto RenderContext::is_vsync(this const RenderContext& self) -> bool { return self.is_vsync_active; }
+
+auto RenderContext::allocator(this const RenderContext& self) -> gir::Allocator { return self.vulkan->allocator(); }
+
+auto RenderContext::free(this RenderContext& self, const gir::Buffer& buffer) -> void {
+  ZoneScoped;
+
+  if (buffer.is_null()) {
+    return;
+  }
+
+  {
+    auto lock = std::unique_lock(self.upload_mutex);
+    std::erase_if(self.pending_uploads, [&self, &buffer](const PendingUpload& upload) {
+      const auto* target = std::get_if<gir::Buffer>(&upload.target);
+      if (!target || target->external != buffer.external) {
+        return false;
+      }
+
+      self.allocator().free(upload.staging);
+      return true;
+    });
+  }
+
+  self.allocator().free(buffer);
 }
 
-auto RenderContext::compile(this RenderContext& self, vir::Module&& module) -> std::expected<vir::Program, VkResult> {
+auto RenderContext::free(this RenderContext& self, const gir::Image& image) -> void {
   ZoneScoped;
-  memory::ScopedStack stack;
-  auto lock = std::shared_lock(self.frame_mutex);
-  if (!self.graph) {
-    return std::unexpected(VK_ERROR_INITIALIZATION_FAILED);
+
+  if (image.is_null()) {
+    return;
   }
-  for (const auto& variable : module.variables) {
-    if (
-      const auto* swapchain = std::get_if<vir::AcquiredSwapchain>(&variable.value);
-      swapchain && (swapchain->handle != self.resources->swapchain.handle ||
-                    (swapchain->generation && swapchain->generation != self.resources->swapchain_generation))
-    ) {
-      return std::unexpected(VK_ERROR_OUT_OF_DATE_KHR);
+
+  {
+    auto lock = std::unique_lock(self.upload_mutex);
+    std::erase_if(self.pending_uploads, [&self, &image](const PendingUpload& upload) {
+      const auto* target = std::get_if<gir::Image>(&upload.target);
+      if (!target || target->external != image.external) {
+        return false;
+      }
+
+      if (!upload.staging.is_null()) {
+        self.allocator().free(upload.staging);
+      }
+      return true;
+    });
+  }
+
+  self.allocator().free(image);
+}
+
+auto RenderContext::free(this RenderContext& self, const AccelerationStructure& structure) -> void {
+  if (structure.is_null()) {
+    return;
+  }
+
+  auto lock = std::unique_lock(self.retired_mutex);
+  self.retired_structures.push_back({.structure = structure});
+}
+
+auto RenderContext::device_address(this const RenderContext& self, const gir::Buffer& buffer) -> u64 {
+  if (buffer.is_null()) {
+    return 0;
+  }
+
+  const auto info = VkBufferDeviceAddressInfo{
+    .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+    .pNext = nullptr,
+    .buffer = gir::vulkan::buffer_handle(buffer),
+  };
+  return self.render_device->table.getBufferDeviceAddress(&info) + buffer.offset;
+}
+
+auto RenderContext::queue_upload(this RenderContext& self, PendingUpload&& upload) -> void {
+  auto lock = std::unique_lock(self.upload_mutex);
+  self.pending_uploads.push_back(std::move(upload));
+}
+
+auto RenderContext::flush_uploads(this RenderContext& self) -> void {
+  ZoneScoped;
+
+  {
+    auto lock = std::shared_lock(self.upload_mutex);
+    if (self.pending_uploads.empty()) {
+      return;
     }
   }
-  auto roots = stack.alloc<vir::ValueID>(module.instructions.size());
-  auto count = 0_sz;
-  for (usize index = 0; index < module.instructions.size(); index++) {
-    if (std::holds_alternative<vir::ir::Export>(module.instructions[index])) {
-      roots[count++] = static_cast<vir::ValueID>(index);
+
+  auto module = self.upload_context->begin();
+  if (!module) {
+    OX_LOG_ERROR("failed to begin uploading ({})", gir::to_string(module.error()));
+    return;
+  }
+
+  // taken after the module began, a target freed from here on is kept until the module is done
+  auto uploads = std::vector<PendingUpload>{};
+  {
+    auto lock = std::unique_lock(self.upload_mutex);
+    uploads.swap(self.pending_uploads);
+  }
+
+  // one target can have several uploads. Only the first knows how it was used before this module, the others expect it
+  // the way the one ahead of them leaves it
+  auto last_accesses = ankerl::unordered_dense::map<std::tuple<usize, u64, u64>, gir::Access>{};
+  // nothing may use a resource after its export
+  auto exports = ankerl::unordered_dense::map<gir::ValueId, gir::Access>{};
+  for (auto& upload : uploads) {
+    upload.last_access = last_accesses.try_emplace(upload_target_key(upload), upload.last_access).first->second;
+    exports.insert_or_assign(record_upload(*module, upload), upload.rests_at);
+  }
+  for (const auto [target, rests_at] : exports) {
+    module->export_to(target, rests_at);
+  }
+
+  if (const auto submitted = module->submit(); !submitted) {
+    OX_LOG_ERROR("failed to submit {} uploads ({})", uploads.size(), gir::to_string(submitted.error()));
+  }
+
+  for (const auto& upload : uploads) {
+    if (!upload.staging.is_null()) {
+      self.allocator().free(upload.staging);
     }
   }
-  auto program = module.compile_all(self.graph->pipeline_bindings(), roots.first(count));
-  if (!program) {
-    return std::unexpected(program.error());
-  }
-  if (program_acquires_swapchain(*program)) {
-    program->presentation_generation = self.resources->swapchain_generation;
-  }
-  return program;
 }
 
-auto RenderContext::execute(this RenderContext& self, const vir::Program& program)
-  -> std::expected<vir::SubmitTicket, VkResult> {
+auto RenderContext::write_descriptor(
+  this RenderContext& self, u32 binding, u32 index, VkDescriptorType type, const VkDescriptorImageInfo& info
+) -> void {
+  const auto write = VkWriteDescriptorSet{
+    .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+    .pNext = nullptr,
+    .dstSet = self.render_device->descriptor_set,
+    .dstBinding = binding,
+    .dstArrayElement = index,
+    .descriptorCount = 1,
+    .descriptorType = type,
+    .pImageInfo = &info,
+    .pBufferInfo = nullptr,
+    .pTexelBufferView = nullptr,
+  };
+  auto lock = std::unique_lock(self.descriptor_mutex);
+  self.render_device->table.updateDescriptorSets(1, &write, 0, nullptr);
+}
+
+auto RenderContext::acceleration_structure_sizes(
+  this const RenderContext& self, const gir::vulkan::AccelerationStructureBuild& build
+) -> VkAccelerationStructureBuildSizesInfoKHR {
   ZoneScoped;
-  auto lock = std::shared_lock(self.frame_mutex);
-  if (!self.frame) {
-    return std::unexpected(VK_ERROR_INITIALIZATION_FAILED);
+
+  auto counts = ankerl::svector<u32, 1>{};
+  for (const auto& range : build.ranges) {
+    counts.push_back(range.primitiveCount);
   }
-  if (program_acquires_swapchain(program) && program.presentation_generation != self.resources->swapchain_generation) {
-    return std::unexpected(VK_ERROR_OUT_OF_DATE_KHR);
-  }
-  return self.graph->execute(program, *self.frame);
+
+  auto info = build.info;
+  info.geometryCount = static_cast<u32>(build.geometries.size());
+  info.pGeometries = build.geometries.data();
+  auto sizes = VkAccelerationStructureBuildSizesInfoKHR{};
+  sizes.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR;
+  self.render_device->table.getAccelerationStructureBuildSizesKHR(
+    VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
+    &info,
+    counts.data(),
+    &sizes
+  );
+
+  return sizes;
 }
 
-auto RenderContext::execute(this RenderContext& self, const vir::Program& program, vir::FrameAllocator& allocator)
-  -> std::expected<vir::SubmitTicket, VkResult> {
-  auto lock = std::shared_lock(self.frame_mutex);
-  if (!self.graph || allocator.upstream != self.persistent.get()) {
-    return std::unexpected(VK_ERROR_INITIALIZATION_FAILED);
-  }
-  if (program_acquires_swapchain(program) && program.presentation_generation != self.resources->swapchain_generation) {
-    return std::unexpected(VK_ERROR_OUT_OF_DATE_KHR);
-  }
-  return self.graph->execute(program, allocator);
-}
-
-auto RenderContext::execute_blocking(this RenderContext& self, vir::Module&& module)
-  -> std::expected<vir::SubmitTicket, VkResult> {
+auto RenderContext::create_acceleration_structure(
+  this const RenderContext& self, VkAccelerationStructureTypeKHR type, u64 size, std::string_view name
+) -> option<AccelerationStructure> {
   ZoneScoped;
-  const auto program = self.compile(std::move(module));
-  if (!program) {
-    return std::unexpected(program.error());
-  }
-  return self.execute_blocking(*program);
-}
 
-auto RenderContext::execute_blocking(this RenderContext& self, const vir::Program& program)
-  -> std::expected<vir::SubmitTicket, VkResult> {
-  ZoneScoped;
-  auto allocator = vir::FrameAllocator(*self.persistent);
-  const auto ticket = self.execute(program, allocator);
-  if (!ticket) {
-    return std::unexpected(ticket.error());
-  }
-  const auto waited = self.wait(*ticket);
-  if (!waited) {
-    return std::unexpected(waited.error());
-  }
-  return ticket;
-}
-
-auto RenderContext::allocate_staging(this RenderContext& self, std::span<const u8> data)
-  -> std::expected<vir::Buffer, VkResult> {
-  ZoneScoped;
-  if (data.empty()) {
-    return std::unexpected(VK_ERROR_INITIALIZATION_FAILED);
-  }
-
-  auto buffer = self.persistent->allocate_buffer({
-    .size = data.size_bytes(),
-    .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-    .location = vir::MemoryLocation::CpuToGpu,
-    .alignment = 16,
-    .name = "staging",
+  const auto buffer = self.allocator().allocate_buffer({
+    .size = size,
+    .usage = gir::BufferUsage::Storage,
+    .location = gir::MemoryLocation::GpuOnly,
+    .alignment = STRUCTURE_ALIGNMENT,
+    .name = name,
   });
   if (!buffer) {
-    return std::unexpected(buffer.error());
+    return nullopt;
   }
 
-  const auto written = buffer->write_bytes(0, data);
-  const auto flushed = written ? self.persistent->flush_buffer(*buffer) : std::expected<void, VkResult>{};
-  if (!written || !flushed) {
-    self.persistent->deallocate_buffer(*buffer);
-    return std::unexpected(!written ? written.error() : flushed.error());
+  const auto create_info = VkAccelerationStructureCreateInfoKHR{
+    .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR,
+    .pNext = nullptr,
+    .createFlags = 0,
+    .buffer = gir::vulkan::buffer_handle(*buffer),
+    .offset = buffer->offset,
+    .size = size,
+    .type = type,
+    .deviceAddress = 0,
+  };
+  const auto& table = self.render_device->table;
+  auto handle = VkAccelerationStructureKHR{VK_NULL_HANDLE};
+  if (table.createAccelerationStructureKHR(&create_info, nullptr, &handle) != VK_SUCCESS) {
+    self.allocator().free(*buffer);
+    return nullopt;
   }
 
-  return buffer;
+  self.set_name(VK_OBJECT_TYPE_ACCELERATION_STRUCTURE_KHR, gir::vulkan::to_handle(handle), name);
+  const auto address_info = VkAccelerationStructureDeviceAddressInfoKHR{
+    .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR,
+    .pNext = nullptr,
+    .accelerationStructure = handle,
+  };
+
+  return AccelerationStructure{
+    .handle = gir::vulkan::acceleration_structure(handle),
+    .buffer = *buffer,
+    .device_address = table.getAccelerationStructureDeviceAddressKHR(&address_info),
+  };
 }
 
-auto RenderContext::submit_upload(
-  this RenderContext& self, vir::Module&& module, std::vector<vir::Buffer> staging, UploadBatch* batch
-) -> std::expected<vir::SubmitTicket, VkResult> {
+auto RenderContext::destroy_structure(this const RenderContext& self, const AccelerationStructure& structure) -> void {
+  self.render_device->table.destroyAccelerationStructureKHR(
+    gir::vulkan::from_handle<VkAccelerationStructureKHR>(structure.handle.handle),
+    nullptr
+  );
+  self.allocator().free(structure.buffer);
+}
+
+auto RenderContext::create_query_pool(this const RenderContext& self, VkQueryType type, u32 count) -> VkQueryPool {
+  auto create_info = VkQueryPoolCreateInfo{};
+  create_info.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+  create_info.queryType = type;
+  create_info.queryCount = count;
+  auto pool = VkQueryPool{VK_NULL_HANDLE};
+  const auto result = self.render_device->table.createQueryPool(&create_info, nullptr, &pool);
+
+  return result == VK_SUCCESS ? pool : VK_NULL_HANDLE;
+}
+
+auto RenderContext::read_query_pool(this const RenderContext& self, VkQueryPool pool, std::span<u64> results) -> bool {
+  const auto result = self.render_device->table.getQueryPoolResults(
+    pool,
+    0,
+    static_cast<u32>(results.size()),
+    results.size_bytes(),
+    results.data(),
+    sizeof(u64),
+    VK_QUERY_RESULT_64_BIT
+  );
+
+  return result == VK_SUCCESS;
+}
+
+auto RenderContext::destroy_query_pool(this const RenderContext& self, VkQueryPool pool) -> void {
+  self.render_device->table.destroyQueryPool(pool, nullptr);
+}
+
+auto RenderContext::create_image_view(this RenderContext& self, const gir::Image& image, const ImageViewInfo& info)
+  -> ImageViewID {
   ZoneScoped;
-  const auto free_staging = [&] {
-    for (const auto& buffer : staging) {
-      self.persistent->deallocate_buffer(buffer);
+
+  const auto format = info.format == gir::Format::Undefined ? image.format : info.format;
+  const auto create_info = VkImageViewCreateInfo{
+    .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+    .pNext = nullptr,
+    .flags = 0,
+    .image = gir::vulkan::image_handle(image),
+    .viewType = to_vk_view_type(info.view_type, image),
+    .format = self.vulkan->format(format),
+    .components = info.components,
+    .subresourceRange = {
+      .aspectMask = shader_aspect(format),
+      .baseMipLevel = info.range.base_level,
+      .levelCount = info.range.level_count,
+      .baseArrayLayer = info.range.base_layer,
+      .layerCount = info.range.layer_count,
+    },
+  };
+  const auto& table = self.render_device->table;
+  auto view = VkImageView{VK_NULL_HANDLE};
+  if (const auto result = table.createImageView(&create_info, nullptr, &view); result != VK_SUCCESS) {
+    OX_LOG_ERROR("failed to create image view '{}' ({})", info.name, std::to_underlying(result));
+    return ImageViewID::Invalid;
+  }
+
+  const auto id = self.image_views.create_slot(VkImageView{view});
+  const auto index = SlotMap_decode_id(id).index;
+  const auto is_sampled = gir::intersects(image.usage, gir::ImageUsage::Sampled);
+  const auto is_storage = gir::intersects(image.usage, gir::ImageUsage::Storage);
+  const auto& capacities = self.render_device->descriptor_counts;
+  if (
+    (is_sampled && index >= capacities[DescriptorTable_SampledImageIndex]) ||
+    (is_storage && index >= capacities[DescriptorTable_StorageImageIndex])
+  ) {
+    OX_LOG_ERROR("no bindless descriptor left for image view '{}'", info.name);
+    self.image_views.destroy_slot(id);
+    table.destroyImageView(view, nullptr);
+    return ImageViewID::Invalid;
+  }
+
+  self.set_name(VK_OBJECT_TYPE_IMAGE_VIEW, gir::vulkan::to_handle(view), info.name);
+
+  // gir keeps images that shaders read or write in the general layout
+  const auto descriptor = VkDescriptorImageInfo{VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_GENERAL};
+  if (is_sampled) {
+    self.write_descriptor(DescriptorTable_SampledImageIndex, index, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, descriptor);
+  }
+  if (is_storage) {
+    self.write_descriptor(DescriptorTable_StorageImageIndex, index, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, descriptor);
+  }
+
+  return id;
+}
+
+auto RenderContext::destroy_image_view(this RenderContext& self, ImageViewID id) -> void {
+  if (id == ImageViewID::Invalid) {
+    return;
+  }
+
+  auto lock = std::unique_lock(self.retired_mutex);
+  self.retired_image_views.push_back({.id = id});
+}
+
+auto RenderContext::image_view(this const RenderContext& self, ImageViewID id) -> VkImageView {
+  return self.image_views.copy_slot(id).value_or(VkImageView{VK_NULL_HANDLE});
+}
+
+auto RenderContext::seal_retired(this RenderContext& self, gir::SyncPoint last_use) -> void {
+  auto lock = std::unique_lock(self.retired_mutex);
+  for (auto& retired : self.retired_image_views) {
+    if (!retired.last_use) {
+      retired.last_use = last_use;
     }
-  };
-
-  auto program = self.compile(std::move(module));
-  if (!program) {
-    free_staging();
-    return std::unexpected(program.error());
   }
-
-  auto allocator = std::make_unique<vir::FrameAllocator>(*self.persistent);
-  const auto ticket = self.execute(*program, *allocator);
-  if (!ticket) {
-    allocator.reset();
-    free_staging();
-    return std::unexpected(ticket.error());
+  for (auto& retired : self.retired_structures) {
+    if (!retired.last_use) {
+      retired.last_use = last_use;
+    }
   }
-
-  if (batch) {
-    batch->add_upload({.allocator = std::move(allocator), .staging = std::move(staging), .ticket = *ticket});
-    return ticket;
-  }
-
-  const auto waited = self.wait(*ticket);
-  allocator.reset();
-  free_staging();
-  if (!waited) {
-    return std::unexpected(waited.error());
-  }
-
-  return ticket;
 }
 
-auto RenderContext::wait(this const RenderContext& self, vir::SubmitTicket ticket) -> std::expected<void, VkResult> {
-  return self.context->wait(ticket);
-}
-
-auto RenderContext::is_retired(this const RenderContext& self, vir::SubmitTicket ticket) -> bool {
-  return self.context->is_complete(ticket);
-}
-
-auto RenderContext::wait(this const RenderContext& self) -> void {
-  auto* queue = self.context->queue(vir::DomainFlag::Graphics);
-  auto lock = std::unique_lock(queue->submit_mutex);
-  self.context->wait_idle();
-}
-
-auto RenderContext::create_persistent_descriptor_set(
-  this RenderContext& self,
-  std::span<const VkDescriptorSetLayoutBinding> bindings,
-  std::span<const VkDescriptorBindingFlags> binding_flags
-) -> std::expected<DescriptorSet, VkResult> {
+auto RenderContext::collect_retired(this RenderContext& self) -> void {
   ZoneScoped;
-  if (bindings.empty() || bindings.size() != binding_flags.size()) {
-    return std::unexpected(VK_ERROR_INITIALIZATION_FAILED);
-  }
-  auto stack = memory::ScopedStack{};
-  auto sizes = stack.alloc<VkDescriptorPoolSize>(bindings.size());
-  for (usize index = 0; index < sizes.size(); index++) {
-    sizes[index] = {bindings[index].descriptorType, bindings[index].descriptorCount};
-  }
-  const auto pool_info = VkDescriptorPoolCreateInfo{
-    .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-    .pNext = nullptr,
-    .flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT,
-    .maxSets = 1,
-    .poolSizeCount = static_cast<u32>(sizes.size()),
-    .pPoolSizes = sizes.data(),
-  };
-  auto descriptor = DescriptorSet{};
-  const auto& fn = self.context->fn;
-  auto result = fn.vkCreateDescriptorPool(self.device, &pool_info, nullptr, &descriptor.pool);
-  if (result != VK_SUCCESS) {
-    return std::unexpected(result);
-  }
-  const auto flags = VkDescriptorSetLayoutBindingFlagsCreateInfo{
-    .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
-    .pNext = nullptr,
-    .bindingCount = static_cast<u32>(binding_flags.size()),
-    .pBindingFlags = binding_flags.data(),
-  };
-  const auto layout_info = VkDescriptorSetLayoutCreateInfo{
-    .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-    .pNext = &flags,
-    .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
-    .bindingCount = static_cast<u32>(bindings.size()),
-    .pBindings = bindings.data(),
-  };
-  result = fn.vkCreateDescriptorSetLayout(self.device, &layout_info, nullptr, &descriptor.layout);
-  if (result != VK_SUCCESS) {
-    fn.vkDestroyDescriptorPool(self.device, descriptor.pool, nullptr);
-    return std::unexpected(result);
-  }
-  const auto allocate = VkDescriptorSetAllocateInfo{
-    .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-    .pNext = nullptr,
-    .descriptorPool = descriptor.pool,
-    .descriptorSetCount = 1,
-    .pSetLayouts = &descriptor.layout,
-  };
-  result = fn.vkAllocateDescriptorSets(self.device, &allocate, &descriptor.set);
-  if (result != VK_SUCCESS) {
-    fn.vkDestroyDescriptorSetLayout(self.device, descriptor.layout, nullptr);
-    fn.vkDestroyDescriptorPool(self.device, descriptor.pool, nullptr);
-    return std::unexpected(result);
-  }
-  descriptor.bindings.assign(bindings.begin(), bindings.end());
-  descriptor.flags.assign(binding_flags.begin(), binding_flags.end());
-  return descriptor;
+
+  auto lock = std::unique_lock(self.retired_mutex);
+  std::erase_if(self.retired_image_views, [&self](const RetiredImageView& retired) {
+    if (!retired.last_use || !self.is_reached(*retired.last_use)) {
+      return false;
+    }
+
+    self.render_device->table.destroyImageView(self.image_view(retired.id), nullptr);
+    self.image_views.destroy_slot(retired.id);
+    return true;
+  });
+  std::erase_if(self.retired_structures, [&self](const RetiredStructure& retired) {
+    if (!retired.last_use || !self.is_reached(*retired.last_use)) {
+      return false;
+    }
+
+    self.destroy_structure(retired.structure);
+    return true;
+  });
 }
 
-auto RenderContext::commit_descriptor_set(this RenderContext& self, std::span<const VkWriteDescriptorSet> writes)
+auto RenderContext::sampler(this RenderContext& self, const SamplerInfo& info) -> SamplerID {
+  using Entry = std::pair<SamplerInfo, SamplerID>;
+
+  {
+    auto lock = std::shared_lock(self.sampler_mutex);
+    const auto it = std::ranges::find(self.samplers_by_info, info, &Entry::first);
+    if (it != self.samplers_by_info.end()) {
+      return it->second;
+    }
+  }
+
+  ZoneScoped;
+
+  auto lock = std::unique_lock(self.sampler_mutex);
+  const auto it = std::ranges::find(self.samplers_by_info, info, &Entry::first);
+  if (it != self.samplers_by_info.end()) {
+    return it->second;
+  }
+
+  const auto reduction_info = VkSamplerReductionModeCreateInfo{
+    .sType = VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO,
+    .pNext = nullptr,
+    .reductionMode = info.reduction_mode,
+  };
+  const auto create_info = VkSamplerCreateInfo{
+    .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+    .pNext = info.reduction_mode == VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE ? nullptr : &reduction_info,
+    .flags = 0,
+    .magFilter = info.mag_filter,
+    .minFilter = info.min_filter,
+    .mipmapMode = info.mipmap_mode,
+    .addressModeU = info.address_mode_u,
+    .addressModeV = info.address_mode_v,
+    .addressModeW = info.address_mode_w,
+    .mipLodBias = 0.0f,
+    .anisotropyEnable = info.max_anisotropy > 0.0f,
+    .maxAnisotropy = info.max_anisotropy,
+    .compareEnable = info.compare_op != VK_COMPARE_OP_NEVER,
+    .compareOp = info.compare_op,
+    .minLod = info.min_lod,
+    .maxLod = info.max_lod,
+    .borderColor = info.border_color,
+    .unnormalizedCoordinates = VK_FALSE,
+  };
+  const auto& table = self.render_device->table;
+  auto handle = VkSampler{VK_NULL_HANDLE};
+  if (const auto result = table.createSampler(&create_info, nullptr, &handle); result != VK_SUCCESS) {
+    OX_LOG_ERROR("failed to create a sampler ({})", std::to_underlying(result));
+    return SamplerID::Invalid;
+  }
+
+  const auto id = self.samplers.create_slot(VkSampler{handle});
+  const auto index = SlotMap_decode_id(id).index;
+  if (index >= self.render_device->descriptor_counts[DescriptorTable_SamplerIndex]) {
+    OX_LOG_ERROR("no bindless descriptor left for a sampler");
+    self.samplers.destroy_slot(id);
+    table.destroySampler(handle, nullptr);
+    return SamplerID::Invalid;
+  }
+
+  self.write_descriptor(
+    DescriptorTable_SamplerIndex,
+    index,
+    VK_DESCRIPTOR_TYPE_SAMPLER,
+    {handle, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED}
+  );
+  self.samplers_by_info.emplace_back(info, id);
+  return id;
+}
+
+auto RenderContext::sampler_handle(this RenderContext& self, const SamplerInfo& info) -> gir::Sampler {
+  return gir::vulkan::sampler(self.samplers.copy_slot(self.sampler(info)).value_or(VkSampler{VK_NULL_HANDLE}));
+}
+
+auto RenderContext::set_name(this const RenderContext& self, VkObjectType type, u64 handle, std::string_view name)
   -> void {
-  auto lock = std::unique_lock(self.descriptor_mutex);
-  self.context->fn.vkUpdateDescriptorSets(self.device, static_cast<u32>(writes.size()), writes.data(), 0, nullptr);
-}
+  const auto& table = self.render_device->table;
+  if (!table.fp_vkSetDebugUtilsObjectNameEXT || name.empty()) {
+    return;
+  }
 
-auto RenderContext::bindless_set(this const RenderContext& self) -> vir::BindlessDescriptorSet {
-  const auto& descriptor = self.resources->descriptor_set;
-  return {.index = 1, .layout = descriptor.layout, .set = descriptor.set};
+  auto stack = memory::ScopedStack{};
+  const auto info = VkDebugUtilsObjectNameInfoEXT{
+    .sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_NAME_INFO_EXT,
+    .pNext = nullptr,
+    .objectType = type,
+    .objectHandle = handle,
+    .pObjectName = stack.null_terminate_cstr(name),
+  };
+  table.setDebugUtilsObjectNameEXT(&info);
 }
 
 auto RenderContext::create_pipeline(this RenderContext& self, const ShaderPipelineData& pipeline_data) -> bool {
   ZoneScoped;
+
+  const auto& name = pipeline_data.module_name;
   if (const auto missing = missing_shader_feature(self.features, pipeline_data.required_features); !missing.empty()) {
-    OX_LOG_INFO("skipped pipeline {}, device has no {} support", pipeline_data.module_name, missing);
+    OX_LOG_INFO("skipped pipeline {}, device has no {} support", name, missing);
     return true;
   }
-  if (pipeline_data.entry_points.empty() || pipeline_data.module_name.empty()) {
+
+  if (self.pipelines.contains(name)) {
+    OX_LOG_ERROR("pipeline {} is already declared", name);
     return false;
   }
-  auto lock = std::unique_lock(self.resources->pipeline_mutex);
-  if (self.resources->pipeline_names.contains(pipeline_data.module_name)) {
-    OX_LOG_ERROR("pipeline {} is already declared", pipeline_data.module_name);
-    return false;
+
+  auto stack = memory::ScopedStack{};
+  auto shaders = stack.alloc<gir::ShaderInfo>(pipeline_data.entry_points.size());
+  for (const auto& [shader, entry] : std::views::zip(shaders, pipeline_data.entry_points)) {
+    const auto stage = to_gir_stage(entry.shader_stage);
+    const auto reflection = to_gir_reflection(stack, *self.vulkan, stage, entry.layout);
+    if (!reflection) {
+      OX_LOG_ERROR("{} of pipeline {} uses a descriptor or vertex format gir lacks", entry.name, name);
+      return false;
+    }
+
+    shader = {
+      .stage = stage,
+      .code = entry.spirv,
+      .entry_point = entry.layout.entry_point,
+      .reflection = *reflection,
+    };
   }
-  auto bindless = option<vir::BindlessDescriptorSet>{};
+
+  auto info = gir::PipelineInfo{
+    .name = name,
+    .shaders = shaders,
+    .groups = make_shader_groups(stack, shaders),
+  };
   if (pipeline_data.required_features & ShaderFeatureFlag::Bindless) {
-    bindless = self.bindless_set();
-  }
-  auto shaders = std::vector<vir::ShaderCode>{};
-  for (const auto& entry : pipeline_data.entry_points) {
-    shaders.push_back({.spirv = entry.spirv, .layout = entry.layout});
-  }
-  const auto is_ray_tracing = std::ranges::any_of(
-    pipeline_data.entry_points,
-    [](const ShaderEntryPointData& entry) -> bool { return entry.shader_stage == ShaderStage::RayGeneration; }
-  );
-  auto declared = std::expected<vir::PipelineID, VkResult>(std::unexpected(VK_ERROR_INITIALIZATION_FAILED));
-  if (is_ray_tracing) {
-    declared = self.graph->declare_ray_tracing_pipeline(
-      {.shaders = std::move(shaders), .bindless = bindless, .name = pipeline_data.module_name}
-    );
-  } else if (
-    pipeline_data.entry_points.size() == 1 && pipeline_data.entry_points[0].shader_stage == ShaderStage::Compute
-  ) {
-    declared = self.graph->declare_compute_pipeline(
-      {.shader = std::move(shaders[0]), .bindless = bindless, .name = pipeline_data.module_name}
-    );
-  } else {
-    declared = self.graph->declare_graphics_pipeline(
-      {.shaders = std::move(shaders), .bindless = bindless, .name = pipeline_data.module_name}
+    info.bindless = gir::vulkan::bindless_set(
+      BINDLESS_SET_INDEX,
+      self.render_device->descriptor_layout,
+      self.render_device->descriptor_set
     );
   }
-  if (!declared) {
-    OX_LOG_ERROR("failed to declare pipeline {} ({})", pipeline_data.module_name, std::to_underlying(declared.error()));
+
+  const auto created = self.vulkan->driver().create_pipeline(info);
+  if (!created) {
+    // gir prints which shader and binding it was to stderr
+    OX_LOG_ERROR("failed to create pipeline {} ({})", name, gir::to_string(created.error()));
     return false;
   }
-  const auto id = self.resources->pipelines.create_slot(std::move(*declared));
-  self.resources->pipeline_names.emplace(pipeline_data.module_name, id);
+
+  self.pipelines.emplace(name, *created);
   return true;
 }
 
-auto RenderContext::pipeline(this const RenderContext& self, std::string_view name) -> vir::PipelineID {
-  auto lock = std::shared_lock(self.resources->pipeline_mutex);
-  const auto it = self.resources->pipeline_names.find(name);
-  return it == self.resources->pipeline_names.end() ? vir::PipelineID::Invalid : self.pipeline(it->second);
-}
-
-auto RenderContext::pipeline(this const RenderContext& self, PipelineID id) -> vir::PipelineID {
-  return self.resources->pipelines.copy_slot(id).value_or(vir::PipelineID::Invalid);
-}
-
-auto RenderContext::load_shader_pack(this RenderContext& self, const AssetFile& pack) -> void {
+auto RenderContext::create_pipelines(this RenderContext& self, const AssetFile& pack) -> void {
   ZoneScoped;
 
   for (const auto& entry : pack.entries) {
-    const auto* pipeline_data = std::get_if<ShaderPipelineData>(&entry.data);
-    if (!pipeline_data) {
-      continue;
+    if (const auto* pipeline_data = std::get_if<ShaderPipelineData>(&entry.data)) {
+      self.create_pipeline(*pipeline_data);
     }
-
-    self.create_pipeline(*pipeline_data);
   }
+}
+
+auto RenderContext::pipeline(this const RenderContext& self, std::string_view name) -> gir::PipelineId {
+  const auto it = self.pipelines.find(name);
+  return it == self.pipelines.end() ? gir::PipelineId::Invalid : it->second;
 }
 
 auto RenderContext::use_mesh_shaders(this const RenderContext& self) -> bool {
@@ -1175,494 +1647,10 @@ auto RenderContext::use_mesh_shaders(this const RenderContext& self) -> bool {
 }
 
 auto RenderContext::use_ray_tracing(this const RenderContext& self) -> bool {
-  return (self.features & Feature::RayTracing) && self.context_cvar.cvar_ray_tracing.as_bool() && self.context &&
-         self.context->fn.vkGetAccelerationStructureDeviceAddressKHR != nullptr;
+  return (self.features & Feature::RayTracing) && self.context_cvar.cvar_ray_tracing.as_bool();
 }
 
 auto RenderContext::use_ray_tracing_pipeline(this const RenderContext& self) -> bool {
   return self.use_ray_tracing() && (self.features & Feature::RayTracingPipeline);
 }
-
-auto RenderContext::as_scratch_alignment(this const RenderContext& self) -> u64 {
-  return self.context->acceleration_structure_scratch_alignment;
-}
-auto RenderContext::allocate_buffer(this RenderContext& self, const vir::BufferInfo& info)
-  -> std::expected<BufferID, VkResult> {
-  ZoneScoped;
-  auto value = self.persistent->allocate_buffer(info);
-  if (!value) {
-    return std::unexpected(value.error());
-  }
-  return self.resources->buffers.create_slot(std::move(*value));
-}
-
-auto RenderContext::destroy_buffer(this RenderContext& self, BufferID id) -> void {
-  retire_resource(self, self.resources->buffers, id);
-}
-
-auto RenderContext::buffer(this const RenderContext& self, BufferID id) -> vir::Buffer {
-  return live_resource(*self.resources, self.resources->buffers, id);
-}
-
-auto RenderContext::allocate_frame_buffer(this RenderContext& self, const vir::BufferInfo& info)
-  -> std::expected<vir::Buffer, VkResult> {
-  auto lock = std::unique_lock(self.frame_mutex);
-  if (!self.frame) {
-    return std::unexpected(VK_ERROR_INITIALIZATION_FAILED);
-  }
-  return self.frame->allocate_buffer(info);
-}
-
-auto RenderContext::upload_frame_buffer(this RenderContext& self, std::span<const u8> data, std::string_view name)
-  -> std::expected<vir::Buffer, VkResult> {
-  ZoneScoped;
-  auto buffer = self.allocate_frame_buffer({
-    .size = std::max<u64>(data.size_bytes(), 16),
-    .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
-             VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
-             VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-    .location = vir::MemoryLocation::CpuToGpu,
-    .alignment = 16,
-    .name = std::string(name),
-  });
-  if (!buffer) {
-    return std::unexpected(buffer.error());
-  }
-
-  if (!data.empty()) {
-    if (const auto written = buffer->write_bytes(0, data); !written) {
-      return std::unexpected(written.error());
-    }
-  }
-
-  if (const auto flushed = self.persistent->flush_buffer(*buffer); !flushed) {
-    return std::unexpected(flushed.error());
-  }
-
-  return buffer;
-}
-
-auto RenderContext::resize_buffer(this RenderContext& self, BufferID& id, u64 size, std::string_view name)
-  -> std::expected<bool, VkResult> {
-  ZoneScoped;
-  const auto current = id != BufferID::Invalid ? self.buffer(id).size : 0_u64;
-  if (id != BufferID::Invalid && size <= current) {
-    return false;
-  }
-
-  auto grown = self.allocate_buffer({
-    .size = std::max({size, current * 2, 16_u64}),
-    .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
-             VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
-             VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-    .location = vir::MemoryLocation::GpuOnly,
-    .name = std::string(name),
-  });
-  if (!grown) {
-    return std::unexpected(grown.error());
-  }
-
-  if (id != BufferID::Invalid) {
-    self.destroy_buffer(id);
-  }
-
-  id = *grown;
-  return true;
-}
-
-auto RenderContext::staging_buffer(
-  this RenderContext& self, vir::FrameAllocator& allocator, std::span<const u8> data, u64 alignment
-) -> std::expected<vir::Buffer, VkResult> {
-  ZoneScoped;
-  if (allocator.upstream != self.persistent.get() || data.empty()) {
-    return std::unexpected(VK_ERROR_INITIALIZATION_FAILED);
-  }
-  auto value = allocator.allocate_buffer({
-    .size = data.size_bytes(),
-    .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-    .location = vir::MemoryLocation::CpuToGpu,
-    .alignment = alignment,
-  });
-  if (!value) {
-    return std::unexpected(value.error());
-  }
-  if (const auto written = value->write_bytes(0, data); !written) {
-    return std::unexpected(written.error());
-  }
-  if (const auto flushed = self.persistent->flush_buffer(*value); !flushed) {
-    return std::unexpected(flushed.error());
-  }
-  return value;
-}
-
-auto RenderContext::allocate_image(this RenderContext& self, const vir::ImageInfo& info)
-  -> std::expected<ImageID, VkResult> {
-  ZoneScoped;
-  auto value = self.persistent->allocate_image(info);
-  if (!value) {
-    return std::unexpected(value.error());
-  }
-  return self.resources->images.create_slot(std::move(*value));
-}
-
-auto RenderContext::destroy_image(this RenderContext& self, ImageID id) -> void {
-  retire_resource(self, self.resources->images, id);
-}
-
-auto RenderContext::image(this const RenderContext& self, ImageID id) -> vir::Image {
-  return live_resource(*self.resources, self.resources->images, id);
-}
-
-auto RenderContext::allocate_image_view(this RenderContext& self, const vir::ImageViewInfo& info, bool write_bindless)
-  -> std::expected<ImageViewID, VkResult> {
-  ZoneScoped;
-  const auto usage_info = VkImageViewUsageCreateInfo{
-    .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
-    .pNext = nullptr,
-    .usage = static_cast<VkImageUsageFlags>(info.usage),
-  };
-  const auto create_info = VkImageViewCreateInfo{
-    .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-    .pNext = vir::is_empty(info.usage) ? nullptr : &usage_info,
-    .flags = static_cast<VkImageViewCreateFlags>(info.flags),
-    .image = info.image,
-    .viewType = static_cast<VkImageViewType>(info.view_type),
-    .format = static_cast<VkFormat>(info.format),
-    .components = std::bit_cast<VkComponentMapping>(info.components),
-    .subresourceRange = info.range,
-  };
-  auto handle = VkImageView{VK_NULL_HANDLE};
-  if (
-    const auto result = self.context->fn.vkCreateImageView(self.device, &create_info, nullptr, &handle);
-    result != VK_SUCCESS
-  ) {
-    return std::unexpected(result);
-  }
-  auto id = self.resources->image_views.create_slot(vir::ImageView{handle});
-  const auto index = SlotMap_decode_id(id).index;
-  const auto& descriptor = self.resources->descriptor_set;
-  // bounds apply to deferred writes too, upload batches write into the same arrays
-  if (
-    (vir::intersects(info.usage, vir::ImageUsageFlags::Sampled) &&
-     index >= descriptor_capacity(descriptor, DescriptorTable_SampledImageIndex)) ||
-    (vir::intersects(info.usage, vir::ImageUsageFlags::Storage) &&
-     index >= descriptor_capacity(descriptor, DescriptorTable_StorageImageIndex))
-  ) {
-    self.resources->image_views.destroy_slot(id);
-    self.persistent->deallocate_image_view(handle);
-    return std::unexpected(VK_ERROR_OUT_OF_POOL_MEMORY);
-  }
-  self.context->set_name(VK_OBJECT_TYPE_IMAGE_VIEW, handle, info.name);
-  if (!write_bindless) {
-    return id;
-  }
-  const auto sampled = VkDescriptorImageInfo{VK_NULL_HANDLE, handle, VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL};
-  const auto storage = VkDescriptorImageInfo{VK_NULL_HANDLE, handle, VK_IMAGE_LAYOUT_GENERAL};
-  auto writes = std::array<VkWriteDescriptorSet, 2>{};
-  auto count = 0_sz;
-  for (const auto [usage, binding, type, image_info] : {
-         std::tuple{
-           vir::ImageUsageFlags::Sampled,
-           DescriptorTable_SampledImageIndex,
-           VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
-           &sampled
-         },
-         std::tuple{
-           vir::ImageUsageFlags::Storage,
-           DescriptorTable_StorageImageIndex,
-           VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-           &storage
-         },
-       }) {
-    if (vir::intersects(info.usage, usage)) {
-      writes[count++] = {
-        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-        .pNext = nullptr,
-        .dstSet = descriptor.set,
-        .dstBinding = binding,
-        .dstArrayElement = index,
-        .descriptorCount = 1,
-        .descriptorType = type,
-        .pImageInfo = image_info,
-        .pBufferInfo = nullptr,
-        .pTexelBufferView = nullptr,
-      };
-    }
-  }
-  if (count) {
-    self.commit_descriptor_set(std::span(writes).first(count));
-  }
-  return id;
-}
-
-auto RenderContext::destroy_image_view(this RenderContext& self, ImageViewID id) -> void {
-  retire_resource(self, self.resources->image_views, id);
-}
-
-auto RenderContext::image_view(this const RenderContext& self, ImageViewID id) -> vir::ImageView {
-  return live_resource(*self.resources, self.resources->image_views, id);
-}
-
-auto RenderContext::allocate_sampler(this RenderContext& self, const vir::SamplerInfo& info, bool write_bindless)
-  -> std::expected<SamplerID, VkResult> {
-  ZoneScoped;
-  auto value = self.persistent->allocate_sampler(info);
-  if (!value) {
-    return std::unexpected(value.error());
-  }
-  const auto id = self.resources->samplers.create_slot(vir::Sampler{*value});
-  const auto index = SlotMap_decode_id(id).index;
-  const auto& descriptor = self.resources->descriptor_set;
-  if (index >= descriptor_capacity(descriptor, DescriptorTable_SamplerIndex)) {
-    self.resources->samplers.destroy_slot(id);
-    self.persistent->deallocate_sampler(*value);
-    return std::unexpected(VK_ERROR_OUT_OF_POOL_MEMORY);
-  }
-  if (write_bindless) {
-    const auto image_info = VkDescriptorImageInfo{*value, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
-    const auto write = VkWriteDescriptorSet{
-      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-      .pNext = nullptr,
-      .dstSet = descriptor.set,
-      .dstBinding = DescriptorTable_SamplerIndex,
-      .dstArrayElement = index,
-      .descriptorCount = 1,
-      .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER,
-      .pImageInfo = &image_info,
-      .pBufferInfo = nullptr,
-      .pTexelBufferView = nullptr,
-    };
-    self.commit_descriptor_set(std::span(&write, 1));
-  }
-  return id;
-}
-
-auto RenderContext::destroy_sampler(this RenderContext& self, SamplerID id) -> void {
-  retire_resource(self, self.resources->samplers, id);
-}
-
-auto RenderContext::sampler(this const RenderContext& self, SamplerID id) -> vir::Sampler {
-  return live_resource(*self.resources, self.resources->samplers, id);
-}
-
-auto RenderContext::allocate_acceleration_structure(
-  this RenderContext& self, VkAccelerationStructureTypeKHR type, u64 size, std::string_view name
-) -> std::expected<AccelerationStructureID, VkResult> {
-  ZoneScoped;
-
-  // VkAccelerationStructureCreateInfoKHR::offset must be a multiple of 256 by spec, not by a limit
-  const auto buffer_id = self.allocate_buffer({
-    .size = size,
-    .usage = VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-    .location = vir::MemoryLocation::GpuOnly,
-    .alignment = 256,
-    .name = std::string(name),
-  });
-  if (!buffer_id) {
-    return std::unexpected(buffer_id.error());
-  }
-
-  const auto buffer = self.buffer(*buffer_id);
-  const auto create_info = VkAccelerationStructureCreateInfoKHR{
-    .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR,
-    .pNext = nullptr,
-    .createFlags = 0,
-    .buffer = buffer.handle,
-    .offset = buffer.offset,
-    .size = size,
-    .type = type,
-    .deviceAddress = 0,
-  };
-  auto handle = VkAccelerationStructureKHR{VK_NULL_HANDLE};
-  if (
-    const auto result = self.context->fn.vkCreateAccelerationStructureKHR(self.device, &create_info, nullptr, &handle);
-    result != VK_SUCCESS
-  ) {
-    self.destroy_buffer(*buffer_id);
-    return std::unexpected(result);
-  }
-
-  return self.resources->acceleration_structures.create_slot({
-    .handle = handle,
-    .buffer = *buffer_id,
-    .device_address = self.get_accel_structure_device_address(handle),
-    .size = size,
-  });
-}
-
-auto RenderContext::create_acceleration_structure_in(
-  this RenderContext& self, VkAccelerationStructureTypeKHR type, BufferID buffer_id, u64 offset, u64 size
-) -> std::expected<AccelerationStructureID, VkResult> {
-  ZoneScoped;
-
-  const auto buffer = self.buffer(buffer_id);
-  const auto create_info = VkAccelerationStructureCreateInfoKHR{
-    .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR,
-    .pNext = nullptr,
-    .createFlags = 0,
-    .buffer = buffer.handle,
-    .offset = buffer.offset + offset,
-    .size = size,
-    .type = type,
-    .deviceAddress = 0,
-  };
-  auto handle = VkAccelerationStructureKHR{VK_NULL_HANDLE};
-  if (
-    const auto result = self.context->fn.vkCreateAccelerationStructureKHR(self.device, &create_info, nullptr, &handle);
-    result != VK_SUCCESS
-  ) {
-    return std::unexpected(result);
-  }
-
-  return self.resources->acceleration_structures.create_slot({
-    .handle = handle,
-    .buffer = BufferID::Invalid,
-    .device_address = self.get_accel_structure_device_address(handle),
-    .size = size,
-  });
-}
-
-auto RenderContext::destroy_acceleration_structure(this RenderContext& self, AccelerationStructureID id) -> void {
-  const auto structure = self.resources->acceleration_structures.copy_slot(id);
-  if (!structure) {
-    return;
-  }
-
-  retire_resource(self, self.resources->acceleration_structures, id);
-  if (structure->buffer != BufferID::Invalid) {
-    self.destroy_buffer(structure->buffer);
-  }
-}
-
-auto RenderContext::acceleration_structure(this const RenderContext& self, AccelerationStructureID id)
-  -> GPUAccelerationStructure {
-  return live_resource(*self.resources, self.resources->acceleration_structures, id);
-}
-
-auto RenderContext::seal_retirements(this RenderContext& self, vir::SubmitTicket frame_ticket) -> void {
-  auto lock = std::unique_lock(self.resources->retirement_mutex);
-  for (auto& resource : self.resources->retired) {
-    if (!resource.is_sealed) {
-      resource.ticket = frame_ticket;
-      resource.is_sealed = true;
-    }
-  }
-}
-
-auto RenderContext::cached_sampler(this RenderContext& self, const vir::SamplerInfo& info) -> SamplerID {
-  {
-    auto lock = std::shared_lock(self.resources->sampler_cache_mutex);
-    const auto it = std::ranges::find(
-      self.resources->cached_samplers,
-      info,
-      &std::pair<vir::SamplerInfo, SamplerID>::first
-    );
-    if (it != self.resources->cached_samplers.end()) {
-      return it->second;
-    }
-  }
-
-  auto lock = std::unique_lock(self.resources->sampler_cache_mutex);
-  const auto it = std::ranges::find(
-    self.resources->cached_samplers,
-    info,
-    &std::pair<vir::SamplerInfo, SamplerID>::first
-  );
-  if (it != self.resources->cached_samplers.end()) {
-    return it->second;
-  }
-
-  const auto id = self.allocate_sampler(info);
-  if (!id) {
-    OX_LOG_ERROR("failed to create a cached sampler ({})", std::to_underlying(id.error()));
-    return SamplerID::Invalid;
-  }
-
-  self.resources->cached_samplers.emplace_back(info, *id);
-  return *id;
-}
-
-auto RenderContext::cached_sampler_handle(this RenderContext& self, const vir::SamplerInfo& info) -> VkSampler {
-  return self.sampler(self.cached_sampler(info)).handle;
-}
-
-auto RenderContext::collect_retired(this RenderContext& self) -> void {
-  ZoneScoped;
-  auto lock = std::unique_lock(self.resources->retirement_mutex);
-  std::erase_if(self.resources->retired, [&self](const RetiredRenderResource& resource) -> bool {
-    if (!resource.is_sealed || !self.is_retired(resource.ticket)) {
-      return false;
-    }
-    destroy_retired_resource(self, resource);
-    std::visit(
-      [&self](auto id) -> void {
-        using ID = decltype(id);
-        if constexpr (std::is_same_v<ID, BufferID>) {
-          self.resources->buffers.destroy_slot(id);
-        } else if constexpr (std::is_same_v<ID, ImageID>) {
-          self.resources->images.destroy_slot(id);
-        } else if constexpr (std::is_same_v<ID, ImageViewID>) {
-          self.resources->image_views.destroy_slot(id);
-        } else if constexpr (std::is_same_v<ID, SamplerID>) {
-          self.resources->samplers.destroy_slot(id);
-        } else {
-          self.resources->acceleration_structures.destroy_slot(id);
-        }
-      },
-      resource.id
-    );
-    return true;
-  });
-}
-
-auto RenderContext::get_accel_structure_device_address(
-  this const RenderContext& self, VkAccelerationStructureKHR handle
-) -> u64 {
-  const auto info = VkAccelerationStructureDeviceAddressInfoKHR{
-    .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR,
-    .pNext = nullptr,
-    .accelerationStructure = handle,
-  };
-  return self.context->fn.vkGetAccelerationStructureDeviceAddressKHR(self.device, &info);
-}
-
-auto RenderContext::create_query_pool(this const RenderContext& self, VkQueryType type, u32 count) -> VkQueryPool {
-  const auto info = VkQueryPoolCreateInfo{
-    .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
-    .pNext = nullptr,
-    .flags = 0,
-    .queryType = type,
-    .queryCount = count,
-    .pipelineStatistics = 0,
-  };
-  auto pool = VkQueryPool{VK_NULL_HANDLE};
-  if (self.context->fn.vkCreateQueryPool(self.device, &info, nullptr, &pool) != VK_SUCCESS) {
-    return VK_NULL_HANDLE;
-  }
-  self.context->fn.vkResetQueryPool(self.device, pool, 0, count);
-  return pool;
-}
-
-auto RenderContext::destroy_query_pool(this const RenderContext& self, VkQueryPool pool) -> void {
-  if (pool != VK_NULL_HANDLE) {
-    self.context->fn.vkDestroyQueryPool(self.device, pool, nullptr);
-  }
-}
-
-auto RenderContext::read_query_pool(this const RenderContext& self, VkQueryPool pool, std::span<u64> results) -> bool {
-  if (pool == VK_NULL_HANDLE || results.empty()) {
-    return false;
-  }
-  return self.context->fn.vkGetQueryPoolResults(
-           self.device,
-           pool,
-           0,
-           static_cast<u32>(results.size()),
-           results.size_bytes(),
-           results.data(),
-           sizeof(u64),
-           VK_QUERY_RESULT_64_BIT
-         ) == VK_SUCCESS;
-}
-
 } // namespace ox

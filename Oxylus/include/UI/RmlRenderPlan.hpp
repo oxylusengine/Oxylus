@@ -80,8 +80,7 @@ struct RmlPass {
   friend auto operator==(const RmlPass&, const RmlPass&) -> bool = default;
 };
 
-// what RmlUi asked for in one frame. its structure, everything `signature` writes, picks the program that draws
-// it, the rest is read while that program runs
+// what RmlUi asked for in one frame
 struct RmlRenderPlan {
   glm::ivec2 extent = {};
   std::vector<RmlPass> passes = {};
@@ -94,9 +93,7 @@ struct RmlRenderPlan {
   u16 mask_count = 0;
   bool uses_stencil = false;
 
-  auto signature(this const RmlRenderPlan& self, std::vector<u32>& out) -> void;
-
-  // the same frame drawn again, structure and everything the program reads
+  // the same frame drawn again, so its picture is the same too
   friend auto operator==(const RmlRenderPlan&, const RmlRenderPlan&) -> bool = default;
 };
 

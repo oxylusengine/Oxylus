@@ -3,7 +3,6 @@ import common;
 import pbr;
 import sky;
 import scene;
-import ddgi;
 import hit;
 import lighting;
 import fog;
@@ -12,7 +11,6 @@ import fog;
 
 [[vk::constant_id(0)]] const u32 scene_flags = 0;
 [[vk::constant_id(1)]] const u32 has_directional_shadows = 0;
-[[vk::constant_id(3)]] const u32 has_refractor_split = 0;
 
 [[vk::binding(0, 0)]] Sampler linear_clamp_sampler;
 [[vk::binding(1, 0)]] Sampler nearest_clamp_sampler;
@@ -25,10 +23,6 @@ import fog;
 [[vk::binding(7, 0)]] Texture2D<f32x4> sky_transmittance_lut;
 [[vk::binding(8, 0)]] Texture3D<f32x4> sky_aerial_perspective_lut;
 [[vk::binding(9, 0)]] TextureCube<f32x4> sky_cubemap;
-[[vk::binding(10, 0)]] StructuredBuffer<ProbeVolume> probe_volumes;
-[[vk::binding(11, 0)]] StructuredBuffer<ProbeState> probe_states;
-[[vk::binding(12, 0)]] Texture2D<f32x4> irradiance_atlas;
-[[vk::binding(13, 0)]] Texture2D<f32x2> distance_atlas;
 [[vk::binding(20, 0)]] Texture2D<f32> refractor_depth;
 [[vk::binding(23, 0)]] Texture2D<f32> opaque_depth;
 
@@ -40,11 +34,6 @@ struct ForwardPush {
     LightGridCell *light_grid;
     VSMPointSpotView *vsm_pointspot_views;
     VirtualClipmap *vsm_clipmaps;
-    u32 probe_volume_count;
-    f32 ddgi_normal_bias;
-    f32 ddgi_view_bias;
-    f32 ddgi_intensity;
-    f32x3 ddgi_ambient_color;
 };
 
 struct ForwardVertex {
@@ -56,6 +45,12 @@ struct ForwardVertex {
 };
 
 struct ForwardOutput {
+    f32x4 accumulation : SV_Target0;
+    f32 revealage : SV_Target1;
+};
+
+// next to refractors, what is in front of them has a pair of its own
+struct SplitForwardOutput {
     f32x4 accumulation : SV_Target0;
     f32 revealage : SV_Target1;
     f32x4 accumulation_front : SV_Target2;
@@ -162,30 +157,7 @@ func light_surface(
 
     var diffuse_environment = f32x3(0.0);
     var specular_environment = f32x3(0.0);
-    if ((scene_flags & SceneFlags::HasDDGI) != 0) {
-        ProbeSampleParams params;
-        params.world_position = world_position;
-        params.normal = N;
-        params.geometric_normal = smooth_normal;
-        params.view_direction = V;
-        params.view_distance = length(camera.position.xyz - world_position);
-        params.specular_direction = normalize(lerp(N, R, 1.0 - roughness));
-        params.want_specular = true;
-        params.normal_bias = push.ddgi_normal_bias;
-        params.view_bias = push.ddgi_view_bias;
-
-        let probe_sample = sample_ddgi_irradiance(
-            probe_volumes,
-            probe_states,
-            push.probe_volume_count,
-            irradiance_atlas,
-            distance_atlas,
-            linear_clamp_sampler,
-            params
-        );
-        diffuse_environment = lerp(push.ddgi_ambient_color, probe_sample.irradiance * push.ddgi_intensity, probe_sample.coverage);
-        specular_environment = lerp(push.ddgi_ambient_color, probe_sample.specular * push.ddgi_intensity, probe_sample.coverage);
-    } else if (is_atmosphere) {
+    if (is_atmosphere) {
         let diffuse_sample = sky_cubemap.SampleLevel(linear_clamp_sampler, N, 0.0);
         diffuse_environment = diffuse_sample.rgb * diffuse_sample.a * horizon_darkening;
         specular_environment = sky_cubemap_specular(sky_cubemap, linear_clamp_sampler, N, R, roughness, horizon_darkening);
@@ -282,17 +254,22 @@ func shade_transparent(in ForwardVertex input, bool is_front_face, in ForwardPus
     ) / 3e3;
     color = clamp(com::sanitize(color), f32x3(0.0), f32x3(8000.0));
 
-    let weighted = f32x4(color * coverage, coverage) * weight;
-    let is_split = has_refractor_split != 0;
-    let is_behind_refractor = is_split && input.position.z < refractor_depth.Load(i32x3(i32x2(input.position.xy), 0));
-    // a zero leaves the other pair's blend untouched
-    let is_rear = !is_split || is_behind_refractor;
-
     ForwardOutput output;
-    output.accumulation = select(is_rear, weighted, f32x4(0.0));
-    output.revealage = select(is_rear, coverage, 0.0);
-    output.accumulation_front = select(is_rear, f32x4(0.0), weighted);
-    output.revealage_front = select(is_rear, 0.0, coverage);
+    output.accumulation = f32x4(color * coverage, coverage) * weight;
+    output.revealage = coverage;
+
+    return output;
+}
+
+func split_by_refractor(in ForwardOutput shaded, f32x4 position) -> SplitForwardOutput {
+    // a zero leaves the other pair's blend untouched
+    let is_rear = position.z < refractor_depth.Load(i32x3(i32x2(position.xy), 0));
+
+    SplitForwardOutput output;
+    output.accumulation = select(is_rear, shaded.accumulation, f32x4(0.0));
+    output.revealage = select(is_rear, shaded.revealage, 0.0);
+    output.accumulation_front = select(is_rear, f32x4(0.0), shaded.accumulation);
+    output.revealage_front = select(is_rear, 0.0, shaded.revealage);
 
     return output;
 }

@@ -3,7 +3,6 @@ local fmt_configs = { header_only = false, shared = false }
 local imgui_version = "v1.92.9b-docking"
 local simdjson_version = "v4.2.4"
 local vulkan_headers_version = "1.4.335+0"
-local vma_version = "v3.1.0"
 local unordered_dense_version = "v4.8.1"
 local svector_version = "v1.0.3"
 local tracy_version = "v0.15.0"
@@ -20,7 +19,12 @@ local tracy_configs = {
 
 packages = {
   ["miniaudio 0.11.25"] = {},
-  ["fastgltf-ox v0.8.0+ox.1"] = { system = false, debug = is_mode("debug") },
+  -- deprecated_ext is KHR_materials_pbrSpecularGlossiness, which older assets still use
+  ["fastgltf-ox v0.8.0+ox.1"] = {
+    configs = { deprecated_ext = true },
+    system = false,
+    debug = is_mode("debug"),
+  },
   ["meshoptimizer v1.2"] = {},
   ["libsdl3 3.4.12"] = { configs = { x11 = true, wayland = false } },
   -- release even in debug builds, an unoptimized BC7 encoder makes every texture import crawl
@@ -50,14 +54,7 @@ packages = {
   },
   ["vk-bootstrap v1.4.354"] = { system = false, debug = is_mode("debug") },
   ["vulkan-headers " .. vulkan_headers_version] = { system = false },
-  ["vir 2026.12.10.1"] = {
-    debug = is_mode("debug"),
-    system = false,
-    -- vir's logging macros use __VA_OPT__, which MSVC's traditional preprocessor rejects
-    configs = {
-      cxflags = is_plat("windows") and (get_config("toolchain") or "msvc") == "msvc" and "/Zc:preprocessor" or nil,
-    },
-  },
+  ["gir 2026.12.27"] = { debug = is_mode("debug"), system = false },
   ["toml++ v3.4.0"] = {
     configs = {
       header_only = true,
@@ -126,61 +123,12 @@ confs = {
   },
 
   {
-    package = "fmt",
-    override = "vir.fmt",
-    configs = {
-      override = true,
-      version = fmt_version,
-      configs = fmt_configs,
-      system = false,
-    },
-  },
-
-  {
-    package = "tracy",
-    override = "vir.tracy",
-    configs = {
-      override = true,
-      version = tracy_version,
-      configs = tracy_configs,
-    },
-  },
-
-  {
     package = "vulkan-headers",
-    override = "vir.vulkan-headers",
+    override = "gir.vulkan-headers",
     configs = {
       override = true,
       version = vulkan_headers_version,
       system = false,
-    },
-  },
-
-  {
-    package = "vulkan-memory-allocator",
-    override = "vir.vulkan-memory-allocator",
-    configs = {
-      override = true,
-      version = vma_version,
-      system = false,
-    },
-  },
-
-  {
-    package = "unordered_dense",
-    override = "vir.unordered_dense",
-    configs = {
-      override = true,
-      version = unordered_dense_version,
-    },
-  },
-
-  {
-    package = "svector",
-    override = "vir.svector",
-    configs = {
-      override = true,
-      version = svector_version,
     },
   },
 }

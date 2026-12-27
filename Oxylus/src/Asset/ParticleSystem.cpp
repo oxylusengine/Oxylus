@@ -5,7 +5,6 @@
 #include <glm/gtc/packing.hpp>
 #include <initializer_list>
 #include <simdjson.h>
-#include <vir/Types.hpp>
 
 #include "OS/File.hpp"
 #include "Utils/JsonWriter.hpp"
@@ -324,19 +323,19 @@ auto ParticleSystem::recompile(this ParticleSystem& self) -> void {
   }
 
   const auto is_reusable = self.curve_atlas != nullptr && self.curve_atlas.use_count() == 1 &&
-                           self.curve_atlas->get_extent().height == row_count;
+                           self.curve_atlas->image.extent.height == row_count;
   if (!is_reusable) {
     self.curve_atlas = std::make_shared<Texture>(Texture::create({
-      .format = vir::Format::RGBA16Sfloat,
+      .format = gir::Format::RGBA16Float,
       .extent = {CURVE_ATLAS_WIDTH, row_count, 1},
-      .usage = vir::ImageUsageFlags::Sampled | vir::ImageUsageFlags::TransferDst,
-      .sampler_info = {.mipmap_mode = VK_SAMPLER_MIPMAP_MODE_NEAREST},
+      .usage = gir::ImageUsage::Sampled,
     }));
   }
 
   self.curve_atlas->upload(
     std::span(reinterpret_cast<const u8*>(texels.data()), texels.size() * sizeof(glm::u16vec4)),
-    vir::Access::FragmentSampled
+    // the programs run in compute shaders
+    gir::Access::ComputeSampled
   );
 }
 

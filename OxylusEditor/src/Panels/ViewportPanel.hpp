@@ -2,20 +2,24 @@
 
 #include <atomic>
 #include <expected>
+#include <gir/types.hpp>
 #include <glm/vec2.hpp>
 #include <glm/vec3.hpp>
 #include <memory>
 #include <string>
-#include <vir/Resource.hpp>
+#include <string_view>
+#include <vector>
 
 #include "EditorPanelState.hpp"
 #include "Utils/AsyncResult.hpp"
-#include "Utils/PendingPick.hpp"
+#include "Utils/FrameReadback.hpp"
 #include "Utils/SceneManager.hpp"
 #include "Utils/SceneTarget.hpp"
 #include "Utils/VertexSnap.hpp"
 
 namespace ox {
+struct RenderedView;
+
 struct ViewCapture {
   std::string png = {};
   u32 width = 0;
@@ -63,7 +67,7 @@ public:
   ViewportPanel();
   ~ViewportPanel();
 
-  auto on_render(this ViewportPanel& self, const SwapchainInfo& swapchain_info) -> void;
+  auto on_render(this ViewportPanel& self, gir::Module& module) -> void;
   auto on_update(this ViewportPanel& self) -> void;
 
   auto set_context(this ViewportPanel& self, const std::shared_ptr<EditorScene>& scene) -> void;
@@ -107,26 +111,38 @@ public:
     option<f32> rotate_snap_amount
   ) -> ViewGizmoState;
 
-  // what the stages recorded into the scene's program read every frame
-  glm::uvec2 picking_texel = {};
-  bool is_picking = false;
-  u32 picking_terrain_index = ~0_u32;
-  std::vector<u32> highlight_indices = {};
-  u32 highlight_terrain_index = ~0_u32;
-  vir::Buffer highlight_indices_buffer = {};
-
 private:
-  // true in the frame the pick is read back
-  auto resolve_pending_pick(this ViewportPanel& self, PendingPick& pick) -> bool;
-  auto finish_view_pick(this ViewportPanel& self) -> void;
-  auto record_captures(this ViewportPanel& self) -> void;
+  // the grid and the outline of the selection, over the scene and under its UI
+  auto draw_overlays(this ViewportPanel& self, gir::Module& module, const RenderedView& view, gir::ValueId target)
+    -> void;
+  // the transforms to outline
+  auto highlighted_transforms(this const ViewportPanel& self) -> std::vector<u32>;
+  // reads what is under the requested points from `entity_ids`, which is from `RendererInstance::draw_entity_ids`
+  auto record_picks(this ViewportPanel& self, gir::Module& module, gir::ValueId entity_ids) -> void;
+  auto poll_picks(this ViewportPanel& self) -> void;
+  auto fail_picks(this ViewportPanel& self, std::string_view message) -> void;
+  // whether the mouse belongs to the gizmo that was drawn last frame
+  auto is_mouse_on_gizmo(this const ViewportPanel& self) -> bool;
+  // copies `target` back for whoever asked for a capture
+  auto record_captures(this ViewportPanel& self, gir::Module& module, gir::ValueId target) -> void;
   auto poll_captures(this ViewportPanel& self) -> void;
   auto place_camera(this ViewportPanel& self, glm::vec3 position, glm::vec2 yaw_pitch) -> void;
 
   struct PickRequest {
-    std::shared_ptr<ViewPick> pick = {};
     glm::vec2 uv = {};
+    // null for a click, which selects what it finds
+    std::shared_ptr<ViewPick> pick = {};
   };
+
+  struct PickReadback {
+    std::vector<PickRequest> requests = {};
+    // a transform index for each of them
+    FrameReadback readback = {};
+    std::weak_ptr<Scene> scene = {};
+  };
+
+  std::vector<PickRequest> pick_requests = {};
+  std::vector<PickReadback> pick_readbacks = {};
 
   struct CaptureRequest {
     std::shared_ptr<AsyncResult<ViewCapture>> capture = {};
@@ -135,23 +151,16 @@ private:
 
   struct CaptureReadback {
     std::vector<CaptureRequest> requests = {};
-    BufferID buffer = BufferID::Invalid;
-    vir::SubmitTicket ticket = {};
-    vir::Format format = vir::Format::Undefined;
+    FrameReadback readback = {};
+    gir::Format format = gir::Format::Undefined;
     u32 width = 0;
     u32 height = 0;
   };
 
-  std::vector<PickRequest> pick_requests = {};
-  bool is_view_pick_issued = false;
   std::vector<CaptureRequest> capture_requests = {};
   std::vector<CaptureReadback> capture_readbacks = {};
   // the editor camera before look_through took it over
   option<ViewCameraPose> piloted_return_pose = nullopt;
-
-  PendingPick pending_pick_2d;
-  PendingPick pending_pick_3d;
-  std::weak_ptr<Scene> pending_pick_scene = {};
 
   std::shared_ptr<EditorScene> editor_scene = nullptr;
   bool draw_scene_stats = false;
@@ -177,6 +186,8 @@ private:
   ImVec2 viewport_offset = {};
   ImVec2 viewport_position = {};
   ImVec2 gizmo_position = ImVec2(1.0f, 1.0f);
+  // ImGuizmo goes on about the last one after it stopped being drawn
+  bool is_gizmo_shown = false;
   i32 gizmo_type = -1;
   i32 gizmo_mode = 0;
 
@@ -195,7 +206,6 @@ private:
   bool draw_component_gizmos = true;
   f32 gizmo_icon_size = 32.f;
   bool draw_entity_highlighting = true;
-  bool mouse_picking_enabled = true;
 
   SceneTarget scene_target = {};
 
@@ -225,8 +235,6 @@ private:
   auto draw_sound_settings_panel(this ViewportPanel& self) -> void;
   auto draw_stats_overlay(this const ViewportPanel& self, bool draw_scene_stats) -> void;
   auto draw_gizmos(this ViewportPanel& self) -> void;
-  auto mouse_picking_stages(this ViewportPanel& self, RendererInstance* renderer_instance, glm::uvec2 picking_texel)
-    -> void;
   auto transform_gizmos_button_group(this ViewportPanel& self, ImVec2 start_cursor_pos) -> void;
   auto scene_button_group(this ViewportPanel& self, ImVec2 start_cursor_pos) -> void;
 };

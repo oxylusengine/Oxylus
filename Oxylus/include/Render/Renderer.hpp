@@ -1,11 +1,13 @@
 #pragma once
 
 #include <expected>
+#include <gir/types.hpp>
 #include <glm/ext/vector_uint2.hpp>
 #include <memory>
 #include <string>
 #include <vector>
 
+#include "Asset/Texture.hpp"
 #include "Render/Fwd.hpp"
 #include "Render/GPU/Shared.hpp"
 #include "Utils/Timestep.hpp"
@@ -13,15 +15,10 @@
 namespace ox {
 class RendererInstance;
 class Scene;
-class RenderContext;
 
 class Renderer {
 public:
   constexpr static auto MODULE_NAME = "Renderer";
-
-  BufferID quad_vertex_buffer = BufferID::Invalid;
-  BufferID quad_index_buffer = BufferID::Invalid;
-  BufferID blue_noise_buffer = BufferID::Invalid;
 
   auto init(this Renderer& self) -> std::expected<void, std::string>;
   auto deinit(this Renderer& self) -> std::expected<void, std::string>;
@@ -29,8 +26,10 @@ public:
 
   auto new_instance(Scene& scene) -> std::unique_ptr<RendererInstance>;
 
-  // every material the scenes draw with, resting at `vir::Access::MemoryRead` between uploads
-  BufferID materials_buffer = BufferID::Invalid;
+  // every material the scenes draw with, resting at `gir::Access::MemoryRead`
+  gir::Buffer materials_buffer = {};
+  // `blue_noise`, resting at `gir::Access::MemoryRead`
+  Texture blue_noise_texture = {};
 
   auto sync_materials(this Renderer& self) -> void;
 
@@ -38,13 +37,11 @@ public:
   u32 refractor_material_count = 0;
 
 private:
-  friend RendererInstance;
-
   RenderContext* render_context = nullptr;
   bool initalized = false;
 
   std::vector<GPU::Material> gpu_materials = {};
-  std::vector<usize> pending_material_indices = {};
+  std::vector<u32> pending_material_indices = {};
   u32 counted_materials_revision = ~0_u32;
 };
 } // namespace ox

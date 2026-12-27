@@ -1,6 +1,7 @@
 #include "Scene/Scene.hpp"
 
 #include "Render/RenderContext.hpp"
+#include "Render/Renderer.hpp"
 
 // clang-format off
 #include <Jolt/Jolt.h>
@@ -30,6 +31,7 @@
 #include <ankerl/svector.h>
 #include <cmath>
 #include <cstring>
+#include <gir/module.hpp>
 #include <glm/gtx/compatibility.hpp>
 #include <glm/gtx/matrix_decompose.hpp>
 #include <memory>
@@ -48,7 +50,6 @@
 #include "Physics/Physics.hpp"
 #include "Physics/PhysicsInterfaces.hpp"
 #include "Physics/PhysicsMaterial.hpp"
-#include "Render/AccelerationStructure.hpp"
 #include "Render/Camera.hpp"
 #include "Render/DebugRenderer.hpp"
 #include "Scene/ComponentRegistry.hpp"
@@ -294,6 +295,14 @@ static auto find_skin_skeleton(flecs::entity node) -> UUID {
   return result;
 }
 
+// around both boxes
+static auto merge_bounds(const GPU::MeshBounds& left, const GPU::MeshBounds& right) -> GPU::MeshBounds {
+  auto merged = AABB::from_bounds(left.aabb_center, left.aabb_extent);
+  merged.merge(AABB::from_bounds(right.aabb_center, right.aabb_extent));
+
+  return {.aabb_center = merged.get_center(), .aabb_extent = merged.get_size()};
+}
+
 // a skinned mesh draws with its animator's transform, so once it has none it goes back to its own
 static auto unlink_skinned_mesh(Scene& scene, flecs::entity entity) -> void {
   const auto instance_it = scene.entity_to_mesh_instance_map.find(entity);
@@ -313,6 +322,7 @@ static auto unlink_skinned_mesh(Scene& scene, flecs::entity entity) -> void {
   ) {
     mesh_instance->transform_id = transform_it->second;
   }
+  scene.dirty_mesh_instances.push_back(instance_it->second);
   scene.meshes_dirty = true;
 }
 
@@ -378,6 +388,45 @@ static auto queue_mesh_instance_removal(Scene& scene, MeshInstanceID instance_id
 static auto queue_mesh_instance_addition(Scene& scene, MeshInstanceID instance_id) -> void {
   if (is_queueing_mesh_instance_changes(scene)) {
     scene.added_mesh_instances.push_back(instance_id);
+  }
+}
+
+static auto get_mesh_aabb(const Model& model, usize mesh_index) -> AABB {
+  if (mesh_index >= model.gpu_meshes.size()) {
+    return {};
+  }
+
+  const auto& bounds = model.gpu_meshes[mesh_index].bounds;
+  return AABB::from_bounds(bounds.aabb_center, bounds.aabb_extent);
+}
+
+// the pages the shadow of a mesh that is gone was drawn into are found by its box
+static auto queue_removed_mesh_bounds(Scene& scene, const AABB& world_aabb) -> void {
+  scene.removed_mesh_bounds.push_back({.aabb_center = world_aabb.get_center(), .aabb_extent = world_aabb.get_size()});
+}
+
+// the gpu transform is what the shadow was last drawn with, and it may still be at the previous position if the mesh
+// moved this frame
+static auto queue_removed_mesh_bounds(Scene& scene, const AABB& baked_aabb, const GPU::Transforms& transform) -> void {
+  queue_removed_mesh_bounds(scene, baked_aabb.get_transformed(transform.world));
+  if (transform.previous_world != transform.world) {
+    queue_removed_mesh_bounds(scene, baked_aabb.get_transformed(transform.previous_world));
+  }
+}
+
+// the same for everything a skeleton bends, whose shadows went where its last pose put them
+static auto queue_removed_pose_bounds(Scene& scene, flecs::entity animator) -> void {
+  const auto instance_it = scene.entity_to_animation_instance_map.find(animator);
+  const auto transform_id = scene.get_entity_transform_id(animator);
+  if (instance_it == scene.entity_to_animation_instance_map.end() || !transform_id) {
+    return;
+  }
+
+  const auto* instance = scene.animation_instances.slot(instance_it->second);
+  const auto* transform = scene.get_entity_transform(*transform_id);
+  if (instance != nullptr && transform != nullptr && instance->drawn_bounds) {
+    const auto& bounds = *instance->drawn_bounds;
+    queue_removed_mesh_bounds(scene, AABB::from_bounds(bounds.aabb_center, bounds.aabb_extent), *transform);
   }
 }
 
@@ -460,7 +509,6 @@ static auto append_gpu_mesh_instance(
         .lod0_meshlet_count = lod0_meshlet_count,
       }
     );
-    scene.gpu_mesh_blas_addresses.emplace_back(0_u64);
     scene.gpu_mesh_index_by_source.emplace(source, mesh_index);
     scene.is_gpu_meshes_changed = true;
   }
@@ -1041,10 +1089,6 @@ Scene::~Scene() {
 
   rml_view.reset();
 
-  if (renderer_instance) {
-    renderer_instance->release_queries();
-  }
-
   // ecs_fini removes every entity still alive, and the observers that runs reach transforms, mesh_instances and the
   // rest, which are declared after the world and so would already be destroyed by the time its own destructor ran
   world.release();
@@ -1198,24 +1242,19 @@ auto Scene::init(this Scene& self, const std::string& name) -> void {
         return;
       }
 
-      auto push_bounds = [&self](const AABB& box) {
-        self.removed_mesh_bounds.push_back({.aabb_center = box.get_center(), .aabb_extent = box.get_size()});
-      };
+      if (const auto animator = find_animator_entity(entity)) {
+        queue_removed_pose_bounds(self, animator);
+      }
 
-      // the gpu transform is what the shadow was last drawn with, and it may still be at the
-      // previous position if the mesh moved this frame
       const GPU::Transforms* transform = nullptr;
       if (auto transform_id = self.get_entity_transform_id(entity)) {
         transform = self.get_entity_transform(*transform_id);
       }
-      if (!transform) {
-        push_bounds(mc.world_aabb);
-        return;
-      }
 
-      push_bounds(mc.baked_aabb.get_transformed(transform->world));
-      if (transform->previous_world != transform->world) {
-        push_bounds(mc.baked_aabb.get_transformed(transform->previous_world));
+      if (transform) {
+        queue_removed_mesh_bounds(self, mc.baked_aabb, *transform);
+      } else {
+        queue_removed_mesh_bounds(self, mc.world_aabb);
       }
     });
 
@@ -1648,7 +1687,7 @@ auto Scene::init(this Scene& self, const std::string& name) -> void {
     .each([&self](const TransformComponent& tc, CameraComponent& cc) {
       auto ri = self.get_renderer_instance();
       if (ri)
-        Camera::update(cc, tc, ri->get_viewport_size());
+        Camera::update(cc, tc, ri->viewport_size);
     });
 
   // the cvar is checked once per frame rather than per entity, and an iterator left unfinished has to
@@ -1722,7 +1761,7 @@ auto Scene::init(this Scene& self, const std::string& name) -> void {
       }
 
       // the frame lives on the sprite, the material is shared and never edited from here
-      const auto texture_size = glm::vec2(albedo_texture->get_extent().width, albedo_texture->get_extent().height);
+      const auto texture_size = glm::vec2(albedo_texture->image.extent.width, albedo_texture->image.extent.height);
       const auto frame_uv_size = sprite_animation.frame_size / texture_size;
       sprite_animation.frame_uv_size = frame_uv_size;
       sprite_animation.frame_uv_offset = frame_uv_size * glm::vec2(frame_x, frame_y);
@@ -1976,8 +2015,6 @@ auto Scene::prepare_render(this Scene& self) -> void {
     memory::ScopedStack stack;
     auto& asset_man = App::mod<AssetManager>();
     auto& gpu_meshes = self.gpu_meshes;
-    // Parallel to `gpu_meshes`, so the TLAS build can look a BLAS up by mesh index.
-    auto& blas_addresses = self.gpu_mesh_blas_addresses;
     auto& mesh_sources = self.gpu_mesh_sources;
     auto& gpu_mesh_instances = self.gpu_mesh_instances;
     auto& gpu_index_by_slot = self.gpu_mesh_instance_index_by_slot;
@@ -2032,7 +2069,6 @@ auto Scene::prepare_render(this Scene& self) -> void {
 
     if (self.meshes_dirty) {
       gpu_meshes.clear();
-      blas_addresses.clear();
       mesh_sources.clear();
       gpu_mesh_instances.clear();
       self.gpu_mesh_index_by_source.clear();
@@ -2093,11 +2129,12 @@ auto Scene::prepare_render(this Scene& self) -> void {
     // refresh the culling bounds of every skinned instance and force the shadow cache to notice
     // them, because a character animating in place never moves its entity transform so nothing
     // else would invalidate its cached pages
-    auto any_skinned_advanced = false;
     {
       auto cached_model_id = ModelID::Invalid;
       auto cached_model = AssetView<Model>();
       for (auto& skinned : self.skinned_mesh_instances) {
+        const auto was_moving = skinned.previous_bone_offset != ~0_u32;
+        skinned.previous_bone_offset = ~0_u32;
         skinned.pose_advanced = false;
         skinned.needs_skinning = false;
 
@@ -2106,10 +2143,18 @@ auto Scene::prepare_render(this Scene& self) -> void {
           continue;
         }
 
-        gpu_mesh_instances[skinned.gpu_instance_index].skinned_bounds = animation_instance->bounds;
+        // cached shadows are cleared by these bounds, so they have to reach around the last pose as well
+        auto& gpu_mesh_instance = gpu_mesh_instances[skinned.gpu_instance_index];
+        gpu_mesh_instance.skinned_bounds = merge_bounds(
+          animation_instance->drawn_bounds.value_or(gpu_meshes[gpu_mesh_instance.mesh_index].bounds),
+          animation_instance->bounds
+        );
         skinned.bone_offset = animation_instance->bone_offset;
         skinned.bone_count = animation_instance->bone_count;
         skinned.pose_advanced = animation_instance->advanced;
+        if (skinned.pose_advanced && animation_instance->drawn_bone_count == skinned.bone_count) {
+          skinned.previous_bone_offset = animation_instance->drawn_bone_offset;
+        }
 
         // the model may have finished loading long after `meshes_dirty` last fired, so the range the
         // per-instance acceleration structure is built from is re-read rather than captured once
@@ -2129,12 +2174,12 @@ auto Scene::prepare_render(this Scene& self) -> void {
         }
 
         // a still pose keeps its skinned vertices, except that the first frame its mesh is ready
-        // skins once more, because every earlier run may have read vertices still uploading
-        skinned.needs_skinning = skinned.pose_advanced || !skinned.is_skinned_from_ready_mesh;
+        // skins once more, because every earlier run may have read vertices still uploading, and so does
+        // the first frame it stands still, because its previous positions are still those of a moving one
+        skinned.needs_skinning = skinned.pose_advanced || was_moving || !skinned.is_skinned_from_ready_mesh;
         skinned.is_skinned_from_ready_mesh = is_mesh_ready;
 
         if (animation_instance->advanced) {
-          any_skinned_advanced = true;
           if (gpu_mesh_instances[skinned.gpu_instance_index].flags & GPU::MeshInstanceFlag::CastShadows) {
             dirty_mesh_instance_gpu_indices[dirty_mesh_instance_count++] = skinned.gpu_instance_index;
           }
@@ -2145,43 +2190,23 @@ auto Scene::prepare_render(this Scene& self) -> void {
       // still reaches the GPU. One animator can drive several meshes, hence after the whole loop
       for (const auto& skinned : self.skinned_mesh_instances) {
         if (auto* animation_instance = self.animation_instances.slot(skinned.animation_instance_id)) {
-          animation_instance->advanced = false;
+          if (animation_instance->advanced) {
+            animation_instance->advanced = false;
+            animation_instance->drawn_bounds = animation_instance->bounds;
+          }
         }
       }
     }
 
-    // a BLAS address is a raw pointer the TLAS build dereferences, and nothing promises that whatever
-    // moves one also raises `meshes_dirty`, so the table is re-read from the models every frame
-    // instead of being captured once at rebuild. Only while something traces, because the TLAS build is
-    // its one reader and this runs before the renderer uploads it, so a frame that starts tracing
-    // refreshes whatever went stale meanwhile
-    auto& render_context = App::get_rendercontext();
-    const auto is_tracing = render_context.use_ray_tracing() &&
-                            self.renderer_instance->tlas_has_consumer(self.renderer_cvar);
-    if (is_tracing) {
-      // static structures are built only once something traces against the TLAS, and a mesh still
-      // without one keeps address zero, which leaves its instances out of the TLAS
-      auto build_budget = StaticBLASBudget{
-        .triangle_budget = static_cast<u64>(std::max(0, self.renderer_cvar.cvar_rt_static_build_budget.get())),
-      };
-      auto cached_model_id = ModelID::Invalid;
-      auto cached_model = AssetView<Model>();
-      for (const auto& [source, address] : std::views::zip(mesh_sources, blas_addresses)) {
-        if (source.model_id != cached_model_id) {
-          cached_model.reset();
-          cached_model = asset_man.get_model(source.model_id);
-          cached_model_id = source.model_id;
+    // what is new wasn't anywhere before, and would seem to come from the middle of the world
+    for (const auto transform_id : self.dirty_transforms) {
+      if (auto* gpu_transform = self.transforms.slot(transform_id)) {
+        if (gpu_transform->previous_world == glm::mat4{}) {
+          gpu_transform->previous_world = gpu_transform->world;
         }
-
-        address = cached_model ? AssetManager::resolve_mesh_blas(
-                                   render_context,
-                                   *cached_model.value,
-                                   source.mesh_node_index,
-                                   &build_budget
-                                 )
-                               : 0_u64;
       }
     }
+
     // Upload this frame's dirty transforms plus last frame's: the `previous_world` fix-up below
     // runs after the upload, so a transform's corrected previous matrix only reaches the GPU on the
     // following frame. Duplicates are collapsed inside the uploader.
@@ -2197,17 +2222,16 @@ auto Scene::prepare_render(this Scene& self) -> void {
       .mesh_instance_count = self.gpu_mesh_instance_count,
       .max_meshlet_instance_count = self.max_meshlet_instance_count,
       .meshes_dirty = meshes_were_dirty,
-      .skinned_mesh_instances_dirty = any_skinned_advanced,
       .dirty_transform_ids = transform_upload_ids,
       .gpu_transforms = self.transforms.slots_unsafe(),
       .gpu_meshes = gpu_meshes,
-      .gpu_mesh_blas_addresses = blas_addresses,
       .gpu_mesh_instances = gpu_mesh_instances,
       .dirty_mesh_instance_indices = dirty_mesh_instance_gpu_indices.first(dirty_mesh_instance_count),
       .changed_mesh_instance_indices = self.changed_mesh_instance_indices,
       .is_gpu_meshes_changed = self.is_gpu_meshes_changed,
       .skinned_mesh_instances = self.skinned_mesh_instances,
       .skinning_transforms = self.skinning_transforms,
+      .previous_skinning_transforms = self.drawn_skinning_transforms,
       .skinned_vertex_total = self.skinned_vertex_total,
       .removed_mesh_bounds = self.removed_mesh_bounds,
     };
@@ -2220,6 +2244,15 @@ auto Scene::prepare_render(this Scene& self) -> void {
     }
 
     self.previously_dirty_transforms = self.dirty_transforms;
+
+    // all of them at once, so what the instances remember always is about the same copy
+    if (std::ranges::any_of(self.skinned_mesh_instances, &SkinnedMeshInstance::pose_advanced)) {
+      self.drawn_skinning_transforms = self.skinning_transforms;
+      self.animation_instances.for_each_active([](usize, AnimationInstance& instance) -> void {
+        instance.drawn_bone_offset = instance.bone_offset;
+        instance.drawn_bone_count = instance.bone_count;
+      });
+    }
   }
 }
 
@@ -2542,7 +2575,6 @@ auto Scene::resolve_mesh_spawn(this Scene& self, const Model& model, const Pendi
   auto mesh_entity_name = !mesh_group.name.empty() ? stack.format("{} Mesh {}", mesh_group.name, mesh_index) : "";
   auto material_index = model.material_indices[mesh_index];
   const auto& gpu_mesh = model.gpu_meshes[mesh_index];
-  const auto& mesh_bounds = gpu_mesh.bounds;
 
   return MeshSpawnInfo{
     .mesh_index = mesh_index,
@@ -2550,7 +2582,6 @@ auto Scene::resolve_mesh_spawn(this Scene& self, const Model& model, const Pendi
     .name = std::string{mesh_entity_name},
     .material_uuid = material_index.has_value() ? model.materials[material_index.value()] : UUID(nullptr),
     .skeleton_uuid = gpu_mesh.skin_joint_indices != 0 ? model.skeleton_uuid : UUID(nullptr),
-    .aabb = AABB::from_bounds(mesh_bounds.aabb_center, mesh_bounds.aabb_extent),
   };
 }
 
@@ -2571,7 +2602,6 @@ auto Scene::spawn_model_mesh_entity(this Scene& self, const UUID& model_uuid, co
     .model_uuid = AssetHandle<Model>::from_loaded(model_uuid),
     .mesh_index = static_cast<u32>(info.mesh_index),
     .material_uuid = AssetHandle<Material>::from_loaded(info.material_uuid),
-    .baked_aabb = info.aabb,
   });
   entity.modified<TransformComponent>();
 }
@@ -3140,6 +3170,8 @@ auto Scene::detach_animator(this Scene& self, flecs::entity entity) -> bool {
     return false;
   }
 
+  queue_removed_pose_bounds(self, entity);
+
   // a destroyed slot keeps its element until the slot is reused, handles and all, so they go back now
   if (auto* instance = self.animation_instances.slot(instance_it->second)) {
     *instance = AnimationInstance{};
@@ -3447,6 +3479,11 @@ auto Scene::attach_mesh(
       return false;
     }
 
+    // not saved with the scene, so a loaded one has none until here
+    if (auto* mesh = entity.try_get_mut<MeshComponent>()) {
+      mesh->baked_aabb = get_mesh_aabb(*model.value, mesh_index);
+    }
+
     if (!material_uuid && mesh_index < model->material_indices.size()) {
       // No material override, use original one
       auto material_index = model->material_indices[mesh_index];
@@ -3460,6 +3497,23 @@ auto Scene::attach_mesh(
   auto mesh_instances_it = self.entity_to_mesh_instance_map.find(entity);
   if (mesh_instances_it != self.entity_to_mesh_instance_map.end()) {
     const auto old_mesh_instance_id = mesh_instances_it->second;
+    const auto* old_instance = self.mesh_instances.slot(old_mesh_instance_id);
+    // the new instance only covers the pages its own mesh is in
+    if (
+      old_instance && old_instance->cast_shadows &&
+      (old_instance->model_uuid != model_uuid || old_instance->mesh_node_index != mesh_index)
+    ) {
+      const auto old_model = asset_man.get_model(old_instance->model_uuid);
+      const auto* old_transform = self.transforms.slot(old_instance->transform_id);
+      if (old_model && old_transform) {
+        const auto old_aabb = get_mesh_aabb(*old_model.value, old_instance->mesh_node_index);
+        queue_removed_mesh_bounds(self, old_aabb, *old_transform);
+      }
+      if (old_instance->animator_entity != 0) {
+        queue_removed_pose_bounds(self, self.world.entity(old_instance->animator_entity));
+      }
+    }
+
     queue_mesh_instance_removal(self, old_mesh_instance_id);
     self.mesh_instances.destroy_slot(old_mesh_instance_id);
   }
@@ -4467,12 +4521,13 @@ auto Scene::destroy_vehicle(this Scene& self, VehicleComponent& component) -> vo
 
 auto Scene::render(
   this Scene& self,
-  const vir::ImageAttachment& target,
+  gir::Module& module,
+  gir::ValueId target,
   glm::ivec2 viewport_origin,
   glm::ivec2 viewport_size,
   glm::ivec2 surface_size,
   bool keyboard_focused
-) -> std::expected<vir::SubmitTicket, VkResult> {
+) -> option<RenderedView> {
   ZoneScoped;
 
   auto ri = self.get_renderer_instance();
@@ -4489,49 +4544,29 @@ auto Scene::render(
     self.rml_view->set_viewport(viewport_origin, viewport_size, keyboard_focused);
   }
 
-  self.for_each_script([&self, &target](SceneScript& script) { script.on_scene_render(&self, target.extent); });
+  const auto target_extent = module.image_info(target).extent;
+  self.for_each_script([&self, target_extent](SceneScript& script) { script.on_scene_render(&self, target_extent); });
 
-  // Paired with the render below: the GPU-side work is built here rather than in `runtime_update` so
-  // that a scene which ticks without rendering never leaves an unsubmitted graph behind.
+  // built here rather than in `runtime_update`, so a scene that ticks without rendering prepares nothing
   self.prepare_render();
+  auto view = ri->render(module, target, viewport_origin, viewport_size);
+
+  self.dirty_transforms.clear();
+  self.dirty_mesh_instances.clear();
+  self.removed_mesh_bounds.clear();
+  self.changed_mesh_instance_indices.clear();
+  self.is_gpu_meshes_changed = false;
+  self.meshes_dirty = false;
+
+  return view;
+}
+
+auto Scene::render_ui(this Scene& self, gir::Module& module, gir::ValueId target) -> void {
+  ZoneScoped;
 
   if (self.rml_view) {
-    self.rml_view->render(App::get_rendercontext());
-    // registered whether or not there is UI this frame, the program skips the composite when there isn't
-    ri->add_stage_after(
-      RenderStage::FinalOutput,
-      "rmlui",
-      [view = self.rml_view.get()](RenderStageContext& ctx) {
-        auto variables = RmlCompositeVariables{};
-        ctx.set_image_resource(
-          "result_attachment",
-          view->record(
-            ctx.module,
-            ctx.render_context,
-            ctx.get_image_resource("result_attachment"),
-            {ctx.display_size.x, ctx.display_size.y, 1},
-            variables
-          )
-        );
-        ctx.variables["rmlui output"] = variables.image;
-        ctx.variables["rmlui visible"] = variables.is_visible;
-      },
-      [view = self.rml_view.get()](vir::Program& program, const StageVariables& variables) {
-        view->bind(program, {.image = variables.at("rmlui output"), .is_visible = variables.at("rmlui visible")});
-      }
-    );
+    self.rml_view->render(module, target);
   }
-
-  const auto ticket = ri->render(target, viewport_origin, viewport_size, surface_size, self.renderer_cvar);
-  if (ticket) {
-    self.dirty_transforms.clear();
-    self.dirty_mesh_instances.clear();
-    self.removed_mesh_bounds.clear();
-    self.changed_mesh_instance_indices.clear();
-    self.is_gpu_meshes_changed = false;
-    self.meshes_dirty = false;
-  }
-  return ticket;
 }
 
 auto Scene::get_rml_context(this const Scene& self) -> Rml::Context* {

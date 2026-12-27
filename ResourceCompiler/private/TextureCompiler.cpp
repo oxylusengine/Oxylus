@@ -5,6 +5,7 @@
 #include <basisu/encoder/basisu_bc15_spmd.h>
 #include <basisu/encoder/basisu_bc7e_scalar.h>
 #include <basisu/encoder/basisu_enc.h>
+#include <basisu/encoder/jpgd.h>
 #include <basisu/encoder/pvpngreader.h>
 #include <basisu/transcoder/basisu_transcoder.h>
 #include <charconv>
@@ -14,17 +15,15 @@
 #include <fmt/std.h>
 #include <glm/gtc/packing.hpp>
 #include <mutex>
-#include <vir/Types.hpp>
 #include <vulkan/vulkan_core.h>
 
 #include "Memory/Stack.hpp"
 #include "OS/File.hpp"
 #include "Parallel.hpp"
-#include "Render/Utils/TextureFormat.hpp"
 #include "Session.hpp"
 
 namespace ox::rc {
-// vir::ComponentSwizzle per channel. a one-channel pack reads back the way the grayscale image it came from would, and
+// VkComponentSwizzle per channel. a one-channel pack reads back the way the grayscale image it came from would, and
 // a BC5 normal map gets a blue of one: the shader rebuilds z anyway, but previews look like a normal map again and
 // anything sampling it without the rebuild still gets a normal facing outward
 constexpr static auto GRAYSCALE_COMPONENTS = std::array<u8, 4>{3, 3, 3, 2};
@@ -74,18 +73,28 @@ static auto mip_count(u32 width, u32 height) -> u32 {
   return count;
 }
 
+static auto to_srgb_block_format(VkFormat format) -> VkFormat {
+  switch (format) {
+    case VK_FORMAT_BC1_RGBA_UNORM_BLOCK: return VK_FORMAT_BC1_RGBA_SRGB_BLOCK;
+    case VK_FORMAT_BC2_UNORM_BLOCK     : return VK_FORMAT_BC2_SRGB_BLOCK;
+    case VK_FORMAT_BC3_UNORM_BLOCK     : return VK_FORMAT_BC3_SRGB_BLOCK;
+    case VK_FORMAT_BC7_UNORM_BLOCK     : return VK_FORMAT_BC7_SRGB_BLOCK;
+    default                            : return format;
+  }
+}
+
 static auto block_bytes(TextureUsage usage) -> u32 { return usage == TextureUsage::Mask ? 8 : 16; }
 
-static auto block_format(TextureUsage usage) -> vir::Format {
+static auto block_format(TextureUsage usage) -> VkFormat {
   switch (usage) {
-    case TextureUsage::Color : return vir::Format::BC7SrgbBlock;
-    case TextureUsage::Linear: return vir::Format::BC7UnormBlock;
-    case TextureUsage::Normal: return vir::Format::BC5UnormBlock;
-    case TextureUsage::Mask  : return vir::Format::BC4UnormBlock;
-    case TextureUsage::Lut   : return vir::Format::RGBA8Unorm;
+    case TextureUsage::Color : return VK_FORMAT_BC7_SRGB_BLOCK;
+    case TextureUsage::Linear: return VK_FORMAT_BC7_UNORM_BLOCK;
+    case TextureUsage::Normal: return VK_FORMAT_BC5_UNORM_BLOCK;
+    case TextureUsage::Mask  : return VK_FORMAT_BC4_UNORM_BLOCK;
+    case TextureUsage::Lut   : return VK_FORMAT_R8G8B8A8_UNORM;
   }
 
-  return vir::Format::BC7SrgbBlock;
+  return VK_FORMAT_BC7_SRGB_BLOCK;
 }
 
 // the usual names for a normal map, since nothing in a plain image says it is one
@@ -316,6 +325,27 @@ static auto encode_image(Session& session, basisu::image image, TextureUsage usa
   return result;
 }
 
+// one mip of a DDS or KTX2 as RGBA, whatever blocks it is stored in
+static auto decode_level(Session& session, auto& transcoder, u32 level, const glm::uvec2& extent, std::string_view name)
+  -> option<basisu::image> {
+  ZoneScoped;
+
+  auto image = basisu::image(extent.x, extent.y);
+  if (!transcoder.transcode_image_level(
+        level,
+        0,
+        0,
+        image.get_ptr(),
+        extent.x * extent.y,
+        basist::transcoder_texture_format::cTFRGBA32
+      )) {
+    session.push_error(fmt::format("Couldn't decode mip {} of '{}'.", level, name));
+    return nullopt;
+  }
+
+  return image;
+}
+
 static auto lut_from_image(Session& session, std::span<const u8> bytes, basisu::image image, std::string_view name)
   -> option<TextureData> {
   if (!is_lut_strip(image.get_width(), image.get_height())) {
@@ -342,7 +372,7 @@ static auto lut_from_image(Session& session, std::span<const u8> bytes, basisu::
 
   auto result = TextureData{
     .name = std::string(name),
-    .vk_format = static_cast<u32>(vir::Format::RGBA8Unorm),
+    .vk_format = static_cast<u32>(VK_FORMAT_R8G8B8A8_UNORM),
     .width = image.get_width(),
     .height = image.get_height(),
   };
@@ -389,41 +419,32 @@ static auto compile_dds(Session& session, std::span<const u8> bytes, std::string
   using Kind = basist::dds_transcoder::source_kind;
   const auto kind = dds.get_source_kind();
   if (kind == Kind::cUncompressed) {
-    auto image = basisu::image(dds.get_width(), dds.get_height());
-    const auto texel_count = dds.get_width() * dds.get_height();
-    if (!dds.transcode_image_level(
-          0,
-          0,
-          0,
-          image.get_ptr(),
-          texel_count,
-          basist::transcoder_texture_format::cTFRGBA32
-        )) {
-      session.push_error(fmt::format("Couldn't decode DDS '{}'.", name));
+    auto image = decode_level(session, dds, 0, {dds.get_width(), dds.get_height()}, name);
+    if (!image.has_value()) {
       return nullopt;
     }
 
     // an explicit lut usage was refused before reaching here, a lut-like name alone doesn't make a DDS one
-    const auto inferred = infer_usage(bytes, image, name);
+    const auto inferred = infer_usage(bytes, *image, name);
     const auto resolved = usage.value_or(inferred == TextureUsage::Lut ? TextureUsage::Color : inferred);
-    return encode_image(session, std::move(image), resolved, name);
+    return encode_image(session, std::move(*image), resolved, name);
   }
 
-  auto format = vir::Format::Undefined;
+  auto format = VK_FORMAT_UNDEFINED;
   auto components = std::array<u8, 4>{};
   switch (kind) {
-    case Kind::cBC1: format = vir::Format::BC1RGBAUnormBlock; break;
-    case Kind::cBC2: format = vir::Format::BC2UnormBlock; break;
-    case Kind::cBC3: format = vir::Format::BC3UnormBlock; break;
+    case Kind::cBC1: format = VK_FORMAT_BC1_RGBA_UNORM_BLOCK; break;
+    case Kind::cBC2: format = VK_FORMAT_BC2_UNORM_BLOCK; break;
+    case Kind::cBC3: format = VK_FORMAT_BC3_UNORM_BLOCK; break;
     case Kind::cBC4: {
-      format = vir::Format::BC4UnormBlock;
+      format = VK_FORMAT_BC4_UNORM_BLOCK;
       components = GRAYSCALE_COMPONENTS;
     } break;
     case Kind::cBC5: {
-      format = vir::Format::BC5UnormBlock;
+      format = VK_FORMAT_BC5_UNORM_BLOCK;
       components = NORMAL_COMPONENTS;
     } break;
-    case Kind::cBC7: format = vir::Format::BC7UnormBlock; break;
+    case Kind::cBC7: format = VK_FORMAT_BC7_UNORM_BLOCK; break;
     default        : {
       session.push_error(fmt::format("'{}' holds a DDS format basisu can't read.", name));
       return nullopt;
@@ -434,7 +455,7 @@ static auto compile_dds(Session& session, std::span<const u8> bytes, std::string
   const auto is_srgb = usage.has_value() ? *usage == TextureUsage::Color : dds.is_srgb();
   auto result = TextureData{
     .name = std::string(name),
-    .vk_format = static_cast<u32>(apply_srgb_preference(format, is_srgb)),
+    .vk_format = static_cast<u32>(is_srgb ? to_srgb_block_format(format) : format),
     .width = dds.get_width(),
     .height = dds.get_height(),
     .components = components,
@@ -494,21 +515,12 @@ static auto compile_ktx2(Session& session, std::span<const u8> bytes, std::strin
   const auto resolved = usage.value_or(inferred);
 
   if (ktx2.get_levels() == 1) {
-    auto image = basisu::image(ktx2.get_width(), ktx2.get_height());
-    const auto texel_count = ktx2.get_width() * ktx2.get_height();
-    if (!ktx2.transcode_image_level(
-          0,
-          0,
-          0,
-          image.get_ptr(),
-          texel_count,
-          basist::transcoder_texture_format::cTFRGBA32
-        )) {
-      session.push_error(fmt::format("Couldn't decode KTX2 '{}'.", name));
+    auto image = decode_level(session, ktx2, 0, {ktx2.get_width(), ktx2.get_height()}, name);
+    if (!image.has_value()) {
       return nullopt;
     }
 
-    return encode_image(session, std::move(image), resolved, name);
+    return encode_image(session, std::move(*image), resolved, name);
   }
 
   auto result = TextureData{
@@ -545,21 +557,12 @@ static auto compile_ktx2(Session& session, std::span<const u8> bytes, std::strin
     } else {
       // basisu's BC4/BC5 targets read alpha for the second channel whatever they are asked, so a normal map (x and y
       // in red and green) goes through RGBA and our own encoder
-      auto image = basisu::image(info.m_orig_width, info.m_orig_height);
-      const auto texel_count = info.m_orig_width * info.m_orig_height;
-      if (!ktx2.transcode_image_level(
-            level,
-            0,
-            0,
-            image.get_ptr(),
-            texel_count,
-            basist::transcoder_texture_format::cTFRGBA32
-          )) {
-        session.push_error(fmt::format("Couldn't decode mip {} of KTX2 '{}'.", level, name));
+      const auto image = decode_level(session, ktx2, level, {info.m_orig_width, info.m_orig_height}, name);
+      if (!image.has_value()) {
         return nullopt;
       }
 
-      mip.pixels = encode_level(session, image, resolved);
+      mip.pixels = encode_level(session, *image, resolved);
     }
 
     result.mips.push_back(std::move(mip));
@@ -753,7 +756,7 @@ static auto compile_cube(Session& session, std::span<const u8> bytes, std::strin
 
   auto result = TextureData{
     .name = std::string(name),
-    .vk_format = static_cast<u32>(vir::Format::RGBA16Sfloat),
+    .vk_format = static_cast<u32>(VK_FORMAT_R16G16B16A16_SFLOAT),
     .width = size * size,
     .height = size,
   };
@@ -817,5 +820,75 @@ auto compile_texture(Session& session, const TextureCompileRequest& request) -> 
   }
 
   return compile_texture(session, std::span(static_cast<const u8*>(mapped), file.size), name, request.usage);
+}
+
+auto decode_texture(Session& session, std::span<const u8> bytes, std::string_view name) -> option<basisu::image> {
+  ZoneScoped;
+
+  init_codecs();
+
+  const auto size = static_cast<u32>(bytes.size());
+  if (starts_with(bytes, DDS_SIGNATURE)) {
+    auto dds = basist::dds_transcoder{};
+    if (dds.init(bytes.data(), size) && dds.start_transcoding()) {
+      return decode_level(session, dds, 0, {dds.get_width(), dds.get_height()}, name);
+    }
+
+    session.push_error(fmt::format("'{}' is not a DDS file basisu can read (BC1-5, BC7 or uncompressed).", name));
+    return nullopt;
+  }
+
+  if (starts_with(bytes, KTX2_SIGNATURE)) {
+    auto ktx2 = basist::ktx2_transcoder{};
+    if (ktx2.init(bytes.data(), size) && ktx2.start_transcoding() && !ktx2.is_hdr()) {
+      return decode_level(session, ktx2, 0, {ktx2.get_width(), ktx2.get_height()}, name);
+    }
+
+    session.push_error(fmt::format("'{}' isn't a Basis Universal KTX2, or it is an HDR one.", name));
+    return nullopt;
+  }
+
+  return decode_image(session, bytes, name);
+}
+
+auto encode_texture(Session& session, basisu::image image, TextureUsage usage, std::string_view name)
+  -> option<TextureData> {
+  init_codecs();
+
+  return encode_image(session, std::move(image), usage, name);
+}
+
+auto texture_extent(std::span<const u8> bytes) -> option<glm::uvec2> {
+  ZoneScoped;
+
+  init_codecs();
+
+  const auto size = static_cast<u32>(bytes.size());
+  if (starts_with(bytes, PNG_SIGNATURE)) {
+    auto info = pv_png::png_info{};
+    return pv_png::get_png_info(bytes.data(), bytes.size(), info) ? option<glm::uvec2>({info.m_width, info.m_height})
+                                                                  : nullopt;
+  }
+
+  if (starts_with(bytes, JPEG_SIGNATURE)) {
+    // the constructor reads up to the first scan, nothing is decoded yet
+    auto stream = jpgd::jpeg_decoder_mem_stream(bytes.data(), size);
+    auto decoder = jpgd::jpeg_decoder(&stream);
+    return decoder.get_error_code() == jpgd::JPGD_SUCCESS
+             ? option<glm::uvec2>({decoder.get_width(), decoder.get_height()})
+             : nullopt;
+  }
+
+  if (starts_with(bytes, DDS_SIGNATURE)) {
+    auto dds = basist::dds_transcoder{};
+    return dds.init(bytes.data(), size) ? option<glm::uvec2>({dds.get_width(), dds.get_height()}) : nullopt;
+  }
+
+  if (starts_with(bytes, KTX2_SIGNATURE)) {
+    auto ktx2 = basist::ktx2_transcoder{};
+    return ktx2.init(bytes.data(), size) ? option<glm::uvec2>({ktx2.get_width(), ktx2.get_height()}) : nullopt;
+  }
+
+  return nullopt;
 }
 } // namespace ox::rc

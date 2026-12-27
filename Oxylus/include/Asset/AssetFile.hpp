@@ -5,13 +5,13 @@
 #include <filesystem>
 #include <memory>
 #include <span>
-#include <utility>
 #include <string>
-#include <vir/ShaderLayout.hpp>
+#include <utility>
 #include <zpp_bits.h>
 
 #include "Asset/Material.hpp"
 #include "Asset/ShaderFeature.hpp"
+#include "Asset/ShaderLayout.hpp"
 #include "Core/Option.hpp"
 #include "Core/Types.hpp"
 #include "Core/UUID.hpp"
@@ -124,7 +124,7 @@ struct ShaderEntryPointData {
   std::string name = {};
   ShaderStage shader_stage = ShaderStage::None;
   std::vector<u32> spirv = {};
-  vir::ShaderLayout layout = {};
+  ShaderLayout layout = {};
 };
 
 struct ShaderPipelineData {
@@ -150,7 +150,7 @@ struct TextureData {
   u32 height = 0;
   u32 layer_count = 1;
   std::vector<TextureMipData> mips = {};
-  // vir::ComponentSwizzle per channel for the view, all identity unless the pack stores fewer channels than it is
+  // VkComponentSwizzle per channel for the view, all identity unless the pack stores fewer channels than it is
   // sampled with (a one-channel BC4 reads back as rrr1)
   std::array<u8, 4> components = {};
 };
@@ -443,7 +443,7 @@ consteval void enable_bitmask(AssetFileFlags);
 
 struct AssetFileHeader {
   static constexpr auto SIGNATURE = 0x4352584F_u32;
-  static constexpr auto VERSION = 12_u16;
+  static constexpr auto VERSION = 13_u16;
   // what the header takes on disk, which never changes: every field is fixed width
   static constexpr auto SERIALIZED_SIZE = sizeof(u32) + sizeof(u16) + sizeof(u32) + 3 * sizeof(u64);
 
