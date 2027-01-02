@@ -37,6 +37,7 @@ enum class WindowFlag : u32 {
   Maximized = 1 << 3,
   WorkAreaRelative = 1 << 4, // Width and height of the window will be relative to available work area size
   HighPixelDensity = 1 << 5,
+  Hidden = 1 << 6,
 };
 consteval void enable_bitmask(WindowFlag);
 
@@ -140,6 +141,10 @@ struct Window : Handle<Window> {
   auto get_real_height() const -> u32;
 
   auto get_handle() const -> void*;
+
+  // borderless, at the desktop's resolution
+  auto set_fullscreen(this const Window& self, bool is_wanted) -> void;
+  auto is_fullscreen(this const Window& self) -> bool;
 
   auto get_dpi_scale() const -> f32;
   auto get_content_scale() const -> f32;

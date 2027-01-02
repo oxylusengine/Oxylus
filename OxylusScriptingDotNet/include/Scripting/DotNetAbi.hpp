@@ -3,7 +3,7 @@
 #include "Core/Types.hpp"
 
 // mirrored field for field by managed/Oxylus.Scripting/Interop/Abi.cs, bump the version on any change to either side
-#define OX_DOTNET_ABI_VERSION 22u
+#define OX_DOTNET_ABI_VERSION 23u
 
 struct ecs_world_t;
 
@@ -646,6 +646,7 @@ struct OxNativeApi {
   auto (*scene_save)(ecs_world_t* world, OxStringView path) -> OxStatus = nullptr;
   auto (*scene_set_ui_dpi_ratio)(ecs_world_t* world, f32 ratio) -> void = nullptr;
   auto (*scene_clear_ui_dpi_ratio)(ecs_world_t* world) -> void = nullptr;
+  auto (*scene_set_ui_accepts_keyboard)(ecs_world_t* world, bool accepts_keyboard) -> void = nullptr;
   // emits SceneLoadRequestEvent, the scene's owner does the load
   auto (*scene_request_load)(const OxAssetId* scene) -> OxStatus = nullptr;
   // position.y is ignored. A count of 0 clears the track. NotFound for a world without a scene, InvalidArgument for a
@@ -712,6 +713,9 @@ struct OxNativeApi {
     -> OxStatus = nullptr;
 
   auto (*window_size)(OxWindowSize* size) -> void = nullptr;
+  // false, and nothing to set, without a window
+  auto (*window_is_fullscreen)() -> bool = nullptr;
+  auto (*window_set_fullscreen)(bool is_wanted) -> void = nullptr;
   // the app's frame limit in milliseconds, negative for none. All three do nothing without an App
   auto (*time_max_frame_time)() -> f64 = nullptr;
   auto (*time_set_max_frame_time)(f64 millis) -> void = nullptr;

@@ -62,6 +62,10 @@ public static unsafe class Scene
 
         public void ClearUiDpiRatio() => Runtime.Native.SceneClearUiDpiRatio(world.Handle);
 
+        // false hands every key and the gamepad to the game while documents are open, for a page that reads a key itself.
+        // The mouse still works the UI
+        public void SetUiAcceptsKeyboard(bool isAccepted) => Runtime.Native.SceneSetUiAcceptsKeyboard(world.Handle, isAccepted);
+
         // presses a flat track into the scene's terrain along the waypoints. Widths are the flat part in metres, shoulders
         // the blend back into the terrain on each side, and smoothing the metres along the track its height is averaged
         // over. No waypoints clears it

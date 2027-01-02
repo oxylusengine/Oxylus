@@ -123,6 +123,10 @@ auto Window::create(const WindowInfo& info) -> Window {
     window_flags |= SDL_WINDOW_MAXIMIZED;
   }
 
+  if (info.flags & WindowFlag::Hidden) {
+    window_flags |= SDL_WINDOW_HIDDEN;
+  }
+
   const auto impl = new Impl;
   impl->width = static_cast<u32>(new_width);
   impl->height = static_cast<u32>(new_height);
@@ -283,12 +287,13 @@ auto Window::update(const Timestep& timestep) const -> void {
       return;
     }
 
+    // pressed and released both last until `Input::reset_pressed`, or a tap shorter than a frame would be lost
     if (down) {
-      input_system.set_key_pressed(ox_scan_code, !repeat);
-      input_system.set_key_released(ox_scan_code, false);
+      if (!repeat) {
+        input_system.set_key_pressed(ox_scan_code, true);
+      }
       input_system.set_key_held(ox_scan_code, true);
     } else {
-      input_system.set_key_pressed(ox_scan_code, false);
       input_system.set_key_released(ox_scan_code, true);
       input_system.set_key_held(ox_scan_code, false);
     }
@@ -333,10 +338,8 @@ auto Window::update(const Timestep& timestep) const -> void {
     auto& input_system = App::mod<Input>();
     if (down) {
       input_system.set_mouse_clicked(ox_mouse_button, true);
-      input_system.set_mouse_released(ox_mouse_button, false);
       input_system.set_mouse_held(ox_mouse_button, true);
     } else {
-      input_system.set_mouse_clicked(ox_mouse_button, false);
       input_system.set_mouse_released(ox_mouse_button, true);
       input_system.set_mouse_held(ox_mouse_button, false);
     }
@@ -374,9 +377,7 @@ auto Window::update(const Timestep& timestep) const -> void {
 
     if (down) {
       input_system.set_gamepad_button_pressed(instance_id, ox_button_code, true);
-      input_system.set_gamepad_button_released(instance_id, ox_button_code, false);
     } else {
-      input_system.set_gamepad_button_pressed(instance_id, ox_button_code, false);
       input_system.set_gamepad_button_released(instance_id, ox_button_code, true);
     }
   };
@@ -700,6 +701,18 @@ auto Window::get_real_width() const -> u32 { return impl->width; }
 auto Window::get_real_height() const -> u32 { return impl->height; }
 
 auto Window::get_handle() const -> void* { return impl->handle; }
+
+auto Window::set_fullscreen(this const Window& self, bool is_wanted) -> void {
+  ZoneScoped;
+
+  if (!SDL_SetWindowFullscreen(self.impl->handle, is_wanted)) {
+    LOG_SDL_ERROR(SDL_SetWindowFullscreen);
+  }
+}
+
+auto Window::is_fullscreen(this const Window& self) -> bool {
+  return (SDL_GetWindowFlags(self.impl->handle) & SDL_WINDOW_FULLSCREEN) != 0;
+}
 
 auto Window::get_dpi_scale() const -> f32 { return impl->window_dpi_scale; }
 auto Window::get_content_scale() const -> f32 { return impl->window_content_scale; }

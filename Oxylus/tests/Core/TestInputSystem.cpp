@@ -185,6 +185,59 @@ TEST_F(InputManagerTest, KeyboardTestHeld) {
   EXPECT_TRUE(held_callback_mod);
 }
 
+TEST_F(InputManagerTest, ATapWithinOneFrameIsPressedAndReleased) {
+  app->step();
+
+  const auto& input = app->mod<ox::Input>();
+  v_keyboard->tap(ox::ScanCode::A);
+  v_mouse->press(ox::MouseCode::Left);
+  v_mouse->release(ox::MouseCode::Left);
+  app->get_window().update(app->get_timestep());
+
+  EXPECT_TRUE(input.get_key_pressed(ox::ScanCode::A));
+  EXPECT_TRUE(input.get_key_released(ox::ScanCode::A));
+  EXPECT_FALSE(input.get_key_held(ox::ScanCode::A));
+  EXPECT_TRUE(input.get_mouse_clicked(ox::MouseCode::Left));
+  EXPECT_TRUE(input.get_mouse_released(ox::MouseCode::Left));
+  EXPECT_FALSE(input.get_mouse_held(ox::MouseCode::Left));
+
+  app->step();
+  EXPECT_FALSE(input.get_key_pressed(ox::ScanCode::A));
+  EXPECT_FALSE(input.get_key_released(ox::ScanCode::A));
+  EXPECT_FALSE(input.get_mouse_clicked(ox::MouseCode::Left));
+}
+
+TEST_F(InputManagerTest, AFinishedTapCallsBackOnce) {
+  app->step();
+
+  auto& input = app->mod<ox::Input>();
+  auto pressed = 0;
+  auto released = 0;
+  const auto count = [&](std::string id, ox::InputCode code) {
+    std::ignore = input.bind_action(
+      ox::ActionBinding{
+        .action_id = std::move(id),
+        .primary_inputs = {code},
+        .on_pressed_callback = [&pressed](const ox::ActionContext&) { pressed++; },
+        .on_released_callback = [&released](const ox::ActionContext&) { released++; },
+      }
+    );
+  };
+  count("key", ox::InputCode(ox::ScanCode::A));
+  count("mouse", ox::InputCode(ox::MouseCode::Left));
+
+  v_keyboard->tap(ox::ScanCode::A);
+  v_keyboard->tap(ox::ScanCode::B);
+  v_mouse->press(ox::MouseCode::Left);
+  v_mouse->release(ox::MouseCode::Left);
+  v_mouse->press(ox::MouseCode::Right);
+  v_mouse->release(ox::MouseCode::Right);
+  app->get_window().update(app->get_timestep());
+
+  EXPECT_EQ(pressed, 2);
+  EXPECT_EQ(released, 2);
+}
+
 TEST_F(InputManagerTest, PersistentContextKeepsActiveContext) {
   bool tool_callback = false;
   bool game_callback = false;

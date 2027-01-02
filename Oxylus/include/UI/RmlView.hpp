@@ -43,6 +43,8 @@ public:
   bool keyboard_focused = false;
   // off while something drawn over the view has the mouse
   bool accepts_mouse = true;
+  // off while the game wants every key for itself, text fields and the gamepad included
+  bool accepts_keyboard = true;
   // since `set_viewport`, counted by RmlUI. a view nothing shows any more keeps its rectangle
   u32 frames_unplaced = 0;
 

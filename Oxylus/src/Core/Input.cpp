@@ -9,6 +9,11 @@
 #include "Render/Window.hpp"
 
 namespace ox {
+static auto is_same_control(const InputCode& a, const InputCode& b) -> bool {
+  return a.type == b.type && a.scan_code == b.scan_code && a.mouse_code == b.mouse_code &&
+         a.gamepad_button_code == b.gamepad_button_code;
+}
+
 auto Input::init() -> std::expected<void, std::string> { return {}; }
 
 auto Input::deinit() -> std::expected<void, std::string> { return {}; }
@@ -531,7 +536,7 @@ auto Input::set_key_pressed(const ScanCode scan_code, const bool state) -> void 
 
   if (state) {
     for (const auto& [id, binding] : action_bindings) {
-      do_callback(binding, DEFAULT_INSTANCE_ID, InputState::Pressed, InputType::Keyboard);
+      do_callback(binding, DEFAULT_INSTANCE_ID, InputState::Pressed, InputType::Keyboard, InputCode(scan_code));
     }
   }
 }
@@ -543,7 +548,7 @@ void Input::set_key_released(const ScanCode scan_code, const bool state) {
 
   if (state) {
     for (const auto& [id, binding] : action_bindings) {
-      do_callback(binding, DEFAULT_INSTANCE_ID, InputState::Released, InputType::Keyboard);
+      do_callback(binding, DEFAULT_INSTANCE_ID, InputState::Released, InputType::Keyboard, InputCode(scan_code));
     }
   }
 }
@@ -567,7 +572,7 @@ void Input::set_mouse_clicked(const MouseCode key, const bool state) {
 
   if (state) {
     for (const auto& [id, binding] : action_bindings) {
-      do_callback(binding, DEFAULT_INSTANCE_ID, InputState::Pressed, InputType::MouseButton);
+      do_callback(binding, DEFAULT_INSTANCE_ID, InputState::Pressed, InputType::MouseButton, InputCode(key));
     }
   }
 }
@@ -579,7 +584,7 @@ void Input::set_mouse_released(const MouseCode key, const bool state) {
 
   if (state) {
     for (const auto& [id, binding] : action_bindings) {
-      do_callback(binding, DEFAULT_INSTANCE_ID, InputState::Released, InputType::MouseButton);
+      do_callback(binding, DEFAULT_INSTANCE_ID, InputState::Released, InputType::MouseButton, InputCode(key));
     }
   }
 }
@@ -645,7 +650,7 @@ auto Input::set_gamepad_button_pressed(u32 instance_id, const GamepadButtonCode 
 
   if (state) {
     for (const auto& [id, binding] : action_bindings) {
-      do_callback(binding, instance_id, InputState::Pressed, InputType::GamepadButton);
+      do_callback(binding, instance_id, InputState::Pressed, InputType::GamepadButton, InputCode(button));
     }
   }
 }
@@ -666,7 +671,7 @@ auto Input::set_gamepad_button_released(u32 instance_id, const GamepadButtonCode
 
   if (state) {
     for (const auto& [id, binding] : action_bindings) {
-      do_callback(binding, instance_id, InputState::Released, InputType::GamepadButton);
+      do_callback(binding, instance_id, InputState::Released, InputType::GamepadButton, InputCode(button));
     }
   }
 }
@@ -750,7 +755,8 @@ auto Input::do_callback(
   const ActionBinding& binding,
   const u32 instance_id,
   const InputState state,
-  InputType callback_type
+  InputType callback_type,
+  const option<InputCode>& changed
 ) -> void {
   if (!self.is_context_active(binding.context)) {
     return;
@@ -762,7 +768,7 @@ auto Input::do_callback(
   const auto axis_callback = callback_type == InputType::MouseAxis || callback_type == InputType::GamepadAxis;
 
   for (const auto& input : binding.primary_inputs) {
-    if (input.type != callback_type)
+    if (input.type != callback_type || (changed && !is_same_control(input, *changed)))
       continue;
 
     if (axis_callback) {
@@ -778,7 +784,7 @@ auto Input::do_callback(
 
   if (!active) {
     for (const auto& input : binding.secondary_inputs) {
-      if (input.type != callback_type)
+      if (input.type != callback_type || (changed && !is_same_control(input, *changed)))
         continue;
 
       if (axis_callback) {

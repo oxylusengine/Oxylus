@@ -30,6 +30,13 @@ public static unsafe class Window
         }
     }
 
+    // borderless, at the desktop's resolution
+    public static bool IsFullscreen
+    {
+        get => Runtime.Native.WindowIsFullscreen();
+        set => Runtime.Native.WindowSetFullscreen(value);
+    }
+
     // the new size in pixels, raised on the main thread
     public static event Action<int, int>? Resized;
 

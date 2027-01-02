@@ -731,6 +731,52 @@ TEST_F(RmlInputRouting, HoldingTheDebuggerKeyTogglesItOnce) {
   EXPECT_TRUE(key(SDLK_F8, false));
 }
 
+TEST_F(RmlInputRouting, AKeyTheUiTookComesUpForTheUi) {
+  open_menu();
+  EXPECT_TRUE(key(SDLK_TAB, true));
+  EXPECT_TRUE(key(SDLK_TAB, false));
+  EXPECT_FALSE(key(SDLK_TAB, false));
+
+  // a button pressed with it closes the menu before it comes up
+  EXPECT_TRUE(key(SDLK_SPACE, true));
+  front->accepts_keyboard = false;
+  EXPECT_TRUE(key(SDLK_SPACE, true, true));
+  EXPECT_TRUE(key(SDLK_SPACE, false));
+  EXPECT_FALSE(key(SDLK_SPACE, true));
+  EXPECT_FALSE(key(SDLK_SPACE, true, true));
+  EXPECT_FALSE(key(SDLK_SPACE, false));
+
+  // its release never arrived, the next press is still the game's
+  front->accepts_keyboard = true;
+  EXPECT_TRUE(key(SDLK_SPACE, true));
+  front->accepts_keyboard = false;
+  EXPECT_FALSE(key(SDLK_SPACE, true));
+  EXPECT_FALSE(key(SDLK_SPACE, false));
+
+  front->accepts_keyboard = true;
+  EXPECT_TRUE(key(SDLK_F8, true));
+  front->accepts_keyboard = false;
+  EXPECT_TRUE(key(SDLK_F8, false));
+  App::mod<RmlUI>().hide_debugger();
+}
+
+TEST_F(RmlInputRouting, AViewCanLeaveTheKeyboardToTheGame) {
+  open_menu();
+  EXPECT_TRUE(key(SDLK_TAB, true));
+  EXPECT_TRUE(key(SDLK_TAB, false));
+  const auto focused = focus_id();
+
+  front->accepts_keyboard = false;
+  EXPECT_FALSE(key(SDLK_TAB, true));
+  EXPECT_FALSE(key(SDLK_TAB, false));
+  EXPECT_FALSE(tap(GamepadButtonCode::DPadDown));
+  EXPECT_EQ(focus_id(), focused);
+
+  front->accepts_keyboard = true;
+  EXPECT_TRUE(key(SDLK_TAB, true));
+  EXPECT_NE(focus_id(), focused);
+}
+
 struct KeyStopper final : Rml::EventListener {
   Rml::Input::KeyIdentifier key = Rml::Input::KI_UNKNOWN;
   u32 hits = 0;

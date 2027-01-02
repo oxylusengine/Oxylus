@@ -1243,6 +1243,7 @@ TEST_F(DotNetSceneTest, ReadsTheScenesStateFromCSharp) {
   // the fixture has no RmlUi view, so the DPI calls are the no-op path
   EXPECT_TRUE(scene->get_rml_context_name().empty());
   EXPECT_EQ(count_logs(ox::OxLogLevel::Info, "scene dpi set and cleared"), 1) << logs_text();
+  EXPECT_EQ(count_logs(ox::OxLogLevel::Info, "scene keyboard taken and given back"), 1) << logs_text();
 
   scene->input_focused = true;
   step();

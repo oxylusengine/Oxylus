@@ -4585,6 +4585,12 @@ auto Scene::set_rml_accepts_mouse(this const Scene& self, bool accepts_mouse) ->
   }
 }
 
+auto Scene::set_rml_accepts_keyboard(this const Scene& self, bool accepts_keyboard) -> void {
+  if (self.rml_view) {
+    self.rml_view->accepts_keyboard = accepts_keyboard;
+  }
+}
+
 auto Scene::set_rml_dpi_ratio(this const Scene& self, f32 ratio) -> void {
   ZoneScoped;
 

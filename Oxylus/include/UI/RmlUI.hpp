@@ -107,6 +107,8 @@ private:
   u8 held_buttons = 0;
   // pressed on an element, so the release is the UI's too
   u8 ui_buttons = 0;
+  // keys that went down on the UI, so their repeats and releases are the UI's too
+  ankerl::svector<u32, 4> ui_keys = {};
 
   ankerl::svector<RmlGamepad, 4> gamepads = {};
   // held, repeated until it is let go

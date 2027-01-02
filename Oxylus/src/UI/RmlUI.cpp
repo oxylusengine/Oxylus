@@ -337,7 +337,7 @@ auto RmlUI::unregister_view(this RmlUI& self, RmlView* view) -> void {
 auto RmlUI::keyboard_view(this RmlUI& self) -> RmlView* {
   for (auto* view : self.views) {
     if (view->keyboard_focused && is_placed(*view)) {
-      return view;
+      return view->accepts_keyboard ? view : nullptr;
     }
   }
 
@@ -368,9 +368,17 @@ auto RmlUI::update_hover(this RmlUI& self, glm::vec2 position) -> RmlView* {
 auto RmlUI::process_key(this RmlUI& self, u32 key_code, u16 mods, bool down, bool repeat) -> bool {
   ZoneScoped;
 
+  const auto ui_key = std::ranges::find(self.ui_keys, key_code);
+  const auto is_ui_key = ui_key != self.ui_keys.end();
+  // what follows a press the UI took, a new press is for whoever takes it now
+  const auto is_ui_followup = is_ui_key && (repeat || !down);
+  if (is_ui_key && !repeat) {
+    self.ui_keys.erase(ui_key);
+  }
+
   auto* view = self.keyboard_view();
   if (!view) {
-    return false;
+    return is_ui_followup;
   }
 
   auto* context = view->context();
@@ -384,6 +392,10 @@ auto RmlUI::process_key(this RmlUI& self, u32 key_code, u16 mods, bool down, boo
       self.show_debugger(context);
     }
 
+    if (is_pressed) {
+      self.ui_keys.push_back(key_code);
+    }
+
     return true;
   }
 #endif
@@ -391,7 +403,12 @@ auto RmlUI::process_key(this RmlUI& self, u32 key_code, u16 mods, bool down, boo
   const auto modifiers = RmlSystem::convert_mod(mods);
   const auto is_propagated = down ? context->ProcessKeyDown(key, modifiers) : context->ProcessKeyUp(key, modifiers);
 
-  return !is_propagated || rml_wants_keyboard(context);
+  const auto is_taken = !is_propagated || rml_wants_keyboard(context);
+  if (down && !repeat && is_taken) {
+    self.ui_keys.push_back(key_code);
+  }
+
+  return is_taken || is_ui_followup;
 }
 
 auto RmlUI::process_text(this RmlUI& self, std::string_view text) -> void {

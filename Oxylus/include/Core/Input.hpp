@@ -263,8 +263,14 @@ private:
     f32 axis_value = 0.f;
     glm::vec2 axis_vec2_value = {};
   };
+  // with `changed`, only for bindings on that key or button: others can still be pressed or released this frame
   auto do_callback(
-    this const Input& self, const ActionBinding& binding, u32 instance_id, InputState state, InputType callback_type
+    this const Input& self,
+    const ActionBinding& binding,
+    u32 instance_id,
+    InputState state,
+    InputType callback_type,
+    const option<InputCode>& changed = nullopt
   ) -> void;
   auto check_input_active(this const Input& self, const InputCode& input, u32 instance_id, InputState check_state)
     -> bool;

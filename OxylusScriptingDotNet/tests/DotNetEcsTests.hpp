@@ -373,6 +373,7 @@ TEST_F(DotNetEcsTest, AnswersWithNothingForAWorldWithoutAScene) {
   run_behaviours({"SmokeGame.SceneInfoProbe"});
   EXPECT_EQ(log_count("scene uuid 00000000-0000-0000-0000-000000000000 valid False"), 1) << logs_text();
   EXPECT_EQ(log_count("scene dpi set and cleared"), 1) << logs_text();
+  EXPECT_EQ(log_count("scene keyboard taken and given back"), 1) << logs_text();
 }
 
 TEST_F(DotNetEcsTest, IgnoresParticlesAndCinematicsWithoutAScene) {

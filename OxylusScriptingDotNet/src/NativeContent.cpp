@@ -754,6 +754,12 @@ static auto scene_clear_ui_dpi_ratio(ecs_world_t* world) -> void {
   }
 }
 
+static auto scene_set_ui_accepts_keyboard(ecs_world_t* world, bool accepts_keyboard) -> void {
+  if (const auto* scene = scene_of(world)) {
+    scene->set_rml_accepts_keyboard(accepts_keyboard);
+  }
+}
+
 static auto scene_request_load(const OxAssetId* scene) -> OxStatus {
   ZoneScoped;
 
@@ -922,6 +928,7 @@ auto fill_content_api(OxNativeApi& api) -> void {
   api.scene_save = scene_save;
   api.scene_set_ui_dpi_ratio = scene_set_ui_dpi_ratio;
   api.scene_clear_ui_dpi_ratio = scene_clear_ui_dpi_ratio;
+  api.scene_set_ui_accepts_keyboard = scene_set_ui_accepts_keyboard;
   api.scene_request_load = scene_request_load;
   api.scene_set_terrain_track = scene_set_terrain_track;
   api.scene_set_terrain_stamps = scene_set_terrain_stamps;

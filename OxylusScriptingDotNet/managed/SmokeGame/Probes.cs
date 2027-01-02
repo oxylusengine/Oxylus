@@ -1039,6 +1039,9 @@ public sealed class SceneInfoProbe : EntityBehaviour
         World.SetUiDpiRatio(2.0f);
         World.ClearUiDpiRatio();
         Log.Info("scene dpi set and cleared");
+        World.SetUiAcceptsKeyboard(false);
+        World.SetUiAcceptsKeyboard(true);
+        Log.Info("scene keyboard taken and given back");
     }
 
     public override void OnUpdate(float deltaTime) => Log.Info($"scene focused {World.InputFocused}");
@@ -1210,6 +1213,8 @@ public sealed class AppProbe : EntityBehaviour
     {
         Window.Resized += (width, height) => Log.Info($"window resized {width} {height}");
         Log.Info($"window size {Window.Size.Width} {Window.Size.Height} logical {Window.LogicalSize.Width} {Window.LogicalSize.Height}");
+        Window.IsFullscreen = true;
+        Log.Info($"window fullscreen {Window.IsFullscreen}");
 
         Log.Info($"time default {Time.MaxFrameTime}");
         Time.MaxFrameTime = 8.0;

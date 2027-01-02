@@ -28,6 +28,16 @@ static auto window_size(OxWindowSize* size) -> void {
   *size = OxWindowSize{.pixels_x = pixels.x, .pixels_y = pixels.y, .logical_x = logical.x, .logical_y = logical.y};
 }
 
+static auto window_is_fullscreen() -> bool {
+  return App::get() && App::has_window() && App::get_window().is_fullscreen();
+}
+
+static auto window_set_fullscreen(bool is_wanted) -> void {
+  if (App::get() && App::has_window()) {
+    App::get_window().set_fullscreen(is_wanted);
+  }
+}
+
 static auto time_max_frame_time() -> f64 { return App::get() ? App::get_timestep().get_max_frame_time() : -1.0; }
 
 // the app owns its timestep mutable, only the accessor hands it out const
@@ -140,6 +150,8 @@ auto release_console() -> void {
 
 auto fill_app_api(OxNativeApi& api) -> void {
   api.window_size = window_size;
+  api.window_is_fullscreen = window_is_fullscreen;
+  api.window_set_fullscreen = window_set_fullscreen;
   api.time_max_frame_time = time_max_frame_time;
   api.time_set_max_frame_time = time_set_max_frame_time;
   api.time_reset_max_frame_time = time_reset_max_frame_time;

@@ -7,7 +7,7 @@ namespace Oxylus.Interop;
 // mirrors OxylusScriptingDotNet/include/Scripting/DotNetAbi.hpp
 public static class Abi
 {
-    public const uint Version = 22;
+    public const uint Version = 23;
 }
 
 public enum OxStatus : int
@@ -580,6 +580,7 @@ public unsafe struct NativeApi
     public delegate* unmanaged<nint, StringView, OxStatus> SceneSave;
     public delegate* unmanaged<nint, float, void> SceneSetUiDpiRatio;
     public delegate* unmanaged<nint, void> SceneClearUiDpiRatio;
+    public delegate* unmanaged<nint, bool, void> SceneSetUiAcceptsKeyboard;
     public delegate* unmanaged<AssetId*, OxStatus> SceneRequestLoad;
     public delegate* unmanaged<nint, TerrainWaypointNative*, int, float, OxStatus> SceneSetTerrainTrack;
     public delegate* unmanaged<nint, TerrainStampNative*, int, OxStatus> SceneSetTerrainStamps;
@@ -619,6 +620,8 @@ public unsafe struct NativeApi
     public delegate* unmanaged<ulong, StringView, int, StringView*, int, OxStatus> UiModelBindList;
 
     public delegate* unmanaged<WindowSizeData*, void> WindowSize;
+    public delegate* unmanaged<bool> WindowIsFullscreen;
+    public delegate* unmanaged<bool, void> WindowSetFullscreen;
     public delegate* unmanaged<double> TimeMaxFrameTime;
     public delegate* unmanaged<double, void> TimeSetMaxFrameTime;
     public delegate* unmanaged<void> TimeResetMaxFrameTime;

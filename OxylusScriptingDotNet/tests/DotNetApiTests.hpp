@@ -314,6 +314,7 @@ TEST_F(DotNetApiTest, ReadsNoWindowAndNoFrameLimitWithoutAnApp) {
   scripting.start_world(world.c_ptr());
 
   EXPECT_EQ(count_logs(ox::OxLogLevel::Info, "window size 0 0 logical 0 0"), 1) << logs_text();
+  EXPECT_EQ(count_logs(ox::OxLogLevel::Info, "window fullscreen False"), 1) << logs_text();
   EXPECT_EQ(count_logs(ox::OxLogLevel::Info, "time default -1"), 1) << logs_text();
   // setting it has nowhere to land
   EXPECT_EQ(count_logs(ox::OxLogLevel::Info, "time limited -1"), 1) << logs_text();
